@@ -2,8 +2,13 @@
 
 use std::ffi::OsString;
 
+use encoding_rs::Encoding;
+
 use crate::color::ColorChoice;
+use crate::encoding;
 use crate::text::Select;
+
+pub use crate::encoding::OutputEncoding;
 
 /// Input format (`-f`). Only text mode exists in this milestone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -20,6 +25,7 @@ pub struct Config {
     pub patterns: Vec<String>,
     pub ignore_case: bool,
     pub fixed_strings: bool,
+    pub cisco: bool,
     pub select: Select,
     pub invert: bool,
     pub count: bool,
@@ -35,6 +41,8 @@ pub struct Config {
     pub recursive: bool,
     pub globs: Vec<String>,
     pub files_with_matches: bool,
+    pub encoding: Option<&'static Encoding>,
+    pub output_encoding: Option<OutputEncoding>,
     pub no_filename: bool,
     pub color: ColorChoice,
     /// Input operands. Empty: stdin (or current directory with `-r`). `-` is stdin.
@@ -47,6 +55,7 @@ impl Default for Config {
             patterns: Vec::new(),
             ignore_case: false,
             fixed_strings: false,
+            cisco: false,
             select: Select::Own,
             invert: false,
             count: false,
@@ -61,6 +70,8 @@ impl Default for Config {
             recursive: false,
             globs: Vec::new(),
             files_with_matches: false,
+            encoding: None,
+            output_encoding: None,
             no_filename: false,
             color: ColorChoice::Auto,
             files: Vec::new(),
@@ -71,9 +82,10 @@ impl Default for Config {
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
-    Run(Config),
+    Run(Box<Config>),
     Help,
     Version,
+    EncodingList,
 }
 
 pub const USAGE: &str = "\
@@ -88,6 +100,7 @@ Options:
   -e, --regexp RE        Section pattern (repeatable; a line matches if one matches)
   -i, --ignore-case      Match without case
   -F, --fixed-strings    Patterns are literal strings
+      --cisco            Use Cisco regex boundaries (_)
   -p, --parent[=N]       Select the section of the ancestor N levels up of each
                          match (default 1; -pp is 2, -p3 is 3)
   -t, --top              Select the top-level section of each match
@@ -105,6 +118,9 @@ Options:
   -g, --glob GLOB        With -r: include or exclude (!GLOB) paths (repeatable)
   -l, --files-with-matches
                          Print only the names of files with a selection
+      --encoding ENC     Input encoding (default auto; 'list' prints names)
+      --output-encoding ENC
+                         Output encoding, or 'same' to use the input encoding
       --no-filename      Do not print file headers
       --color WHEN       When to use color: auto (default), always or never
   -h, --help             Print this help
@@ -135,6 +151,10 @@ where
             Short('e') | Long("regexp") => cfg.patterns.push(text(parser.value())?),
             Short('i') | Long("ignore-case") => cfg.ignore_case = true,
             Short('F') | Long("fixed-strings") => cfg.fixed_strings = true,
+            Long("cisco") => {
+                no_value(&mut parser, "--cisco")?;
+                cfg.cisco = true;
+            }
             Short('p') => parent += 1,
             Long("parent") => {
                 parent += match parser.optional_value() {
@@ -180,6 +200,22 @@ where
             Short('g') | Long("glob") => cfg.globs.push(text(parser.value())?),
             Short('l') | Long("files-with-matches") => cfg.files_with_matches = true,
             Long("color" | "colour") => cfg.color = ColorChoice::parse(&text(parser.value())?)?,
+            Long("encoding") => {
+                let name = text(parser.value())?;
+                cfg.encoding = match name.as_str() {
+                    "auto" => None,
+                    "list" => return Ok(Action::EncodingList),
+                    _ => Some(encoding::named("--encoding", &name)?),
+                };
+            }
+            Long("output-encoding") => {
+                let name = text(parser.value())?;
+                cfg.output_encoding = Some(if name == "same" {
+                    OutputEncoding::Same
+                } else {
+                    OutputEncoding::Named(encoding::named("--output-encoding", &name)?)
+                });
+            }
             Long("no-filename") => cfg.no_filename = true,
             Long("line-buffered") => cfg.line_buffered = true,
             Short('h') => return Ok(Action::Help),
@@ -191,7 +227,7 @@ where
                 no_value(&mut parser, "--version")?;
                 return Ok(Action::Version);
             }
-            Short('o' | 'k' | 'V') | Long("encoding" | "cisco" | "output" | "key" | "value") => {
+            Short('o' | 'k' | 'V') | Long("output" | "key" | "value") => {
                 let name = match arg {
                     Short(c) => format!("-{c}"),
                     Long(l) => format!("--{l}"),
@@ -202,6 +238,9 @@ where
             Value(v) => positional.push(v),
             _ => return Err(arg.unexpected().to_string()),
         }
+    }
+    if cfg.cisco && cfg.fixed_strings {
+        return Err("--cisco cannot be used with --fixed-strings (-F)".into());
     }
     if parent > 255 {
         return Err(format!("parent level {parent} is too large: use 1 to 255"));
@@ -224,7 +263,7 @@ where
         cfg.patterns.push(text(Ok(pattern))?);
     }
     cfg.files = operands.collect();
-    Ok(Action::Run(cfg))
+    Ok(Action::Run(Box::new(cfg)))
 }
 
 /// A parent level: a number from 1 to 255.
@@ -346,7 +385,7 @@ mod tests {
 
     fn run(args: &[&str]) -> Config {
         match parse(args) {
-            Ok(Action::Run(c)) => c,
+            Ok(Action::Run(c)) => *c,
             other => panic!("{other:?}"),
         }
     }
@@ -476,7 +515,7 @@ mod tests {
             &["--version=1"],
             &["-f", "json", "p"],
             &["-f", "csv", "p"],
-            &["--cisco", "p"],
+            &["--cisco", "-F", "p"],
             &["--color=yes", "p"],
             &["--color"],
             &["-g"],

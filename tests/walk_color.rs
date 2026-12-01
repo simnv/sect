@@ -134,19 +134,21 @@ fn recursive_walk_respects_gitignore_hidden_binary_and_sort_order() {
         Some(t.path()),
         &[("NO_COLOR", Some("1"))],
     );
-    // Sorted path order (Path::cmp): a.cfg, late_nul.cfg, sub/a.cfg, sub/b.cfg, z.cfg.
-    // (utf16 files are not skipped as binary, though ASCII pattern "hit" does not match UTF-16 bytes.)
-    let want_l = format!("a.cfg\nlate_nul.cfg\nsub{sep}a.cfg\nsub{sep}b.cfg\nz.cfg\n");
+    // Sorted path order (Path::cmp): UTF-16 BOM files are NOT skipped as binary
+    // and are decoded automatically, so "hit" matches them too.
+    let want_l = format!(
+        "a.cfg\nlate_nul.cfg\nsub{sep}a.cfg\nsub{sep}b.cfg\nutf16be.cfg\nutf16le.cfg\nz.cfg\n"
+    );
     check(&out, want_l.as_bytes(), 0);
 
-    // Verify UTF-16 BOM files WERE visited (counted with -c, whereas bin.cfg was skipped).
+    // Verify UTF-16 BOM files matched (count 1) while bin.cfg was skipped.
     let out = run_sect(
         &["-r", "-c", "hit"],
         Some(t.path()),
         &[("NO_COLOR", Some("1"))],
     );
     let want_c = format!(
-        "a.cfg:1\nlate_nul.cfg:1\nsub{sep}a.cfg:1\nsub{sep}b.cfg:1\nutf16be.cfg:0\nutf16le.cfg:0\nz.cfg:1\n"
+        "a.cfg:1\nlate_nul.cfg:1\nsub{sep}a.cfg:1\nsub{sep}b.cfg:1\nutf16be.cfg:1\nutf16le.cfg:1\nz.cfg:1\n"
     );
     check(&out, want_c.as_bytes(), 0);
 
@@ -157,6 +159,8 @@ fn recursive_walk_respects_gitignore_hidden_binary_and_sort_order() {
          ==> late_nul.cfg <==\nhit late\n\n\
          ==> sub{sep}a.cfg <==\nhit sub-a\n\n\
          ==> sub{sep}b.cfg <==\nhit b\n\n\
+         ==> utf16be.cfg <==\nhit\n\n\
+         ==> utf16le.cfg <==\nhit\n\n\
          ==> z.cfg <==\nhit z\n child z\n"
     );
     check(&out, want.as_bytes(), 0);
@@ -514,4 +518,203 @@ fn recursive_empty_or_all_binary_dir_exits_1() {
     t.file("only.bin", b"hit\0binary\n");
     let out = run_sect(&["-r", "hit"], Some(t.path()), &[("NO_COLOR", Some("1"))]);
     check(&out, b"", 1);
+}
+
+fn utf16_bytes(text: &str, little_endian: bool, with_bom: bool) -> Vec<u8> {
+    let bom = with_bom.then_some(0xfeffu16);
+    bom.into_iter()
+        .chain(text.encode_utf16())
+        .flat_map(|unit| {
+            if little_endian {
+                unit.to_le_bytes()
+            } else {
+                unit.to_be_bytes()
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn recursive_walk_and_files_with_matches_with_utf16_and_named_encodings() {
+    // BOM-less UTF-16LE files contain NUL bytes in the first 8 KiB, yet must
+    // NOT be skipped as binary when `--encoding=utf-16le` is specified.
+    let t = Tree::new("walk-utf16-nobom");
+    t.file("a.cfg", &utf16_bytes("маршрут 1\n порт 1\n", true, false));
+    t.file("b.cfg", &utf16_bytes("other\n", true, false));
+    t.file("sub/c.cfg", &utf16_bytes("маршрут 2\n", true, false));
+    let sep = std::path::MAIN_SEPARATOR;
+
+    let out = run_sect(
+        &["-r", "-l", "--encoding=utf-16le", "маршрут"],
+        Some(t.path()),
+        &[("NO_COLOR", Some("1"))],
+    );
+    check(&out, format!("a.cfg\nsub{sep}c.cfg\n").as_bytes(), 0);
+
+    // Same directory with `--output-encoding=utf-16le` encodes `-l` filenames.
+    let out = run_sect(
+        &[
+            "-r",
+            "-l",
+            "--encoding=utf-16le",
+            "--output-encoding=utf-16le",
+            "маршрут",
+        ],
+        Some(t.path()),
+        &[("NO_COLOR", Some("1"))],
+    );
+    check(
+        &out,
+        &utf16_bytes(&format!("a.cfg\nsub{sep}c.cfg\n"), true, true),
+        0,
+    );
+
+    // No match with `-r -l --output-encoding=utf-16le` emits no BOM and exits 1.
+    let out = run_sect(
+        &[
+            "-r",
+            "-l",
+            "--encoding=utf-16le",
+            "--output-encoding=utf-16le",
+            "absent",
+        ],
+        Some(t.path()),
+        &[("NO_COLOR", Some("1"))],
+    );
+    check(&out, b"", 1);
+
+    // Legacy `--encoding=cp1251`: decodes cp1251 files and still skips binary files.
+    let t2 = Tree::new("walk-cp1251");
+    // "Привет\n" in windows-1251
+    t2.file("a.txt", b"\xcf\xf0\xe8\xe2\xe5\xf2\n \xe4\xe0\n");
+    t2.file("bin.txt", b"\xcf\xf0\xe8\xe2\xe5\xf2\0bin\n");
+    let out = run_sect(
+        &[
+            "-r",
+            "--encoding=cp1251",
+            "--output-encoding=same",
+            "Привет",
+        ],
+        Some(t2.path()),
+        &[("NO_COLOR", Some("1"))],
+    );
+    check(
+        &out,
+        b"==> a.txt <==\n\xcf\xf0\xe8\xe2\xe5\xf2\n \xe4\xe0\n",
+        0,
+    );
+}
+
+#[test]
+fn files_with_matches_stops_early_on_decoded_utf16_stream() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sect"))
+        .args(["-l", "маршрут"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(&utf16_bytes("маршрут 1\n", true, true))
+        .unwrap();
+    stdin.flush().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "sect -l did not stop early on decoded UTF-16 stdin"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(out.stdout, b"(standard input)\n");
+}
+
+#[test]
+fn color_and_headers_pass_through_output_encoding() {
+    let t = Tree::new("color-output-enc");
+    // CP1251 file: "Привет мир\n"
+    let cp = t.file("a.txt", b"\xcf\xf0\xe8\xe2\xe5\xf2 \xec\xe8\xf0\n");
+    let cp_s = cp.to_string_lossy();
+
+    // 1. `--color=always` + `--encoding=cp1251` + `--output-encoding=same` (single file).
+    let out = run_sect(
+        &[
+            "--color=always",
+            "--encoding=cp1251",
+            "--output-encoding=same",
+            "Привет",
+            &cp_s,
+        ],
+        None,
+        &[("NO_COLOR", Some("1"))],
+    );
+    check(
+        &out,
+        b"\x1b[1;31m\xcf\xf0\xe8\xe2\xe5\xf2\x1b[0m \xec\xe8\xf0\n",
+        0,
+    );
+
+    // 2. `-r --color=always --encoding=cp1251 --output-encoding=same` (bold header + bold red match in CP1251).
+    let out = run_sect(
+        &[
+            "-r",
+            "--color=always",
+            "--encoding=cp1251",
+            "--output-encoding=same",
+            "Привет",
+        ],
+        Some(t.path()),
+        &[("NO_COLOR", Some("1"))],
+    );
+    check(
+        &out,
+        b"\x1b[1m==> a.txt <==\x1b[0m\n\x1b[1;31m\xcf\xf0\xe8\xe2\xe5\xf2\x1b[0m \xec\xe8\xf0\n",
+        0,
+    );
+
+    // 3. `--color=always --output-encoding=utf-16le` across two files:
+    // single UTF-16LE BOM, bold headers and bold-red matched spans encoded in UTF-16LE.
+    let t2 = Tree::new("color-utf16-out");
+    let f1 = t2.file("a.txt", "Привет 1\n".as_bytes());
+    let f2 = t2.file("b.txt", "Привет 2\n".as_bytes());
+    let f1_s = f1.to_string_lossy();
+    let f2_s = f2.to_string_lossy();
+    let out = run_sect(
+        &[
+            "--color=always",
+            "--output-encoding=utf-16le",
+            "Привет",
+            &f1_s,
+            &f2_s,
+        ],
+        None,
+        &[("NO_COLOR", Some("1"))],
+    );
+    let expected_text = format!(
+        "\x1b[1m==> {f1_s} <==\x1b[0m\n\x1b[1;31mПривет\x1b[0m 1\n\n\
+         \x1b[1m==> {f2_s} <==\x1b[0m\n\x1b[1;31mПривет\x1b[0m 2\n"
+    );
+    check(&out, &utf16_bytes(&expected_text, true, true), 0);
+
+    // 4. Auto-detected UTF-16LE BOM file with `--color=always --output-encoding=same`.
+    let u = t2.file("u.txt", &utf16_bytes("router bgp\n", true, true));
+    let u_s = u.to_string_lossy();
+    let out = run_sect(
+        &["--color=always", "--output-encoding=same", "bgp", &u_s],
+        None,
+        &[("NO_COLOR", Some("1"))],
+    );
+    check(
+        &out,
+        &utf16_bytes("router \x1b[1;31mbgp\x1b[0m\n", true, true),
+        0,
+    );
 }

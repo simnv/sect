@@ -7,20 +7,24 @@
 
 #![forbid(unsafe_code)]
 
+mod cisco;
 pub mod cli;
 pub mod color;
+mod encoding;
 pub mod format;
 pub mod json;
 pub mod lines;
 pub mod matcher;
 pub mod sink;
 pub mod text;
+pub mod toml;
 pub mod walk;
+pub mod xml;
 
 use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -44,6 +48,7 @@ where
         Ok(Action::Run(cfg)) => execute(&cfg),
         Ok(Action::Help) => print(&format!("{}\n\n{}\n", cli::USAGE, cli::HELP)),
         Ok(Action::Version) => print(&format!("sect {}\n", env!("CARGO_PKG_VERSION"))),
+        Ok(Action::EncodingList) => print(&format!("{}\n", encoding::NAMES)),
         Err(msg) => {
             report(&[msg.as_bytes(), b"\nTry 'sect --help' for more information."]);
             2
@@ -81,6 +86,12 @@ fn execute(cfg: &Config) -> u8 {
     let compile = |patterns: &[String]| -> Result<Option<Matcher>, String> {
         if patterns.is_empty() {
             Ok(None)
+        } else if cfg.cisco {
+            let patterns = patterns
+                .iter()
+                .map(|pattern| cisco::translate(pattern))
+                .collect::<Result<Vec<_>, _>>()?;
+            Matcher::new(&patterns, opts).map(Some)
         } else {
             Matcher::new(patterns, opts).map(Some)
         }
@@ -138,7 +149,7 @@ fn execute(cfg: &Config) -> u8 {
     } else {
         (None, false)
     };
-    let sink_opts = SinkOptions {
+    let sink_options = SinkOptions {
         include,
         exclude,
         line_numbers: cfg.line_number,
@@ -152,7 +163,7 @@ fn execute(cfg: &Config) -> u8 {
         highlight,
         highlight_skip_blank,
     };
-    let mut text = Text::new(TextOptions {
+    let text = Text::new(TextOptions {
         section: section.as_ref(),
         select: cfg.select,
         invert: cfg.invert,
@@ -161,46 +172,95 @@ fn execute(cfg: &Config) -> u8 {
         tab_width: cfg.tab_width,
     });
 
-    if use_color {
-        let writer = io::BufWriter::with_capacity(256 * 1024, color::stdout_writer(stdout.lock()));
-        run_inputs(
-            cfg,
-            &inputs,
-            implicit_cwd,
-            &mut text,
-            Sink::new(writer, sink_opts),
-        )
-    } else {
-        let writer = io::BufWriter::with_capacity(256 * 1024, stdout.lock());
-        run_inputs(
-            cfg,
-            &inputs,
-            implicit_cwd,
-            &mut text,
-            Sink::new(writer, sink_opts),
-        )
+    match (use_color, cfg.output_encoding) {
+        (false, None) => {
+            let output = io::BufWriter::with_capacity(256 * 1024, stdout.lock());
+            execute_inputs(
+                cfg,
+                &inputs,
+                implicit_cwd,
+                Sink::new(output, sink_options),
+                text,
+                |_, _| {},
+                |_| Ok(()),
+            )
+        }
+        (true, None) => {
+            let output =
+                io::BufWriter::with_capacity(256 * 1024, color::stdout_writer(stdout.lock()));
+            execute_inputs(
+                cfg,
+                &inputs,
+                implicit_cwd,
+                Sink::new(output, sink_options),
+                text,
+                |_, _| {},
+                |_| Ok(()),
+            )
+        }
+        (false, Some(mode)) => {
+            let output = encoding::Writer::new(
+                io::BufWriter::with_capacity(256 * 1024, stdout.lock()),
+                mode,
+            );
+            execute_inputs(
+                cfg,
+                &inputs,
+                implicit_cwd,
+                Sink::new(output, sink_options),
+                text,
+                encoding::Writer::select,
+                encoding::Writer::finish,
+            )
+        }
+        (true, Some(mode)) => {
+            let output = encoding::Writer::new(
+                io::BufWriter::with_capacity(256 * 1024, color::stdout_writer(stdout.lock())),
+                mode,
+            );
+            execute_inputs(
+                cfg,
+                &inputs,
+                implicit_cwd,
+                Sink::new(output, sink_options),
+                text,
+                encoding::Writer::select,
+                encoding::Writer::finish,
+            )
+        }
     }
 }
 
 /// Processes all input operands (walking directories when `cfg.recursive` is
 /// set) and returns the exit code.
-fn run_inputs<W: Write>(
+fn execute_inputs<W: Write>(
     cfg: &Config,
     inputs: &[&OsStr],
     implicit_cwd: bool,
-    text: &mut Text<'_>,
     mut sink: Sink<W>,
+    mut text: Text<'_>,
+    select_output: impl Fn(&mut W, &'static encoding_rs::Encoding),
+    finish_output: impl FnOnce(&mut W) -> io::Result<()>,
 ) -> u8 {
     let mut any_error = false;
     let mut any_selected = false;
     // Bytes of stdin that were read but not used (after an --until line).
     let mut stdin_rest = Vec::new();
+    let mut stdin_encoding = encoding::Input::default();
     let mut file_rest = Vec::new();
+    let mut walk_rest = Vec::new();
     for &input in inputs {
         if input == "-" {
             let lbl = label(input);
             sink.start_file(&lbl);
-            match text.process(io::stdin().lock(), &mut stdin_rest, &mut sink) {
+            match stdin_encoding.process(
+                io::stdin().lock(),
+                cfg.encoding,
+                &mut stdin_rest,
+                &mut text,
+                &mut sink,
+                &select_output,
+            ) {
                 Ok(()) => {}
                 Err(text::Error::Input(e)) => {
                     report(&[&lbl, b": ", message(&e).as_bytes()]);
@@ -262,12 +322,21 @@ fn run_inputs<W: Write>(
                             any_error = true;
                             continue;
                         }
-                        if walk::is_binary(&file_rest) {
+                        if walk::is_binary(&file_rest, cfg.encoding) {
                             file_rest.clear();
                             continue;
                         }
                         sink.start_file(&flbl);
-                        let result = text.process(file, &mut file_rest, &mut sink);
+                        let source = io::Cursor::new(file_rest.as_slice()).chain(file);
+                        let result = encoding::Input::default().process(
+                            source,
+                            cfg.encoding,
+                            &mut walk_rest,
+                            &mut text,
+                            &mut sink,
+                            &select_output,
+                        );
+                        walk_rest.clear();
                         file_rest.clear();
                         match result {
                             Ok(()) => {}
@@ -292,7 +361,14 @@ fn run_inputs<W: Write>(
         let result = match open(input) {
             Ok(file) => {
                 sink.start_file(&lbl);
-                let result = text.process(file, &mut file_rest, &mut sink);
+                let result = encoding::Input::default().process(
+                    file,
+                    cfg.encoding,
+                    &mut file_rest,
+                    &mut text,
+                    &mut sink,
+                    &select_output,
+                );
                 file_rest.clear();
                 result
             }
@@ -313,7 +389,7 @@ fn run_inputs<W: Write>(
             Err(e) => return output_error(&e),
         }
     }
-    if let Err(e) = sink.flush() {
+    if let Err(e) = finish_output(sink.writer_mut()).and_then(|()| sink.flush()) {
         return output_error(&e);
     }
     if any_error {

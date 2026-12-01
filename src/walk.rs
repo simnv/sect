@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use encoding_rs::Encoding;
 use ignore::WalkBuilder;
 use ignore::overrides::{Override, OverrideBuilder};
 use memchr::memchr;
@@ -14,7 +15,12 @@ pub const BINARY_SNIFF_LEN: usize = 8 * 1024;
 
 /// Returns true if the leading bytes of a file indicate binary data:
 /// a NUL byte in the first 8 KiB and no UTF-16 byte-order mark (spec 5).
-pub fn is_binary(prefix: &[u8]) -> bool {
+/// When a UTF-16 encoding is explicitly requested via `--encoding`, the file
+/// is never skipped as binary even without a byte-order mark.
+pub fn is_binary(prefix: &[u8], forced_encoding: Option<&'static Encoding>) -> bool {
+    if forced_encoding.is_some_and(crate::encoding::is_utf16) {
+        return false;
+    }
     if prefix.starts_with(&[0xFF, 0xFE]) || prefix.starts_with(&[0xFE, 0xFF]) {
         return false;
     }
@@ -177,25 +183,34 @@ mod tests {
 
     #[test]
     fn binary_detection_checks_first_8k_and_utf16_boms() {
-        assert!(!is_binary(b""));
-        assert!(!is_binary(b"plain text\n"));
-        assert!(is_binary(b"abc\0def"));
+        use encoding_rs::{UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1251};
+
+        assert!(!is_binary(b"", None));
+        assert!(!is_binary(b"plain text\n", None));
+        assert!(is_binary(b"abc\0def", None));
 
         // NUL at byte 8191 is binary; NUL at byte 8192 is outside the first 8 KiB.
         let mut at_end = vec![b'a'; BINARY_SNIFF_LEN];
         at_end[BINARY_SNIFF_LEN - 1] = 0;
-        assert!(is_binary(&at_end));
+        assert!(is_binary(&at_end, None));
 
         let mut past_8k = vec![b'a'; BINARY_SNIFF_LEN + 1];
         past_8k[BINARY_SNIFF_LEN] = 0;
-        assert!(!is_binary(&past_8k));
+        assert!(!is_binary(&past_8k, None));
 
         // UTF-16 LE and BE BOMs are not binary even though they contain NUL bytes.
-        assert!(!is_binary(b"\xFF\xFEa\0b\0\n\0"));
-        assert!(!is_binary(b"\xFE\xFF\0a\0b\0\n"));
+        assert!(!is_binary(b"\xFF\xFEa\0b\0\n\0", None));
+        assert!(!is_binary(b"\xFE\xFF\0a\0b\0\n", None));
+        assert!(!is_binary(b"\xFF\xFEa\0b\0\n\0", Some(UTF_8)));
+
+        // Explicit UTF-16 encoding never skips BOM-less UTF-16 files as binary.
+        assert!(!is_binary(b"a\0b\0\n\0", Some(UTF_16LE)));
+        assert!(!is_binary(b"\0a\0b\0\n", Some(UTF_16BE)));
+        // Other explicit encodings still skip binary files with NUL bytes.
+        assert!(is_binary(b"abc\0def", Some(WINDOWS_1251)));
 
         // UTF-8 BOM with NUL is still binary.
-        assert!(is_binary(b"\xEF\xBB\xBFabc\0"));
+        assert!(is_binary(b"\xEF\xBB\xBFabc\0", None));
     }
 
     #[test]

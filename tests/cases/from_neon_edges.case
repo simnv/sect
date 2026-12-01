@@ -336,15 +336,14 @@ a
 --- expected
 --- status
 2
-=== unsupported option --cisco returns exit code 2
+=== cisco supports ordinary regex patterns
 --- args
 --cisco
 a
 --- input
 a
 --- expected
---- status
-2
+a
 === unsupported format json returns exit code 2
 --- args
 -f

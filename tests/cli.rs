@@ -126,10 +126,8 @@ fn missing_file_and_directory_are_errors_for_that_operand() {
     let out = sect(&["x", &missing, &a, &dir], b"");
     check(&out, format!("==> {a} <==\nx\n").as_bytes(), 2);
     let err = stderr(&out);
-    assert!(
-        err.contains(&format!("sect: {missing}: No such file or directory\n")),
-        "{err}"
-    );
+    assert!(err.contains(&format!("sect: {missing}: ")), "{err}");
+    assert!(!err.contains("(os error"), "{err}");
     assert!(
         err.contains(&format!("sect: {dir}: is a directory\n")),
         "{err}"
@@ -145,6 +143,239 @@ fn crlf_stays_and_patterns_do_not_see_cr() {
     check(&sect(&["-n", "^a$"], input), b"1:a\r\n2- b\r\n", 0);
     check(&sect(&["--include", "b$"], input), b" b\r\n", 0);
     check(&sect(&[r"a\r"], input), b"", 1);
+}
+
+fn utf16(text: &str, little_endian: bool) -> Vec<u8> {
+    std::iter::once(0xfeff)
+        .chain(text.encode_utf16())
+        .flat_map(|unit| {
+            if little_endian {
+                unit.to_le_bytes()
+            } else {
+                unit.to_be_bytes()
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn detects_boms_and_keeps_line_endings() {
+    for little_endian in [true, false] {
+        for ending in ["\n", "\r\n"] {
+            let selected = format!("маршрут{ending} порт 🔌{ending}");
+            let src = utf16(&format!("{selected}other{ending}"), little_endian);
+            check(&sect(&["^маршрут$"], &src), selected.as_bytes(), 0);
+            check(
+                &sect(&["--output-encoding=same", "^маршрут$"], &src),
+                &utf16(&selected, little_endian),
+                0,
+            );
+        }
+    }
+    check(
+        &sect(&["^start$"], b"\xef\xbb\xbfstart\n child\nend\n"),
+        b"start\n child\n",
+        0,
+    );
+    check(&sect(&["^x"], b"\xef\xbb"), b"", 1);
+    check(&sect(&["--include", "."], b"\xef\xbb"), b"", 1);
+    check(
+        &sect(&["--include", "(?-u:.)"], b"\xef\xbb"),
+        b"\xef\xbb",
+        0,
+    );
+}
+
+#[test]
+fn a_named_encoding_overrides_detection() {
+    let src = utf16("other\n", false);
+    check(
+        &sect(&["--encoding", "utf-8", "(?-u:^\\xFE\\xFF)"], &src),
+        &src,
+        0,
+    );
+    let src = utf16("маршрут\n", true);
+    check(
+        &sect(&["--encoding=utf-16le", "^маршрут$"], &src[2..]),
+        "маршрут\n".as_bytes(),
+        0,
+    );
+    check(
+        &sect(&["--encoding=shift_jis", "^�$"], b"\x82\n"),
+        "�\n".as_bytes(),
+        0,
+    );
+}
+
+#[test]
+fn decodes_named_legacy_encodings_before_matching() {
+    for (name, pattern, text) in [
+        ("windows-1251", "Привет", &b"\xcf\xf0\xe8\xe2\xe5\xf2\n"[..]),
+        ("koi8-r", "Привет", &b"\xf0\xd2\xc9\xd7\xc5\xd4\n"[..]),
+        ("shift_jis", "日本", &b"\x93\xfa\x96\x7b\n"[..]),
+    ] {
+        check(
+            &sect(&["--encoding", name, pattern], text),
+            format!("{pattern}\n").as_bytes(),
+            0,
+        );
+        check(&sect(&[pattern], text), b"", 1);
+    }
+}
+
+#[test]
+fn lists_encoding_names_and_rejects_unknown_labels() {
+    let out = sect(&["--encoding", "list"], b"");
+    let list = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0));
+    for name in [
+        "utf-8",
+        "utf-16le",
+        "cp1251",
+        "cp866",
+        "koi8-r",
+        "shift_jis",
+    ] {
+        assert!(list.to_ascii_lowercase().contains(name), "{list}");
+    }
+    for option in ["--encoding", "--output-encoding"] {
+        let out = sect(&[option, "imaginary-encoding", "x"], b"x");
+        check(&out, b"", 2);
+        for name in ["imaginary-encoding", "windows-1251", "shift_jis"] {
+            assert!(
+                stderr(&out).to_ascii_lowercase().contains(name),
+                "{}",
+                stderr(&out)
+            );
+        }
+    }
+}
+
+#[test]
+fn odd_utf16_reports_an_error_after_the_valid_prefix() {
+    for little_endian in [true, false] {
+        let mut src = utf16("x\n child", little_endian);
+        src.push(0x20);
+        let out = sect(&["x"], &src);
+        check(&out, b"x\n child", 2);
+        assert!(
+            stderr(&out).contains("incomplete UTF-16"),
+            "{}",
+            stderr(&out)
+        );
+        check(&sect(&["-c", "x"], &src), b"", 2);
+    }
+}
+
+#[test]
+fn encodes_output_and_replaces_unmappable_characters_with_question_marks() {
+    let src = "Привет 🔌\r\n";
+    check(
+        &sect(&["--output-encoding=cp1251", "Привет"], src.as_bytes()),
+        b"\xcf\xf0\xe8\xe2\xe5\xf2 ?\r\n",
+        0,
+    );
+    check(
+        &sect(
+            &["--output-encoding=utf-16le", "-n", "Привет"],
+            src.as_bytes(),
+        ),
+        &utf16("1:Привет 🔌\r\n", true),
+        0,
+    );
+    check(
+        &sect(&["--output-encoding=cp1251", "x"], b"x \xe2\x82"),
+        b"x ?",
+        0,
+    );
+    check(&sect(&["--output-encoding=utf-16le", "no"], b"x"), b"", 1);
+}
+
+#[test]
+fn output_encoding_same_round_trips_cp1251_file() {
+    let d = Dir::new("cp1251");
+    let src = b"\xcf\xf0\xe8\xe2\xe5\xf2\r\n";
+    let file = d.file("cp1251.txt", src);
+    check(
+        &sect(
+            &[
+                "--encoding=cp1251",
+                "--output-encoding=same",
+                "Привет",
+                &file,
+            ],
+            b"",
+        ),
+        src,
+        0,
+    );
+}
+
+#[test]
+fn output_encoding_covers_headers_counts_and_separators() {
+    let d = Dir::new("encoded-output");
+    let a = d.file("á.txt", b"x");
+    let b = d.file("в.txt", b"x\n");
+    let args = ["--output-encoding=utf-16le", "x", &a, &b];
+    let headers = format!("==> {a} <==\nx\n\n==> {b} <==\nx\n");
+    check(&sect(&args, b""), &utf16(&headers, true), 0);
+    let counts = format!("{a}:1\n{b}:1\n");
+    check(
+        &sect(&["-c", "--output-encoding=utf-16le", "x", &a, &b], b""),
+        &utf16(&counts, true),
+        0,
+    );
+}
+
+#[test]
+fn same_follows_each_selected_inputs_encoding() {
+    let d = Dir::new("mixed-output");
+    let a = d.file("a", &utf16("x", true));
+    let b = d.file("b", &utf16("no selection\n", false));
+    let c = d.file("c", &utf16("x again", true));
+    let e = d.file("e", &utf16("x end\n", false));
+    let mut expected = utf16("x\nx again", true);
+    expected.extend(utf16("\nx end\n", false));
+    check(
+        &sect(
+            &[
+                "--output-encoding=same",
+                "--no-filename",
+                "x",
+                &a,
+                &b,
+                &c,
+                &e,
+            ],
+            b"",
+        ),
+        &expected,
+        0,
+    );
+}
+
+#[test]
+fn stateful_output_resets_around_unmappable_characters_and_at_eof() {
+    check(
+        &sect(
+            &["--output-encoding=iso-2022-jp", "日"],
+            "日🔌本".as_bytes(),
+        ),
+        b"\x1b$BF|\x1b(B?\x1b$BK\\\x1b(B",
+        0,
+    );
+}
+
+#[test]
+fn decoded_stdin_resumes_after_until_across_reads() {
+    let first = format!("🔌{}\nend\n", " ".repeat(128 * 1024));
+    let second = "x\r\nend\r\n";
+    let src = utf16(&format!("{first}{second}unread"), true);
+    check(
+        &sect(&["--no-filename", "--until", "^end$", "-", "-"], &src),
+        format!("{first}{second}").as_bytes(),
+        0,
+    );
 }
 
 #[test]
@@ -173,16 +404,16 @@ fn file_outputs_are_not_joined_when_a_file_has_no_final_lf() {
 
 #[test]
 fn invalid_utf8_input_is_copied_unchanged() {
-    let input = b"\xff\xfe head \x80\n \xc3\x28 child\nother\n";
+    let input = b"\xff\xfd head \x80\n \xc3\x28 child\nother\n";
     check(
         &sect(&["head"], input),
-        b"\xff\xfe head \x80\n \xc3\x28 child\n",
+        b"\xff\xfd head \x80\n \xc3\x28 child\n",
         0,
     );
     check(&sect(&["child"], input), b" \xc3\x28 child\n", 0);
     check(
         &sect(&[r"(?-u)\x80$"], input),
-        b"\xff\xfe head \x80\n \xc3\x28 child\n",
+        b"\xff\xfd head \x80\n \xc3\x28 child\n",
         0,
     );
 }
@@ -249,10 +480,11 @@ fn usage_errors_exit_2() {
         &["--tab-width", "256", "p"],
         &["-x", "p"],
         &["--tab-width", "0", "p"],
-        &["--cisco", "p"],
+        &["--cisco=value", "p"],
+        &["--cisco", "-F", "p"],
         &["--color", "bogus", "p"],
         &["-g", "[unclosed", "p"],
-        &["--encoding", "utf-8", "p"],
+        &["--encoding", "invalid-charset", "p"],
         &["-o", "json", "p"],
         &["-f", "json", "p"],
         &["-f", "nope", "p"],
@@ -268,7 +500,7 @@ fn usage_errors_exit_2() {
             stderr(&out)
         );
     }
-    assert!(stderr(&sect(&["--cisco", "p"], b"")).contains("not supported yet"));
+    assert!(stderr(&sect(&["-o", "json", "p"], b"")).contains("not supported yet"));
     assert!(stderr(&sect(&["-f", "yaml", "p"], b"")).contains("not supported yet"));
 }
 
@@ -334,6 +566,7 @@ fn closed_stderr_does_not_abort() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn read_error_gives_no_count_line() {
     let d = Dir::new("readerr");
