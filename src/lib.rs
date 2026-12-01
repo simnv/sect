@@ -8,17 +8,20 @@
 #![forbid(unsafe_code)]
 
 pub mod cli;
+pub mod color;
 pub mod format;
 pub mod json;
 pub mod lines;
 pub mod matcher;
 pub mod sink;
 pub mod text;
+pub mod walk;
 
 use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, IsTerminal, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 use cli::{Action, Config};
@@ -98,15 +101,23 @@ fn execute(cfg: &Config) -> u8 {
             return 2;
         }
     };
+    if let Err(msg) = walk::validate_globs(&cfg.globs) {
+        report(&[msg.as_bytes()]);
+        return 2;
+    }
 
     let stdin_only = [OsStr::new("-")];
-    let inputs: Vec<&OsStr> = if cfg.files.is_empty() {
+    let cwd_only = [OsStr::new(".")];
+    let implicit_cwd = cfg.recursive && cfg.files.is_empty();
+    let inputs: Vec<&OsStr> = if implicit_cwd {
+        cwd_only.to_vec()
+    } else if cfg.files.is_empty() {
         stdin_only.to_vec()
     } else {
         cfg.files.iter().map(|f| f.as_os_str()).collect()
     };
-    let several = inputs.len() > 1;
-    let count = cfg.count.then(|| {
+    let several = cfg.recursive || inputs.len() > 1;
+    let count = (cfg.count && !cfg.files_with_matches).then(|| {
         if section.is_some() && !cfg.invert {
             Count::Sections
         } else {
@@ -115,19 +126,32 @@ fn execute(cfg: &Config) -> u8 {
     });
     let stdout = io::stdout();
     let interactive = stdout.is_terminal();
-    let mut sink = Sink::new(
-        io::BufWriter::with_capacity(256 * 1024, stdout.lock()),
-        SinkOptions {
-            include,
-            exclude,
-            line_numbers: cfg.line_number,
-            count,
-            headers: several && !cfg.no_filename,
-            count_labels: several && !cfg.no_filename,
-            flush_chunks: interactive,
-            line_buffered: cfg.line_buffered,
-        },
-    );
+    let use_color = !cfg.files_with_matches && !cfg.count && color::enabled(cfg.color, interactive);
+    let (highlight, highlight_skip_blank) = if use_color {
+        if !cfg.invert && section.is_some() {
+            (section.clone(), true)
+        } else if include.is_some() {
+            (include.clone(), false)
+        } else {
+            (None, false)
+        }
+    } else {
+        (None, false)
+    };
+    let sink_opts = SinkOptions {
+        include,
+        exclude,
+        line_numbers: cfg.line_number,
+        count,
+        headers: several && !cfg.no_filename,
+        count_labels: several && !cfg.no_filename,
+        flush_chunks: interactive,
+        line_buffered: cfg.line_buffered,
+        files_with_matches: cfg.files_with_matches,
+        color: use_color,
+        highlight,
+        highlight_skip_blank,
+    };
     let mut text = Text::new(TextOptions {
         section: section.as_ref(),
         select: cfg.select,
@@ -137,32 +161,148 @@ fn execute(cfg: &Config) -> u8 {
         tab_width: cfg.tab_width,
     });
 
+    if use_color {
+        let writer = io::BufWriter::with_capacity(256 * 1024, color::stdout_writer(stdout.lock()));
+        run_inputs(
+            cfg,
+            &inputs,
+            implicit_cwd,
+            &mut text,
+            Sink::new(writer, sink_opts),
+        )
+    } else {
+        let writer = io::BufWriter::with_capacity(256 * 1024, stdout.lock());
+        run_inputs(
+            cfg,
+            &inputs,
+            implicit_cwd,
+            &mut text,
+            Sink::new(writer, sink_opts),
+        )
+    }
+}
+
+/// Processes all input operands (walking directories when `cfg.recursive` is
+/// set) and returns the exit code.
+fn run_inputs<W: Write>(
+    cfg: &Config,
+    inputs: &[&OsStr],
+    implicit_cwd: bool,
+    text: &mut Text<'_>,
+    mut sink: Sink<W>,
+) -> u8 {
     let mut any_error = false;
     let mut any_selected = false;
     // Bytes of stdin that were read but not used (after an --until line).
     let mut stdin_rest = Vec::new();
     let mut file_rest = Vec::new();
-    for &input in &inputs {
-        let label = label(input);
-        let result = if input == "-" {
-            sink.start_file(&label);
-            text.process(io::stdin().lock(), &mut stdin_rest, &mut sink)
-        } else {
-            match open(input) {
-                Ok(file) => {
-                    sink.start_file(&label);
-                    let result = text.process(file, &mut file_rest, &mut sink);
-                    file_rest.clear();
-                    result
+    for &input in inputs {
+        if input == "-" {
+            let lbl = label(input);
+            sink.start_file(&lbl);
+            match text.process(io::stdin().lock(), &mut stdin_rest, &mut sink) {
+                Ok(()) => {}
+                Err(text::Error::Input(e)) => {
+                    report(&[&lbl, b": ", message(&e).as_bytes()]);
+                    any_error = true;
+                    continue;
                 }
-                Err(e) => Err(text::Error::Input(e)),
+                Err(text::Error::Output(e)) => return output_error(&e),
             }
+            match sink.end_file() {
+                Ok(selected) => any_selected |= selected,
+                Err(e) => return output_error(&e),
+            }
+            continue;
+        }
+        if cfg.recursive {
+            let lbl = label(input);
+            match std::fs::metadata(input) {
+                Err(e) => {
+                    report(&[&lbl, b": ", message(&e).as_bytes()]);
+                    any_error = true;
+                    continue;
+                }
+                Ok(meta) if meta.is_dir() => {
+                    let walk = match walk::walk_dir(Path::new(input), &cfg.globs, implicit_cwd) {
+                        Ok(w) => w,
+                        Err(msg) => {
+                            report(&[msg.as_bytes()]);
+                            return 2;
+                        }
+                    };
+                    for item in walk {
+                        let path = match item {
+                            Ok(p) => p,
+                            Err(err) => {
+                                match err.path {
+                                    Some(p) => report(&[
+                                        &label(p.as_os_str()),
+                                        b": ",
+                                        err.message.as_bytes(),
+                                    ]),
+                                    None => report(&[err.message.as_bytes()]),
+                                }
+                                any_error = true;
+                                continue;
+                            }
+                        };
+                        let flbl = label(path.as_os_str());
+                        let mut file = match File::open(&path) {
+                            Ok(f) => f,
+                            Err(e) => {
+                                report(&[&flbl, b": ", message(&e).as_bytes()]);
+                                any_error = true;
+                                continue;
+                            }
+                        };
+                        if let Err(e) = walk::read_prefix(&mut file, &mut file_rest) {
+                            file_rest.clear();
+                            report(&[&flbl, b": ", message(&e).as_bytes()]);
+                            any_error = true;
+                            continue;
+                        }
+                        if walk::is_binary(&file_rest) {
+                            file_rest.clear();
+                            continue;
+                        }
+                        sink.start_file(&flbl);
+                        let result = text.process(file, &mut file_rest, &mut sink);
+                        file_rest.clear();
+                        match result {
+                            Ok(()) => {}
+                            Err(text::Error::Input(e)) => {
+                                report(&[&flbl, b": ", message(&e).as_bytes()]);
+                                any_error = true;
+                                continue;
+                            }
+                            Err(text::Error::Output(e)) => return output_error(&e),
+                        }
+                        match sink.end_file() {
+                            Ok(selected) => any_selected |= selected,
+                            Err(e) => return output_error(&e),
+                        }
+                    }
+                    continue;
+                }
+                Ok(_) => {}
+            }
+        }
+        let lbl = label(input);
+        let result = match open(input) {
+            Ok(file) => {
+                sink.start_file(&lbl);
+                let result = text.process(file, &mut file_rest, &mut sink);
+                file_rest.clear();
+                result
+            }
+            Err(e) => Err(text::Error::Input(e)),
         };
         match result {
             Ok(()) => {}
             Err(text::Error::Input(e)) => {
                 // No count line for an input with a read error (spec 4.5).
-                report(&[&label, b": ", message(&e).as_bytes()]);
+                report(&[&lbl, b": ", message(&e).as_bytes()]);
                 any_error = true;
                 continue;
             }

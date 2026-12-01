@@ -51,14 +51,14 @@ pub enum Target {
 }
 
 /// A compiled set of patterns. A line matches if one of the patterns matches.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Matcher {
     re: meta::Regex,
     scan: Scan,
 }
 
 /// How a buffer of lines is scanned.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Scan {
     /// With `re`; for a buffer with CR, with this regex (`$` also matches
     /// before CR) and a test of each candidate line. `None` if the pattern
@@ -142,6 +142,12 @@ impl Matcher {
             cache_from: usize::MAX,
             cache_next: None,
         }
+    }
+
+    /// Iterates over non-overlapping matches in `content` as `(start, end)`
+    /// byte offsets.
+    pub fn find_iter<'a>(&'a self, content: &'a [u8]) -> impl Iterator<Item = (usize, usize)> + 'a {
+        self.re.find_iter(content).map(|m| (m.start(), m.end()))
     }
 }
 

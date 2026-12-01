@@ -19,6 +19,8 @@ name = "section"
 path = "src/bin/section.rs"
 
 [dependencies]
+anstream = "1.0.0"
+ignore = "0.4.35"
 lexopt = "0.3.2"
 memchr = "2.8.3"
 regex-automata = "0.4.19"
