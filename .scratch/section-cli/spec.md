@@ -40,7 +40,7 @@ sect [OPTIONS] (-e PATTERN | --begin RE | --until RE | --include RE | --exclude 
 | `--include RE` | After section selection, keep only lines that match RE. Repeatable (any). |
 | `--exclude RE` | After section selection, drop lines that match RE. Repeatable (any). |
 | `-n, --line-number` | Prefix each line with its input line number (see 4.6). |
-| `--tab-width N` | Width of a tab for indentation, 1 to 255. Default 8. |
+| `--tab-width N` | Width of a tab for indentation, 1 to 255. Default 4. |
 | `--line-buffered` | Flush the output after each line (for `tail -f \| sect ... \| other`). |
 | `-f, --format FMT` | `auto` (default), `text`, `json`, `jsonl`, `yaml`, `toml`, `xml`. |
 | `-k, --key` / `-V, --value` | Structured formats: test only keys / only scalar values. |
