@@ -9,6 +9,7 @@
 
 pub mod cli;
 pub mod format;
+pub mod json;
 pub mod lines;
 pub mod matcher;
 pub mod sink;

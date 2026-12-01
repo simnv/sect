@@ -40,7 +40,7 @@ sect [OPTIONS] (-e PATTERN | --begin RE | --until RE | --include RE | --exclude 
 | `--include RE` | After section selection, keep only lines that match RE. Repeatable (any). |
 | `--exclude RE` | After section selection, drop lines that match RE. Repeatable (any). |
 | `-n, --line-number` | Prefix each line with its input line number (see 4.6). |
-| `--tab-width N` | Width of a tab for indentation, 1 to 255. Default 8. |
+| `--tab-width N` | Width of a tab for indentation, 1 to 255. Default 4. |
 | `--line-buffered` | Flush the output after each line (for `tail -f \| sect ... \| other`). |
 | `-f, --format FMT` | `auto` (default), `text`, `json`, `jsonl`, `yaml`, `toml`, `xml`. |
 | `-k, --key` / `-V, --value` | Structured formats: test only keys / only scalar values. |
@@ -148,6 +148,7 @@ A format that is not implemented yet in the current milestone is processed as `t
 - `-v` is the input without the selected members (byte ranges removed; the result is not always a valid document).
 - `-c` counts the selected members that are not inside another selected member.
 - `--include` / `--exclude` filter the output lines.
+- JSON acceptance: the RFC 8259 grammar. No limit on the length of a number. A lone surrogate escape (`\\uD800`) is accepted and is U+FFFD in the text given to the pattern. A UTF-8 byte-order mark at the start is skipped. Duplicate keys are each tested. Bytes that are not valid UTF-8 inside a string are an error.
 - JSON Lines: each line is one document. Memory is constant for input of any size.
 - A parse error: print what was selected before the error, write `sect: FILE:LINE:COL: message` to stderr, exit code 2. The message names `-f text`.
 - Recommended parsers (see `research/03-rust-tech.md`): `jiter` for JSON, `saphyr-parser` with a character-to-byte mapping for YAML, `toml_parser` for TOML, `quick-xml` for XML. No full DOM where the parser permits it.
