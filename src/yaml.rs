@@ -21,6 +21,10 @@
 //! Scalars are decoded only when the query tests them, into one reused
 //! buffer, or as a borrowed slice of the input when no decoding is needed.
 //!
+//! The input must be UTF-8 (YAML is Unicode text; UTF-16 input is decoded
+//! before the engine). One `str::from_utf8` pass finds the first invalid
+//! byte; the parser takes no token past it and reports an error there.
+//!
 //! Memory in addition to the input: the open collections and members
 //! (proportional to the nesting depth), the token queue (bounded by the
 //! 1024-byte limit of a simple key), one buffer of the largest tested
@@ -58,9 +62,16 @@ use scanner::{Kind, NONE, Scanner, Token};
 
 /// Selects the members of a YAML stream that match the query.
 pub fn select(input: &[u8], query: &Query<'_>) -> Selection {
+    // YAML is Unicode text. The parser stops at the first byte that is not
+    // UTF-8, so the members before it are still found.
+    let valid = match std::str::from_utf8(input) {
+        Ok(_) => usize::MAX,
+        Err(e) => e.valid_up_to(),
+    };
     let mut parser = Parser {
         sc: Scanner::new(input),
         input,
+        valid,
         state: State::ImplicitDocumentStart,
         states: Vec::new(),
         handles: Vec::new(),
@@ -208,6 +219,9 @@ impl Selector<'_> {
 struct Parser<'a, 'q> {
     sc: Scanner<'a>,
     input: &'a [u8],
+    /// The length of the valid UTF-8 prefix of the input (`usize::MAX` if
+    /// all of it is valid).
+    valid: usize,
     state: State,
     states: Vec<State>,
     sel: Selector<'q>,
@@ -252,8 +266,14 @@ impl Parser<'_, '_> {
         self.state = self.states.pop().unwrap_or(State::End);
     }
 
+    /// The next token. A token that goes past the first byte that is not
+    /// UTF-8 is an error at that byte.
     fn peek(&mut self) -> Result<Token> {
-        self.sc.peek()
+        match self.sc.peek() {
+            Ok(t) if t.end <= self.valid => Ok(t),
+            Err(e) if e.offset <= self.valid => Err(e),
+            _ => err(self.valid, "invalid UTF-8"),
+        }
     }
 
     /// Takes the token `t` that [`Self::peek`] gave.

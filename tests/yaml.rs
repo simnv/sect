@@ -472,6 +472,30 @@ fn errors_return_the_members_before_the_error() {
 }
 
 #[test]
+fn invalid_utf8_is_an_error_at_its_byte() {
+    let doc = b"a: 1\nb: x\xffy\nc: 3\n";
+    let is_match = |b: &[u8]| b == b"1" || b == b"3";
+    let q = Query {
+        is_match: &is_match,
+        keys: true,
+        values: true,
+        scope: Scope::Own,
+    };
+    let s = select(doc, &q);
+    s.check(doc.len()).unwrap();
+    assert_eq!(s.members, [0..4]);
+    assert_eq!(
+        s.error.map(|e| (e.offset, e.message)),
+        Some((9, "invalid UTF-8".into()))
+    );
+    // In a comment too, and in a scalar that is not tested.
+    for doc in [&b"a: 1\n# \xc3\n"[..], b"k: [\"\xe2\x82\"]\n"] {
+        let s = select(doc, &q);
+        assert!(s.error.is_some_and(|e| e.message == "invalid UTF-8"));
+    }
+}
+
+#[test]
 fn keys_only_and_values_only() {
     let doc = "name: name\nlist: [name]\n";
     let keys = run(doc, "name", true, false, Scope::Own);
@@ -547,5 +571,41 @@ fn long_lines_and_large_flow_documents() {
     assert_eq!(
         &doc[s.members[0].clone()],
         "{\"id\": 99999, \"v\": \"x99999\"}"
+    );
+}
+
+/// Each prefix and each one-bit change of the fixtures: no panic, and the
+/// result invariants hold. A prefix that ends after a complete member keeps
+/// that member.
+#[test]
+fn prefixes_and_bit_flips_of_the_fixtures() {
+    let all = |_: &[u8]| true;
+    for doc in [K8S, ANSIBLE, HOME_ASSISTANT, COMPOSE] {
+        let doc = doc.as_bytes();
+        for scope in [Scope::Own, Scope::Parent(2), Scope::Top] {
+            let q = Query {
+                is_match: &all,
+                keys: true,
+                values: true,
+                scope,
+            };
+            for end in 0..=doc.len() {
+                let s = select(&doc[..end], &q);
+                s.check(end).unwrap();
+            }
+            let mut copy = doc.to_vec();
+            for i in 0..copy.len() {
+                copy[i] ^= 1;
+                select(&copy, &q).check(copy.len()).unwrap();
+                copy[i] ^= 1;
+            }
+        }
+    }
+    // The first top-level member of the manifest is complete after "v1".
+    let cut = K8S.find("v1\n").unwrap() + 2;
+    let s = run(&K8S[..cut + 1], "v1", true, true, Scope::Own);
+    assert_eq!(
+        &K8S[s.members[0].clone()],
+        "# Service and deployment of the web app\napiVersion: v1"
     );
 }
