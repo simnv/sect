@@ -73,8 +73,26 @@ impl<'a> Text<'a> {
     /// continues where the first one stopped.
     pub fn process<R: Read, W: Write>(
         &mut self,
+        input: R,
+        rest: &mut Vec<u8>,
+        sink: &mut Sink<W>,
+    ) -> Result<(), Error> {
+        self.process_prefetched(input, rest, 0, sink)
+    }
+
+    /// Space to probe for a BOM without copying ordinary input.
+    pub(crate) fn input_prefix(&mut self) -> &mut [u8] {
+        if self.buf.len() < CHUNK {
+            self.buf.resize(CHUNK, 0);
+        }
+        &mut self.buf[..3]
+    }
+
+    pub(crate) fn process_prefetched<R: Read, W: Write>(
+        &mut self,
         mut input: R,
         rest: &mut Vec<u8>,
+        prefetched: usize,
         sink: &mut Sink<W>,
     ) -> Result<(), Error> {
         let Text { opts, buf } = self;
@@ -86,6 +104,8 @@ impl<'a> Text<'a> {
         let mut filled = rest.len();
         buf[..filled].copy_from_slice(rest);
         rest.clear();
+        debug_assert!(filled == 0 || prefetched == 0);
+        filled += prefetched;
         // The bytes before `scan_from` have no LF.
         let mut scan_from = 0;
         let mut eof = false;

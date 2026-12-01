@@ -2,7 +2,12 @@
 
 use std::ffi::OsString;
 
+use encoding_rs::Encoding;
+
+use crate::encoding;
 use crate::text::Select;
+
+pub use crate::encoding::OutputEncoding;
 
 /// Input format (`-f`). Only text mode exists in this milestone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -19,6 +24,7 @@ pub struct Config {
     pub patterns: Vec<String>,
     pub ignore_case: bool,
     pub fixed_strings: bool,
+    pub cisco: bool,
     pub select: Select,
     pub invert: bool,
     pub count: bool,
@@ -31,6 +37,8 @@ pub struct Config {
     /// Flush the output after each line (`--line-buffered`).
     pub line_buffered: bool,
     pub format: Format,
+    pub encoding: Option<&'static Encoding>,
+    pub output_encoding: Option<OutputEncoding>,
     pub no_filename: bool,
     /// Input operands. Empty: stdin. `-` is stdin.
     pub files: Vec<OsString>,
@@ -42,6 +50,7 @@ impl Default for Config {
             patterns: Vec::new(),
             ignore_case: false,
             fixed_strings: false,
+            cisco: false,
             select: Select::Own,
             invert: false,
             count: false,
@@ -53,6 +62,8 @@ impl Default for Config {
             tab_width: 4,
             line_buffered: false,
             format: Format::Auto,
+            encoding: None,
+            output_encoding: None,
             no_filename: false,
             files: Vec::new(),
         }
@@ -65,6 +76,7 @@ pub enum Action {
     Run(Config),
     Help,
     Version,
+    EncodingList,
 }
 
 pub const USAGE: &str = "\
@@ -79,6 +91,7 @@ Options:
   -e, --regexp RE        Section pattern (repeatable; a line matches if one matches)
   -i, --ignore-case      Match without case
   -F, --fixed-strings    Patterns are literal strings
+      --cisco            Use Cisco regex boundaries (_)
   -p, --parent[=N]       Select the section of the ancestor N levels up of each
                          match (default 1; -pp is 2, -p3 is 3)
   -t, --top              Select the top-level section of each match
@@ -92,6 +105,9 @@ Options:
       --tab-width N      Width of a tab for indentation, 1 to 255 (default 4)
       --line-buffered    Flush the output after each line
   -f, --format FMT       Input format: auto (default) or text
+      --encoding ENC     Input encoding (default auto; 'list' prints names)
+      --output-encoding ENC
+                         Output encoding, or 'same' to use the input encoding
       --no-filename      Do not print file headers
   -h, --help             Print this help
       --version          Print the version
@@ -121,6 +137,10 @@ where
             Short('e') | Long("regexp") => cfg.patterns.push(text(parser.value())?),
             Short('i') | Long("ignore-case") => cfg.ignore_case = true,
             Short('F') | Long("fixed-strings") => cfg.fixed_strings = true,
+            Long("cisco") => {
+                no_value(&mut parser, "--cisco")?;
+                cfg.cisco = true;
+            }
             Short('p') => parent += 1,
             Long("parent") => {
                 parent += match parser.optional_value() {
@@ -162,6 +182,22 @@ where
                     }
                 };
             }
+            Long("encoding") => {
+                let name = text(parser.value())?;
+                cfg.encoding = match name.as_str() {
+                    "auto" => None,
+                    "list" => return Ok(Action::EncodingList),
+                    _ => Some(encoding::named("--encoding", &name)?),
+                };
+            }
+            Long("output-encoding") => {
+                let name = text(parser.value())?;
+                cfg.output_encoding = Some(if name == "same" {
+                    OutputEncoding::Same
+                } else {
+                    OutputEncoding::Named(encoding::named("--output-encoding", &name)?)
+                });
+            }
             Long("no-filename") => cfg.no_filename = true,
             Long("line-buffered") => cfg.line_buffered = true,
             Short('h') => return Ok(Action::Help),
@@ -175,8 +211,8 @@ where
             }
             Short('r' | 'g' | 'l' | 'o' | 'k' | 'V')
             | Long(
-                "recursive" | "glob" | "files-with-matches" | "color" | "colour" | "encoding"
-                | "cisco" | "output" | "key" | "value",
+                "recursive" | "glob" | "files-with-matches" | "color" | "colour" | "output" | "key"
+                | "value",
             ) => {
                 let name = match arg {
                     Short(c) => format!("-{c}"),
@@ -188,6 +224,9 @@ where
             Value(v) => positional.push(v),
             _ => return Err(arg.unexpected().to_string()),
         }
+    }
+    if cfg.cisco && cfg.fixed_strings {
+        return Err("--cisco cannot be used with --fixed-strings (-F)".into());
     }
     if parent > 255 {
         return Err(format!("parent level {parent} is too large: use 1 to 255"));
@@ -463,7 +502,7 @@ mod tests {
             &["-f", "json", "p"],
             &["-f", "csv", "p"],
             &["-r", "p"],
-            &["--cisco", "p"],
+            &["--cisco", "-F", "p"],
             &["--color=never", "p"],
             &["-c=1", "p"],
             &["-e"],
