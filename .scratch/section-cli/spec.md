@@ -50,7 +50,7 @@ sect [OPTIONS] (-e PATTERN | --begin RE | --until RE | --include RE | --exclude 
 | `-l, --files-with-matches` | Print only the names of files with a selection. |
 | `--no-filename` | Do not print file headers. |
 | `--color WHEN` | `auto` (default), `always`, `never`. `NO_COLOR` is obeyed. |
-| `--encoding ENC` | `auto` (default), `utf-8`, `utf-16le`, `utf-16be`. |
+| `--encoding ENC` | `auto` (default) or an encoding name as in `iconv -f`: `utf-8`, `utf-16le`, `utf-16be`, `windows-1251`, `cp866`, `koi8-r`, `iso-8859-1`, `shift_jis`, `gbk` and the other names of the WHATWG Encoding Standard. |
 | `-h, --help`, `--version` | Usual meaning. |
 
 `-p` and `-t` together: `-t` wins. `-i`, `-F` and `--cisco` apply to all patterns of the run, the line-filter patterns included. `-F` and `--cisco` together is a usage error.
@@ -127,7 +127,9 @@ Default mode and `-v` in default mode use constant memory (plus pending blank li
 - Input that starts with a UTF-16 LE or BE byte-order mark is decoded, and the output is UTF-8.
 - A UTF-8 byte-order mark is skipped for matching and is not printed.
 - All other input is processed as bytes and copied unchanged. CRLF stays CRLF.
-- `--encoding` overrides the detection.
+- `--encoding NAME` overrides the detection. The names are those of the WHATWG Encoding Standard as the `encoding_rs` crate implements them (about 40 encodings with their usual aliases, for example `cp1251`, `windows-1251`, `koi8-r`, `cp866`/`ibm866`, `latin1`, `shift_jis`, `euc-jp`, `gbk`, `gb18030`, `big5`, `euc-kr`). The system `iconv` library is not used: the binary stays static and equal on all platforms. An unknown name is a usage error that lists the supported names. `--encoding list` prints the names.
+- With a named encoding other than UTF-8, the input is decoded, patterns match the decoded text (so a Cyrillic pattern finds text in a `cp1251` file), and the output is UTF-8. A byte sequence that is not valid in the encoding becomes U+FFFD.
+- Without `--encoding`, there is no guess of legacy encodings: input without a byte-order mark stays on the byte path. ASCII patterns then still work on all ASCII-compatible encodings.
 
 ## 6. Format detection
 
