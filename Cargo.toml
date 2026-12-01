@@ -21,6 +21,7 @@ path = "src/bin/section.rs"
 [dependencies]
 lexopt = "0.3.2"
 memchr = "2.8.3"
+quick-xml = "0.42.0"
 regex-automata = "0.4.19"
 regex-syntax = "0.8.12"
 
