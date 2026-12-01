@@ -32,6 +32,17 @@ D = args.dir
 MAC = platform.system() == "Darwin"
 
 
+def low_power():
+    """True if macOS runs in low power mode (`pmset -g`: powermode 1)."""
+    if not MAC:
+        return False
+    out = subprocess.run(["pmset", "-g"], capture_output=True, text=True, check=False).stdout
+    return any(line.split()[:2] == ["powermode", "1"] for line in out.splitlines())
+
+
+LOW_POWER = low_power()
+
+
 def path(name):
     return os.path.join(D, name)
 
@@ -83,9 +94,18 @@ def rss_mib(shell_cmd):
 rows = []
 
 
-def row(name, inp, target, measured, ok):
-    rows.append((name, inp, target, measured, "Pass" if ok else "**Fail**"))
-    print(f"{'PASS' if ok else 'FAIL'}  {name}: {measured}", file=sys.stderr)
+def row(name, inp, target, measured, ok, absolute=True, rg_ok=None):
+    """`absolute`: the gate has a floor that is valid only at full power.
+    `rg_ok`: result of the ratio against rg (None: no ratio)."""
+    if LOW_POWER and absolute:
+        if rg_ok is None:
+            status = "not valid in low power mode"
+        else:
+            status = ("Pass" if rg_ok else "**Fail**") + " (rg ratio only; floor not valid in low power mode)"
+    else:
+        status = "Pass" if ok else "**Fail**"
+    rows.append((name, inp, target, measured, status))
+    print(f"{status}  {name}: {measured}", file=sys.stderr)
 
 
 def want(name):
@@ -99,13 +119,15 @@ def throughput_gate(name, file, sect_args, floor, rg_ratio=None, rg_args=None):
     s = gbps([SECT, *sect_args, path(file)], size)
     text = f"{s:.2f} GB/s"
     ok = s >= floor
+    rg_ok = None
     target = f">= {floor} GB/s"
     if rg_ratio is not None and RG:
         r = gbps([args.rg, *(rg_args or sect_args), path(file)], size)
-        ok = ok and s >= rg_ratio * r
+        rg_ok = s >= rg_ratio * r
+        ok = ok and rg_ok
         text += f" ({s / r:.2f}x rg {r:.2f})"
         target += f" and >= {rg_ratio}x rg"
-    row(name, file, target, text, ok)
+    row(name, file, target, text, ok, rg_ok=rg_ok)
 
 
 A = "cisco_1gb.cfg"
@@ -113,12 +135,13 @@ E = "huge_block_500mb.cfg"
 
 if want("start-up"):
     t = timed([SECT, "--version"], 30, warm=5) * 1e3
-    text, ok = f"{t:.2f} ms", t <= 5.0
+    text, ok, rg_ok = f"{t:.2f} ms", t <= 5.0, None
     if RG:
         r = timed([args.rg, "--version"], 30, warm=5) * 1e3
         text += f" (rg {r:.2f} ms)"
-        ok = ok and t <= r
-    row("Start-up (`--version`)", "none", "<= 5.0 ms and <= rg", text, ok)
+        rg_ok = t <= r
+        ok = ok and rg_ok
+    row("Start-up (`--version`)", "none", "<= 5.0 ms and <= rg", text, ok, rg_ok=rg_ok)
     t = timed([SECT, r"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+ 255"], 30, warm=5) * 1e3
     row("Start-up (empty stdin, regex)", "/dev/null", "<= 6.0 ms", f"{t:.2f} ms", t <= 6.0)
 
@@ -156,7 +179,7 @@ for mode, extra in [("default", ""), ("-v", "-v ")]:
         small, full = run(50_000_000), run(0)
         ok = full <= 5.0 and full - small <= 0.5
         row(name, f"{A} via stdin", "<= 5.0 MiB, growth <= 0.5 MiB (50 MB to 1 GB)",
-            f"{full:.2f} MiB (50 MB: {small:.2f})", ok)
+            f"{full:.2f} MiB (50 MB: {small:.2f})", ok, absolute=False)
 
 name = "Worst-case `-t` RSS (single block piped to wc)"
 if want(name):
@@ -165,10 +188,12 @@ if want(name):
         lines = sum(chunk.count(b"\n") for chunk in iter(lambda: f.read(1 << 24), b""))
     limit = (1.05 * size + 24 * lines) / 2**20
     m = rss_mib(f"TIME {shlex.quote(SECT)} -t NEEDLE_AT_END {shlex.quote(path(E))} | wc -c")
-    row(name, E, f"<= 1.05 B + 24 L = {limit:.0f} MiB", f"{m:.0f} MiB", m <= limit)
+    row(name, E, f"<= 1.05 B + 24 L = {limit:.0f} MiB", f"{m:.0f} MiB", m <= limit, absolute=False)
     m = rss_mib(f"TIME {shlex.quote(SECT)} -p -c NEEDLE_AT_END {shlex.quote(path(E))}")
-    row("Worst-case `-p -c` RSS (single block)", E, f"<= {limit:.0f} MiB", f"{m:.0f} MiB", m <= limit)
+    row("Worst-case `-p -c` RSS (single block)", E, f"<= {limit:.0f} MiB", f"{m:.0f} MiB", m <= limit,
+        absolute=False)
 
+print(f"Power mode: {'low power' if LOW_POWER else 'normal'}\n")
 print("| Gate | Input | Target | Measured | Status |")
 print("|---|---|---|---|---|")
 for r in rows:
