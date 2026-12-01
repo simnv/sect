@@ -318,7 +318,7 @@ impl Stream<'_> {
                 sink.section();
                 run = start;
                 if self.emit_selected && numbers {
-                    sink.lines(&chunk[start..end], *lineno, true)?;
+                    sink.line(&chunk[start..end], *lineno, true)?;
                     run = end;
                 }
                 *lineno += 1;
@@ -351,7 +351,7 @@ impl Stream<'_> {
                     }
                     if self.emit_selected && numbers {
                         let matched = search.is_match_at(at, end);
-                        sink.lines(&chunk[at..end], *lineno, matched)?;
+                        sink.line(&chunk[at..end], *lineno, matched)?;
                         run = end;
                     }
                 }
@@ -695,7 +695,12 @@ impl BlockOutput<'_> {
                 let start = self.pos;
                 self.pending = n;
                 self.locate();
-                sink.lines(&self.bytes[start..self.pos], self.lineno, matched)?;
+                let lines = &self.bytes[start..self.pos];
+                if n == 1 {
+                    sink.line(lines, self.lineno, matched)?;
+                } else {
+                    sink.lines(lines, self.lineno, matched)?;
+                }
             } else {
                 self.pending += n;
             }

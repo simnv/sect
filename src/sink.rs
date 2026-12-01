@@ -192,6 +192,26 @@ impl<W: Write> Sink<W> {
         Ok(())
     }
 
+    /// Outputs exactly one complete line (the last line of the input can
+    /// have no LF), with its input line number and "matched" mark.
+    #[inline]
+    pub fn line(&mut self, line: &[u8], number: u64, matched: bool) -> io::Result<()> {
+        if self.include.is_some() || self.exclude.is_some() {
+            return self.lines(line, number, matched);
+        }
+        match self.count {
+            Some(Count::Sections) => Ok(()),
+            Some(Count::Lines) => {
+                self.out.n += 1;
+                Ok(())
+            }
+            None => {
+                let numbers = self.numbers.then_some((number, matched));
+                self.out.line(line, numbers)
+            }
+        }
+    }
+
     /// Called after each input chunk.
     #[inline]
     pub fn chunk_done(&mut self) -> io::Result<()> {
@@ -253,8 +273,10 @@ impl<W: Write> Output<W> {
     fn line(&mut self, line: &[u8], number: Option<(u64, bool)>) -> io::Result<()> {
         self.begin()?;
         if let Some((n, matched)) = number {
-            write_number(&mut self.w, n)?;
-            self.w.write_all(if matched { b":" } else { b"-" })?;
+            let mut buf = [0u8; 21];
+            let digits = number_digits(&mut buf[..20], n);
+            buf[20] = if matched { b':' } else { b'-' };
+            self.w.write_all(&buf[20 - digits..])?;
         }
         self.w.write_all(line)?;
         self.ends_lf = line.last() == Some(&b'\n');
@@ -266,9 +288,10 @@ impl<W: Write> Output<W> {
     }
 }
 
-/// Writes a decimal number without allocation.
-fn write_number(w: &mut impl Write, mut n: u64) -> io::Result<()> {
-    let mut buf = [0u8; 20];
+/// Writes the decimal digits of `n` at the end of `buf` (20 bytes) and
+/// returns their number.
+#[inline]
+fn number_digits(buf: &mut [u8], mut n: u64) -> usize {
     let mut i = buf.len();
     loop {
         i -= 1;
@@ -278,7 +301,14 @@ fn write_number(w: &mut impl Write, mut n: u64) -> io::Result<()> {
             break;
         }
     }
-    w.write_all(&buf[i..])
+    buf.len() - i
+}
+
+/// Writes a decimal number without allocation.
+fn write_number(w: &mut impl Write, n: u64) -> io::Result<()> {
+    let mut buf = [0u8; 20];
+    let digits = number_digits(&mut buf, n);
+    w.write_all(&buf[20 - digits..])
 }
 
 #[cfg(test)]
