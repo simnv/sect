@@ -79,7 +79,8 @@ Options:
   -e, --regexp RE        Section pattern (repeatable; a line matches if one matches)
   -i, --ignore-case      Match without case
   -F, --fixed-strings    Patterns are literal strings
-  -p, --parent           Select the section of the parent of each match
+  -p, --parent[=N]       Select the section of the ancestor N levels up of each
+                         match (default 1; -pp is 2, -p3 is 3)
   -t, --top              Select the top-level section of each match
   -v, --invert           Print all lines except the selected sections
   -c, --count            Print only the number of selected sections
@@ -109,14 +110,24 @@ where
 
     let mut cfg = Config::default();
     let mut positional: Vec<OsString> = Vec::new();
-    let (mut parent, mut top) = (false, false);
+    // Sum of the parent levels (spec 3: each -p adds one, -pN and
+    // --parent=N add N).
+    let mut parent: u32 = 0;
+    let mut top = false;
+    let args = split_parent_levels(args.into_iter().map(Into::into).collect());
     let mut parser = lexopt::Parser::from_args(args);
     while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
         match arg {
             Short('e') | Long("regexp") => cfg.patterns.push(text(parser.value())?),
             Short('i') | Long("ignore-case") => cfg.ignore_case = true,
             Short('F') | Long("fixed-strings") => cfg.fixed_strings = true,
-            Short('p') | Long("parent") => parent = true,
+            Short('p') => parent += 1,
+            Long("parent") => {
+                parent += match parser.optional_value() {
+                    None => 1,
+                    Some(value) => level(&text(Ok(value))?)?,
+                };
+            }
             Short('t') | Long("top") => top = true,
             Short('v') | Long("invert") => cfg.invert = true,
             Short('c') | Long("count") => cfg.count = true,
@@ -178,10 +189,13 @@ where
             _ => return Err(arg.unexpected().to_string()),
         }
     }
+    if parent > 255 {
+        return Err(format!("parent level {parent} is too large: use 1 to 255"));
+    }
     cfg.select = if top {
         Select::Top
-    } else if parent {
-        Select::Parent
+    } else if parent > 0 {
+        Select::Parent(parent as u8)
     } else {
         Select::Own
     };
@@ -197,6 +211,103 @@ where
     }
     cfg.files = operands.collect();
     Ok(Action::Run(cfg))
+}
+
+/// A parent level: a number from 1 to 255.
+fn level(value: &str) -> Result<u32, String> {
+    match value.parse::<u8>() {
+        Ok(n) if n > 0 => Ok(u32::from(n)),
+        _ => Err(format!(
+            "invalid parent level '{value}': use a number from 1 to 255"
+        )),
+    }
+}
+
+/// Short options that take a value: the rest of their word, or the next
+/// argument, is the value.
+const SHORT_WITH_VALUE: &[char] = &['e', 'f', 'g', 'o'];
+
+/// Long options that take a value (as the next argument if there is no `=`).
+const LONG_WITH_VALUE: &[&str] = &[
+    "--regexp",
+    "--begin",
+    "--until",
+    "--include",
+    "--exclude",
+    "--tab-width",
+    "--format",
+    "--glob",
+    "--color",
+    "--colour",
+    "--encoding",
+    "--output",
+    "--output-encoding",
+];
+
+/// Rewrites a short `p` with attached digits (`-p2`, `-vp3n`) as
+/// `--parent=N`, because `lexopt` does not split digits from a short option.
+/// Values of options (`-ep2`, `-e -p2`) and the arguments after `--` stay
+/// unchanged.
+fn split_parent_levels(args: Vec<OsString>) -> Vec<OsString> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let Some(word) = arg.to_str() else {
+            out.push(arg);
+            continue;
+        };
+        if word == "--" {
+            out.push(arg);
+            out.extend(args.by_ref());
+            break;
+        }
+        if word.starts_with("--") {
+            let takes_value = !word.contains('=') && LONG_WITH_VALUE.contains(&word);
+            out.push(arg);
+            if takes_value {
+                out.extend(args.next());
+            }
+            continue;
+        }
+        if !word.starts_with('-') || word.len() < 2 {
+            out.push(arg);
+            continue;
+        }
+        let chars: Vec<char> = word[1..].chars().collect();
+        let mut cluster = String::from("-");
+        let mut i = 0;
+        let mut value_follows = false;
+        while i < chars.len() {
+            let c = chars[i];
+            if SHORT_WITH_VALUE.contains(&c) {
+                cluster.extend(&chars[i..]);
+                value_follows = i + 1 == chars.len();
+                break;
+            }
+            let digits = chars[i + 1..]
+                .iter()
+                .take_while(|d| d.is_ascii_digit())
+                .count();
+            if c == 'p' && digits > 0 {
+                if cluster.len() > 1 {
+                    out.push(OsString::from(std::mem::replace(&mut cluster, "-".into())));
+                }
+                let level: String = chars[i + 1..i + 1 + digits].iter().collect();
+                out.push(OsString::from(format!("--parent={level}")));
+                i += 1 + digits;
+                continue;
+            }
+            cluster.push(c);
+            i += 1;
+        }
+        if cluster.len() > 1 {
+            out.push(OsString::from(cluster));
+        }
+        if value_follows {
+            out.extend(args.next());
+        }
+    }
+    out
 }
 
 /// `--help=x` and `--version=x` are usage errors (spec 3).
@@ -259,7 +370,7 @@ mod tests {
             "-z",
         ]);
         assert!(c.invert && c.line_number);
-        assert_eq!(c.select, Select::Parent);
+        assert_eq!(c.select, Select::Parent(1));
         assert_eq!(c.patterns, ["x", "y"]);
         assert_eq!(c.tab_width, 4);
         assert_eq!(c.format, Format::Text);
@@ -267,6 +378,54 @@ mod tests {
         assert_eq!(run(&["-p", "-t", "x"]).select, Select::Top);
         assert_eq!(run(&["-e", "-x"]).patterns, ["-x"]);
         assert_eq!(run(&["--", "-x"]).patterns, ["-x"]);
+    }
+
+    #[test]
+    fn parent_levels() {
+        let level = |args: &[&str]| run(args).select;
+        assert_eq!(level(&["-p", "x"]), Select::Parent(1));
+        assert_eq!(level(&["-pp", "x"]), Select::Parent(2));
+        assert_eq!(level(&["-ppp", "x"]), Select::Parent(3));
+        assert_eq!(level(&["-p", "-p", "x"]), Select::Parent(2));
+        assert_eq!(level(&["-p2", "x"]), Select::Parent(2));
+        assert_eq!(level(&["-p17", "x"]), Select::Parent(17));
+        assert_eq!(level(&["-vp3n", "x"]), Select::Parent(3));
+        assert_eq!(level(&["--parent", "x"]), Select::Parent(1));
+        assert_eq!(level(&["--parent=2", "x"]), Select::Parent(2));
+        assert_eq!(level(&["--parent=255", "x"]), Select::Parent(255));
+        assert_eq!(level(&["-p255", "x"]), Select::Parent(255));
+        assert_eq!(level(&["-t", "-pp", "x"]), Select::Top);
+        let c = run(&["-vp3n", "x"]);
+        assert!(c.invert && c.line_number);
+        // A separate word is never the level.
+        let c = run(&["-p", "2", "file"]);
+        assert_eq!(c.select, Select::Parent(1));
+        assert_eq!(c.patterns, ["2"]);
+        assert_eq!(c.files, ["file"]);
+        let c = run(&["--parent", "2"]);
+        assert_eq!(c.patterns, ["2"]);
+        // Digits after a value option are its value.
+        assert_eq!(run(&["-ep2"]).patterns, ["p2"]);
+        assert_eq!(run(&["-e", "-p2"]).patterns, ["-p2"]);
+        assert_eq!(run(&["--regexp", "-p2"]).patterns, ["-p2"]);
+        assert_eq!(run(&["--", "-p2"]).patterns, ["-p2"]);
+        let e = parse(["-fp2", "-e", "x"]).unwrap_err();
+        assert!(e.contains("format 'p2'"), "-f takes the value p2: {e}");
+    }
+
+    #[test]
+    fn parent_level_errors() {
+        for args in [
+            &["-p0", "x"][..],
+            &["-p256", "x"],
+            &["--parent=0", "x"],
+            &["--parent=256", "x"],
+            &["--parent=x", "x"],
+            &["--parent=", "x"],
+            &["-p200", "-p100", "x"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]

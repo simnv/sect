@@ -234,7 +234,17 @@ fn model(input: &[u8], o: &Opts) -> (Vec<u8>, bool) {
     for i in (0..n).filter(|&i| matched[i]) {
         let h = match o.select {
             Select::Own => i,
-            Select::Parent => parent(i).unwrap_or(i),
+            Select::Parent(level) => {
+                // The ancestor `level` levels up; the top if there are fewer.
+                let mut t = i;
+                for _ in 0..level {
+                    match parent(t) {
+                        Some(p) => t = p,
+                        None => break,
+                    }
+                }
+                t
+            }
             Select::Top => {
                 let mut t = i;
                 while let Some(p) = parent(t) {
@@ -384,7 +394,13 @@ fn random_opts(rng: &mut Rng) -> Opts {
     };
     Opts {
         section,
-        select: [Select::Own, Select::Own, Select::Parent, Select::Top][rng.below(4)],
+        select: match rng.below(6) {
+            0 | 1 => Select::Own,
+            2 => Select::Parent(1),
+            3 => Select::Parent(1 + rng.below(4) as u8),
+            4 => Select::Parent([5, 255][rng.below(2)]),
+            _ => Select::Top,
+        },
         invert: rng.chance(25),
         count: rng.chance(15),
         numbers: rng.chance(30),
@@ -463,7 +479,12 @@ fn engine_matches_the_model_for_all_read_sizes() {
     let mut rng = Rng(7);
     for &input in inputs {
         for pattern in patterns {
-            for select in [Select::Own, Select::Parent, Select::Top] {
+            for select in [
+                Select::Own,
+                Select::Parent(1),
+                Select::Parent(2),
+                Select::Top,
+            ] {
                 for invert in [false, true] {
                     for numbers in [false, true] {
                         for count in [false, true] {

@@ -24,8 +24,9 @@ pub enum Select {
     /// Its own section.
     #[default]
     Own,
-    /// The section of its parent (`-p`).
-    Parent,
+    /// The section of its ancestor this many levels up (`-p`, `-pp`,
+    /// `--parent=N`); the top if there are fewer ancestors.
+    Parent(u8),
     /// The section of its top (`-t`).
     Top,
 }
@@ -214,10 +215,14 @@ impl<'a> Engine<'a> {
                         pending_lineno: 0,
                         pending_owned: Vec::new(),
                     }),
-                    Select::Parent | Select::Top => Kind::Blocks(Blocks {
+                    Select::Parent(_) | Select::Top => Kind::Blocks(Blocks {
                         matcher,
                         tab: opts.tab_width,
                         top: opts.select == Select::Top,
+                        level: match opts.select {
+                            Select::Parent(level) => usize::from(level),
+                            _ => usize::MAX,
+                        },
                         invert: opts.invert,
                         emit: sink.wants_lines(),
                         lines: Vec::new(),
@@ -445,6 +450,8 @@ struct Blocks<'a> {
     matcher: &'a Matcher,
     tab: usize,
     top: bool,
+    /// Levels up from a match to the selected ancestor (`usize::MAX`: top).
+    level: usize,
     invert: bool,
     emit: bool,
     lines: Vec<BlockLine>,
@@ -516,12 +523,13 @@ impl Blocks<'_> {
             });
             if width.is_some() {
                 if matched {
-                    let target = if self.top {
-                        self.stack.first()
-                    } else {
-                        self.stack.last()
+                    // The ancestor `level` levels up, the top if there are
+                    // fewer ancestors, the line itself if it has none.
+                    let depth = self.stack.len();
+                    let target = match depth {
+                        0 => index,
+                        _ => self.stack[depth.saturating_sub(self.level)],
                     };
-                    let target = target.copied().unwrap_or(index);
                     self.lines[target].selected = true;
                 }
                 self.stack.push(index);
@@ -616,7 +624,7 @@ mod tests {
     #[test]
     fn blank_lines_before_the_first_block_are_not_held() {
         let m = Matcher::new(&["x".into()], MatchOptions::default()).unwrap();
-        for select in [Select::Parent, Select::Top] {
+        for select in [Select::Parent(1), Select::Top] {
             for invert in [false, true] {
                 let mut out = Vec::new();
                 let mut sink = Sink::new(&mut out, SinkOptions::default());
