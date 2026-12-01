@@ -80,6 +80,39 @@ mod tests {
         assert_eq!(indent(b"", 8), None);
     }
 
+    /// Exact tab stops for all accepted tab widths (1 to 255).
+    #[test]
+    fn indent_is_exact_for_all_tab_widths() {
+        let samples: [&[u8]; 6] = [
+            b"\tx",
+            b" \tx",
+            b"\t\t \tx",
+            b"       \t x",
+            b"\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\tx",
+            b"  \t   \t\t    \t x",
+        ];
+        for tab in 1..=255 {
+            let mut widths = Vec::new();
+            for s in samples {
+                let mut col = 0;
+                for &b in s.iter().take_while(|&&b| b == b' ' || b == b'\t') {
+                    col += if b == b' ' { 1 } else { tab - col % tab };
+                }
+                assert_eq!(indent(s, tab), Some(col), "tab {tab}, {s:?}");
+                widths.push(col);
+            }
+            // The order of two indentations is the order of their columns.
+            for (i, a) in samples.iter().enumerate() {
+                for (j, b) in samples.iter().enumerate() {
+                    assert_eq!(
+                        indent(a, tab).cmp(&indent(b, tab)),
+                        widths[i].cmp(&widths[j])
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn line_counting() {
         assert_eq!(count_lines(b""), 0);

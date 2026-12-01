@@ -28,6 +28,8 @@ pub struct Config {
     pub exclude: Vec<String>,
     pub line_number: bool,
     pub tab_width: usize,
+    /// Flush the output after each line (`--line-buffered`).
+    pub line_buffered: bool,
     pub format: Format,
     pub no_filename: bool,
     /// Input operands. Empty: stdin. `-` is stdin.
@@ -49,6 +51,7 @@ impl Default for Config {
             exclude: Vec::new(),
             line_number: false,
             tab_width: 8,
+            line_buffered: false,
             format: Format::Auto,
             no_filename: false,
             files: Vec::new(),
@@ -85,7 +88,8 @@ Options:
       --include RE       After selection, keep only the lines that match RE
       --exclude RE       After selection, drop the lines that match RE
   -n, --line-number      Prefix each line with its line number
-      --tab-width N      Width of a tab for indentation (default 8)
+      --tab-width N      Width of a tab for indentation, 1 to 255 (default 8)
+      --line-buffered    Flush the output after each line
   -f, --format FMT       Input format: auto (default) or text
       --no-filename      Do not print file headers
   -h, --help             Print this help
@@ -123,11 +127,11 @@ where
             Short('n') | Long("line-number") => cfg.line_number = true,
             Long("tab-width") => {
                 let value = text(parser.value())?;
-                cfg.tab_width = match value.parse::<usize>() {
-                    Ok(n) if n > 0 => n,
+                cfg.tab_width = match value.parse::<u8>() {
+                    Ok(n) if n > 0 => usize::from(n),
                     _ => {
                         return Err(format!(
-                            "invalid tab width '{value}': use a number of 1 or more"
+                            "invalid tab width '{value}': use a number from 1 to 255"
                         ));
                     }
                 };
@@ -148,8 +152,16 @@ where
                 };
             }
             Long("no-filename") => cfg.no_filename = true,
-            Short('h') | Long("help") => return Ok(Action::Help),
-            Long("version") => return Ok(Action::Version),
+            Long("line-buffered") => cfg.line_buffered = true,
+            Short('h') => return Ok(Action::Help),
+            Long("help") => {
+                no_value(&mut parser, "--help")?;
+                return Ok(Action::Help);
+            }
+            Long("version") => {
+                no_value(&mut parser, "--version")?;
+                return Ok(Action::Version);
+            }
             Short('r' | 'g' | 'l' | 'o' | 'k' | 'V')
             | Long(
                 "recursive" | "glob" | "files-with-matches" | "color" | "colour" | "encoding"
@@ -185,6 +197,14 @@ where
     }
     cfg.files = operands.collect();
     Ok(Action::Run(cfg))
+}
+
+/// `--help=x` and `--version=x` are usage errors (spec 3).
+fn no_value(parser: &mut lexopt::Parser, name: &str) -> Result<(), String> {
+    match parser.optional_value() {
+        Some(_) => Err(format!("option '{name}' takes no value")),
+        None => Ok(()),
+    }
 }
 
 /// An option value or pattern as UTF-8 text.
@@ -250,6 +270,15 @@ mod tests {
     }
 
     #[test]
+    fn last_begin_and_until_are_used() {
+        let c = run(&["--begin", "a", "--begin=b", "--until", "c", "--until", "d"]);
+        assert_eq!(c.begin.as_deref(), Some("b"));
+        assert_eq!(c.until.as_deref(), Some("d"));
+        assert!(run(&["--line-buffered", "x"]).line_buffered);
+        assert_eq!(run(&["--tab-width", "255", "x"]).tab_width, 255);
+    }
+
+    #[test]
     fn help_and_version() {
         assert_eq!(parse(["-h"]), Ok(Action::Help));
         assert_eq!(parse(["x", "--help"]), Ok(Action::Help));
@@ -264,6 +293,9 @@ mod tests {
             &["-x", "p"],
             &["--tab-width", "0", "p"],
             &["--tab-width", "z", "p"],
+            &["--tab-width", "256", "p"],
+            &["--help=x"],
+            &["--version=1"],
             &["-f", "json", "p"],
             &["-f", "csv", "p"],
             &["-r", "p"],

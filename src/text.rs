@@ -51,52 +51,82 @@ pub enum Error {
 
 const CHUNK: usize = 256 * 1024;
 
-/// Processes one input in text mode.
-pub fn process<R: Read, W: Write>(
-    opts: &TextOptions,
-    mut input: R,
-    sink: &mut Sink<W>,
-) -> Result<(), Error> {
-    let mut engine = Engine::new(opts, sink);
-    let mut range = Range::new(opts);
-    let mut buf = vec![0u8; CHUNK];
-    let mut filled = 0;
-    loop {
-        if filled == buf.len() {
-            // One line is longer than the buffer.
-            buf.resize(buf.len() * 2, 0);
+/// The text engine of one run. It keeps one read buffer for all inputs.
+pub struct Text<'a> {
+    opts: TextOptions<'a>,
+    buf: Vec<u8>,
+}
+
+impl<'a> Text<'a> {
+    pub fn new(opts: TextOptions<'a>) -> Text<'a> {
+        Text {
+            opts,
+            buf: Vec::new(),
         }
-        let n = match input.read(&mut buf[filled..]) {
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                // Output what the complete input so far selects.
-                engine.finish(sink).map_err(Error::Output)?;
-                return Err(Error::Input(e));
-            }
-        };
-        let eof = n == 0;
-        let end = if eof {
-            filled
-        } else {
-            let old = filled;
-            filled += n;
-            match memchr::memrchr(b'\n', &buf[old..filled]) {
-                Some(i) => old + i + 1,
-                None => continue,
-            }
-        };
-        let done = range
-            .chunk(&buf[..end], &mut engine, sink)
-            .map_err(Error::Output)?;
-        sink.chunk_done().map_err(Error::Output)?;
-        if eof || done {
-            break;
-        }
-        buf.copy_within(end..filled, 0);
-        filled -= end;
     }
-    engine.finish(sink).map_err(Error::Output)
+
+    /// Processes one input. On entry, `rest` holds bytes of this input that
+    /// an earlier run read but did not use; they come before the bytes of
+    /// `input`. On return, `rest` holds the bytes read after the `--until`
+    /// line (empty at the end of the input), so that a second `-` operand
+    /// continues where the first one stopped.
+    pub fn process<R: Read, W: Write>(
+        &mut self,
+        mut input: R,
+        rest: &mut Vec<u8>,
+        sink: &mut Sink<W>,
+    ) -> Result<(), Error> {
+        let Text { opts, buf } = self;
+        let mut engine = Engine::new(opts, sink);
+        let mut range = Range::new(opts);
+        if buf.len() < CHUNK.max(rest.len()) {
+            buf.resize(CHUNK.max(rest.len()), 0);
+        }
+        let mut filled = rest.len();
+        buf[..filled].copy_from_slice(rest);
+        rest.clear();
+        // The bytes before `scan_from` have no LF.
+        let mut scan_from = 0;
+        let mut eof = false;
+        loop {
+            let end = if eof {
+                filled
+            } else {
+                memchr::memrchr(b'\n', &buf[scan_from..filled]).map_or(0, |i| scan_from + i + 1)
+            };
+            if end > 0 || eof {
+                let stop = range
+                    .chunk(&buf[..end], &mut engine, sink)
+                    .map_err(Error::Output)?;
+                sink.chunk_done().map_err(Error::Output)?;
+                if let Some(stop) = stop {
+                    rest.extend_from_slice(&buf[stop..filled]);
+                    break;
+                }
+                if eof {
+                    break;
+                }
+                buf.copy_within(end..filled, 0);
+                filled -= end;
+            }
+            scan_from = filled;
+            if filled == buf.len() {
+                // One line is longer than the buffer.
+                buf.resize(buf.len() * 2, 0);
+            }
+            match input.read(&mut buf[filled..]) {
+                Ok(0) => eof = true,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    // Output what the complete lines so far select.
+                    engine.finish(sink).map_err(Error::Output)?;
+                    return Err(Error::Input(e));
+                }
+            }
+        }
+        engine.finish(sink).map_err(Error::Output)
+    }
 }
 
 /// The range stage (spec 4.4, stage 1).
@@ -116,14 +146,14 @@ impl<'a> Range<'a> {
         }
     }
 
-    /// Gives the part of `chunk` inside the range to the engine. Returns true
-    /// when the range has ended.
+    /// Gives the part of `chunk` inside the range to the engine. When the
+    /// range ends in this chunk, returns the offset after the `--until` line.
     fn chunk<W: Write>(
         &mut self,
         chunk: &[u8],
         engine: &mut Engine,
         sink: &mut Sink<W>,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Option<usize>> {
         let mut start = 0;
         let mut until_from = 0;
         if !self.inside {
@@ -134,22 +164,18 @@ impl<'a> Range<'a> {
                 engine.lineno += count_lf(&chunk[..skip]);
             }
             let Some(at) = found else {
-                return Ok(false);
+                return Ok(None);
             };
             self.inside = true;
             start = at;
             until_from = line_end(chunk, at);
         }
-        let mut end = chunk.len();
-        let mut done = false;
-        if let Some(until) = self.until
-            && let Some(at) = until.lines(chunk, false).find(until_from)
-        {
-            end = line_end(chunk, at);
-            done = true;
-        }
-        engine.chunk(&chunk[start..end], sink)?;
-        Ok(done)
+        let stop = self
+            .until
+            .and_then(|until| until.lines(chunk, false).find(until_from))
+            .map(|at| line_end(chunk, at));
+        engine.chunk(&chunk[start..stop.unwrap_or(chunk.len())], sink)?;
+        Ok(stop)
     }
 }
 
@@ -446,6 +472,16 @@ impl Blocks<'_> {
         while at < chunk.len() {
             let end = line_end(chunk, at);
             let width = indent(content(&chunk[at..end]), self.tab);
+            if width.is_none() && self.lines.is_empty() {
+                // A blank line before the first block belongs to no block
+                // (spec 4.3): print it at once (-v) or drop it.
+                if self.invert && self.emit {
+                    sink.lines(&chunk[at..end], *lineno, false)?;
+                }
+                *lineno += 1;
+                at = end;
+                continue;
+            }
             if let Some(width) = width {
                 while let Some(&open) = self.stack.last() {
                     if self.lines[open].indent < Some(width) {
@@ -494,7 +530,9 @@ impl Blocks<'_> {
             *lineno += 1;
             at = end;
         }
-        self.owned.extend_from_slice(&chunk[self.base..]);
+        if !self.lines.is_empty() {
+            self.owned.extend_from_slice(&chunk[self.base..]);
+        }
         Ok(())
     }
 
@@ -553,5 +591,49 @@ impl Blocks<'_> {
     fn finish<W: Write>(&mut self, sink: &mut Sink<W>) -> io::Result<()> {
         self.base = 0;
         self.end_block(&[], sink)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::matcher::MatchOptions;
+    use crate::sink::SinkOptions;
+
+    fn options(matcher: &Matcher, select: Select, invert: bool) -> TextOptions<'_> {
+        TextOptions {
+            section: Some(matcher),
+            select,
+            invert,
+            begin: None,
+            until: None,
+            tab_width: 8,
+        }
+    }
+
+    /// Spec 4.3: under -p/-t, blank lines before the first block are not
+    /// held; they are dropped, or printed at once with -v.
+    #[test]
+    fn blank_lines_before_the_first_block_are_not_held() {
+        let m = Matcher::new(&["x".into()], MatchOptions::default()).unwrap();
+        for select in [Select::Parent, Select::Top] {
+            for invert in [false, true] {
+                let mut out = Vec::new();
+                let mut sink = Sink::new(&mut out, SinkOptions::default());
+                sink.start_file(b"-");
+                let opts = options(&m, select, invert);
+                let mut engine = Engine::new(&opts, &sink);
+                engine.chunk(b"\n \n\t\n", &mut sink).unwrap();
+                engine.chunk(b"\n", &mut sink).unwrap();
+                let Kind::Blocks(blocks) = &engine.kind else {
+                    panic!("block engine expected");
+                };
+                assert!(blocks.lines.is_empty() && blocks.owned.is_empty());
+                drop(engine);
+                drop(sink);
+                let want: &[u8] = if invert { b"\n \n\t\n\n" } else { b"" };
+                assert_eq!(out, want, "{select:?} invert={invert}");
+            }
+        }
     }
 }

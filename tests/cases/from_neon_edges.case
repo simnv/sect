@@ -1,0 +1,372 @@
+Additional text-mode edge cases: tabs, blank lines, option forms, stages, count, line numbers, errors.
+=== tab indentation with default tab width 8
+--- args
+^block
+--- input
+block
+	child-tab
+        child-8-spaces
+       not-child-7-spaces
+--- expected
+block
+	child-tab
+        child-8-spaces
+       not-child-7-spaces
+=== tab stop advances to next multiple of tab-width
+--- args
+^       seven
+--- input
+       seven
+	eight-by-tab
+       still-seven
+--- expected
+       seven
+	eight-by-tab
+=== custom tab-width 4 makes tab equal to 4 spaces
+--- args
+--tab-width=4
+^    four
+--- input
+    four
+	also-four-ends-section
+     five-is-child
+--- expected
+    four
+=== custom tab-width 4 makes space plus tab advance to 4
+--- args
+--tab-width
+4
+^  two
+--- input
+  two
+ 	four-is-child
+  sibling-two
+--- expected
+  two
+ 	four-is-child
+=== blank lines with spaces and tabs never match a section pattern
+--- args
+.*
+--- input
+   
+	
+a
+ b
+--- expected
+a
+ b
+=== invert keeps trailing blank lines after removed section
+--- args
+-v
+^def a
+--- input
+def a():
+    x = 1
+
+    y = 2
+
+def b():
+    pass
+--- expected
+
+def b():
+    pass
+=== invert keeps trailing blank lines at EOF
+--- args
+-v
+^a$
+--- input
+a
+ b
+
+--- expected
+
+=== dedented top-level blocks reset parent and top
+--- args
+-p
+child2
+--- input
+  first
+    child1
+ second
+   child2
+root
+  child3
+--- expected
+ second
+   child2
+=== top overrides parent when both -p and -t are given
+--- args
+-pt
+10\.0\.0\.1
+--- input
+router bgp 65000
+ address-family ipv4
+  neighbor 10.0.0.1 activate
+ address-family ipv6
+  neighbor fd00::1 activate
+router ospf 1
+--- expected
+router bgp 65000
+ address-family ipv4
+  neighbor 10.0.0.1 activate
+ address-family ipv6
+  neighbor fd00::1 activate
+=== invert with top removes whole top-level block
+--- args
+-vt
+10\.0\.0\.1
+--- input
+router bgp 65000
+ address-family ipv4
+  neighbor 10.0.0.1 activate
+ address-family ipv6
+  neighbor fd00::1 activate
+router ospf 1
+ router-id 1.1.1.1
+--- expected
+router ospf 1
+ router-id 1.1.1.1
+=== count with overlapping parent selections counts maximal sections only
+--- args
+-cp
+10\.0\.0\.1|address-family ipv6
+--- input
+router bgp 65000
+ address-family ipv4
+  neighbor 10.0.0.1 activate
+ address-family ipv6
+  neighbor fd00::1 activate
+router ospf 1
+--- expected
+1
+=== count with section pattern is unchanged by line filters
+--- args
+-c
+-e
+^interface
+--include
+nonexistent
+--- input
+interface Gi0/0
+ shutdown
+interface Gi0/1
+ no shutdown
+--- expected
+2
+=== line numbers mark nested section matches with colon
+--- args
+-n
+bgp
+--- input
+hostname r1
+router bgp 65000
+ bgp log-neighbor-changes
+ neighbor 10.0.0.1
+router ospf 1
+--- expected
+2:router bgp 65000
+3: bgp log-neighbor-changes
+4- neighbor 10.0.0.1
+=== line numbers with parent mark only the matching child with colon
+--- args
+-pn
+10\.0\.0\.1
+--- input
+router bgp 65000
+ address-family ipv4
+  neighbor 10.0.0.1 activate
+  neighbor 10.0.0.2 activate
+--- expected
+2- address-family ipv4
+3:  neighbor 10.0.0.1 activate
+4-  neighbor 10.0.0.2 activate
+=== line numbers preserve 1-based input line numbers after begin
+--- args
+-n
+--begin
+^router ospf
+-e
+router-id
+--- input
+hostname r1
+router bgp 1
+ neighbor 1.1.1.1
+router ospf 1
+ router-id 2.2.2.2
+--- expected
+5: router-id 2.2.2.2
+=== line numbers with invert use dash
+--- args
+-vn
+^a$
+--- input
+a
+ b
+c
+--- expected
+3-c
+=== begin and until with the same pattern does not stop on the begin line
+--- args
+--begin
+^---$
+--until
+^---$
+--- input
+before
+---
+inside 1
+inside 2
+---
+after
+--- expected
+---
+inside 1
+inside 2
+---
+=== repeatable include and exclude with ignore-case and fixed-strings
+--- args
+-iF
+-e
+[block]
+--include
+a.b
+--include
+c.d
+--exclude
+DROP.ME
+--- input
+[BLOCK]
+ a.b keep
+ axb skip
+ c.d drop.me
+ C.D keep2
+--- expected
+ a.b keep
+ C.D keep2
+=== double-dash ends options for pattern starting with dash
+--- args
+--
+-flag
+--- input
+other
+-flag
+ child
+next
+--- expected
+-flag
+ child
+=== -e accepts pattern starting with dash
+--- args
+-e
+-flag
+--- input
+other
+-flag
+ child
+next
+--- expected
+-flag
+ child
+=== format text and auto both run text mode
+--- args
+--format=text
+^a
+--- input
+a
+ b
+c
+--- expected
+a
+ b
+=== format auto short flag
+--- args
+-f
+auto
+^a
+--- input
+a
+ b
+c
+--- expected
+a
+ b
+=== empty input returns exit code 1
+--- args
+a
+--- input
+--- expected
+--- status
+1
+=== empty input with invert returns exit code 1
+--- args
+-v
+a
+--- input
+--- expected
+--- status
+1
+=== empty input with count prints zero and exit code 1
+--- args
+-c
+a
+--- input
+--- expected
+0
+--- status
+1
+=== invalid regex returns exit code 2
+--- args
+[unclosed
+--- input
+a
+--- expected
+--- status
+2
+=== zero tab-width returns exit code 2
+--- args
+--tab-width
+0
+a
+--- input
+a
+--- expected
+--- status
+2
+=== unsupported option --cisco returns exit code 2
+--- args
+--cisco
+a
+--- input
+a
+--- expected
+--- status
+2
+=== unsupported format json returns exit code 2
+--- args
+-f
+json
+a
+--- input
+a
+--- expected
+--- status
+2
+=== unsupported option -r returns exit code 2
+--- args
+-r
+a
+--- input
+a
+--- expected
+--- status
+2
+=== unsupported option -V returns exit code 2
+--- args
+-V
+a
+--- input
+a
+--- expected
+--- status
+2
