@@ -1,13 +1,17 @@
 //! Byte-range selection over a UTF-8 XML document.
+//!
+//! Space includes open elements, results, reusable attribute scratch sized
+//! to the widest tag, and temporary storage for an escaped or normalized run.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ops::Range;
 
 use quick_xml::encoding::EncodingError;
-use quick_xml::escape::{EscapeError, unescape};
+use quick_xml::errors::{IllFormedError, SyntaxError};
+use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::attributes::AttrError;
-use quick_xml::events::{BytesStart, BytesText, Event};
+use quick_xml::events::{BytesRef, BytesStart, BytesText, Event};
 use quick_xml::{Reader, XmlVersion};
 
 use crate::format::{FormatError, Query, Scope, Selection};
@@ -22,6 +26,7 @@ pub fn select(input: &[u8], query: &Query<'_>) -> Selection {
         root_seen: false,
         doctype_seen: false,
         version: XmlVersion::Implicit1_0,
+        check_literals: forbidden_literal(input).is_some(),
         result: Selection::default(),
     };
     if let Err(error) = engine.read() {
@@ -60,6 +65,7 @@ struct Engine<'input, 'query> {
     root_seen: bool,
     doctype_seen: bool,
     version: XmlVersion,
+    check_literals: bool,
     result: Selection,
 }
 
@@ -92,7 +98,7 @@ impl Engine<'_, '_> {
                     }
                     _ => bom + reader.error_position() as usize,
                 };
-                error_at(offset, error)
+                error_at(offset, reader_error(error))
             })?;
             match event {
                 Event::Start(tag) => self.open(start, &tag)?,
@@ -115,7 +121,11 @@ impl Engine<'_, '_> {
                     if start != bom {
                         return Err(error_at(start, "misplaced XML declaration"));
                     }
-                    self.version = decl.xml_version().map_err(|error| error_at(start, error))?;
+                    // The integration layer supplies UTF-8. Only the version
+                    // affects the character rules applied by this engine.
+                    if decl.version().is_ok_and(|version| version == "1.1") {
+                        self.version = XmlVersion::Explicit1_1;
+                    }
                 }
                 Event::DocType(_) => {
                     if self.root_seen || self.doctype_seen {
@@ -123,7 +133,17 @@ impl Engine<'_, '_> {
                     }
                     self.doctype_seen = true;
                 }
-                Event::Comment(_) | Event::PI(_) => {
+                Event::PI(pi) => {
+                    let target = pi.target();
+                    if !is_name(target) || target.eq_ignore_ascii_case("xml") {
+                        return Err(error_at(
+                            start + 2,
+                            "invalid XML processing instruction target",
+                        ));
+                    }
+                    self.validate_chars(&self.input[start..end], start)?;
+                }
+                Event::Comment(_) => {
                     self.validate_chars(&self.input[start..end], start)?;
                 }
                 Event::Eof => {
@@ -169,9 +189,9 @@ impl Engine<'_, '_> {
             // Both the key and raw value borrow the original tag. Get their
             // offsets even when the value is empty or the two texts coincide.
             let key = attribute.key.as_ref();
-            let key_start = key.as_ptr().addr() - self.input.as_ptr().addr();
             let value = attribute.value.as_ref();
-            let value_start = value.as_ptr().addr() - self.input.as_ptr().addr();
+            let key_start = self.attribute_offset(key, start)?;
+            let value_start = self.attribute_offset(value, start)?;
             let value_end = value_start + value.len();
             if key_start == previous_end || !is_name(key) {
                 return Err(error_at(
@@ -188,10 +208,13 @@ impl Engine<'_, '_> {
                 return Err(error_at(value_start + offset, "'<' in XML attribute value"));
             }
             self.validate_chars(value.as_bytes(), value_start)?;
-            let decoded = attribute
-                .normalized_value(self.version)
-                .map_err(|error| error_at(value_start, error))?;
-            let decoded = self.validate_references(decoded, value_start)?;
+            let decoded = if let Some(first) = memchr::memchr(b'&', value.as_bytes()) {
+                Cow::Owned(self.decode_references(value, first, value_start, true)?)
+            } else {
+                attribute
+                    .normalized_value(self.version)
+                    .map_err(|_| error_at(value_start, "invalid XML attribute value"))?
+            };
             if self.query.keys {
                 self.test(key_span, key.as_bytes());
             }
@@ -200,6 +223,21 @@ impl Engine<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    fn attribute_offset(&self, token: &str, tag_start: usize) -> Result<usize, FormatError> {
+        let start = token
+            .as_ptr()
+            .addr()
+            .checked_sub(self.input.as_ptr().addr())
+            .filter(|&offset| {
+                offset > tag_start && offset <= self.input.len().saturating_sub(token.len())
+            });
+        debug_assert!(
+            start.is_some(),
+            "slice reader attributes borrow from the tag"
+        );
+        start.ok_or_else(|| error_at(tag_start, "missing XML attribute position"))
     }
 
     fn close(&mut self, end: usize) {
@@ -213,80 +251,124 @@ impl Engine<'_, '_> {
 
     fn text(&mut self, span: Range<usize>) -> Result<(), FormatError> {
         let raw = &self.input[span.clone()];
+        let Some(first) = raw.iter().position(|&b| !xml_whitespace(b)) else {
+            return Ok(());
+        };
+        let start = span.start + first;
         if self.stack.is_empty() {
-            if let Some(offset) = raw
-                .iter()
-                .position(|&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-            {
-                return Err(error_at(
-                    span.start + offset,
-                    "text outside the root element",
-                ));
+            return Err(error_at(start, "text outside the root element"));
+        }
+        let end = span.end - raw.iter().rev().take_while(|&&b| xml_whitespace(b)).count();
+        let span = start..end;
+        let raw = &self.input[span.clone()];
+        self.validate_chars(raw, start)?;
+        if let Some(offset) = memchr::memmem::find(raw, b"]]>") {
+            return Err(error_at(start + offset, "']]>' outside CDATA"));
+        }
+        // Entity events split a text run in the reader, but the query sees a
+        // single scalar. CDATA and intervening markup delimit separate runs.
+        let trigger = memchr::memchr2(b'&', b'\r', raw);
+        if trigger.is_none() && (self.version != XmlVersion::Explicit1_1 || raw.is_ascii()) {
+            if self.query.values {
+                self.test(span, raw);
             }
             return Ok(());
         }
-        self.validate_chars(raw, span.start)?;
-        if let Some(offset) = memchr::memmem::find(raw, b"]]>") {
-            return Err(error_at(span.start + offset, "']]>' outside CDATA"));
-        }
         let raw = std::str::from_utf8(raw)
-            .map_err(|error| error_at(span.start + error.valid_up_to(), error))?;
-        // Entity events split a text run in the reader, but the query sees a
-        // single scalar. CDATA and intervening markup delimit separate runs.
-        let normalized = BytesText::from_escaped(raw).xml_content(self.version);
-        let decoded = unescape(&normalized).map_err(|error| {
-            let relative = match &error {
-                EscapeError::UnrecognizedEntity(range, _) => range.start - 1,
-                EscapeError::UnterminatedEntity(range) => range.start,
-                _ => 0,
-            };
-            let offset = if normalized.len() == raw.len() {
-                relative
-            } else {
-                0
-            };
-            error_at(span.start + offset, error)
-        })?;
-        let decoded = self.validate_references(decoded, span.start)?;
-        let trimmed = decoded.trim();
-        if self.query.values && !trimmed.is_empty() {
-            self.test(span, trimmed.as_bytes());
+            .map_err(|error| error_at(start + error.valid_up_to(), "invalid UTF-8 in XML input"))?;
+        let ampersand = trigger
+            .filter(|&at| raw.as_bytes()[at] == b'&')
+            .or_else(|| memchr::memchr(b'&', raw.as_bytes()));
+        let decoded = match ampersand {
+            Some(first) => Cow::Owned(self.decode_references(raw, first, start, false)?),
+            None => BytesText::from_escaped(raw).xml_content(self.version),
+        };
+        if self.query.values {
+            self.test(span, decoded.as_bytes());
         }
         Ok(())
     }
 
     fn validate_chars(&self, raw: &[u8], start: usize) -> Result<(), FormatError> {
-        // UTF-8 validity has already been checked by the reader. These are
-        // the additional characters forbidden literally in both XML versions.
-        if let Some(offset) = raw
-            .iter()
-            .position(|&b| b < b' ' && !matches!(b, b'\t' | b'\r' | b'\n'))
-            .or_else(|| {
-                memchr::memchr_iter(0xef, raw).find(|&at| {
-                    raw[at..].starts_with(b"\xef\xbf\xbe") || raw[at..].starts_with(b"\xef\xbf\xbf")
-                })
-            })
+        if self.check_literals
+            && let Some(offset) = forbidden_literal(raw)
         {
             return Err(error_at(start + offset, "invalid XML character"));
+        }
+        if self.version == XmlVersion::Explicit1_1
+            && let Some(offset) = memchr::memchr2_iter(0x7f, 0xc2, raw).find(|&at| {
+                raw[at] == 0x7f || matches!(raw.get(at + 1), Some(0x80..=0x84 | 0x86..=0x9f))
+            })
+        {
+            return Err(error_at(
+                start + offset,
+                "XML character must use a reference",
+            ));
         }
         Ok(())
     }
 
-    fn validate_references<'text>(
+    fn decode_references(
         &self,
-        decoded: Cow<'text, str>,
+        raw: &str,
+        first: usize,
         start: usize,
-    ) -> Result<Cow<'text, str>, FormatError> {
-        if let Cow::Owned(decoded) = &decoded {
-            let xml11 = self.version == XmlVersion::Explicit1_1;
-            if decoded.chars().any(|ch| {
-                matches!(ch, '\0' | '\u{fffe}' | '\u{ffff}')
-                    || (!xml11 && ch < ' ' && !matches!(ch, '\t' | '\n' | '\r'))
-            }) {
-                return Err(error_at(start, "invalid XML character reference"));
+        attribute: bool,
+    ) -> Result<String, FormatError> {
+        let mut output = String::with_capacity(raw.len());
+        let mut rest = raw;
+        let mut ampersand = Some(first);
+        while let Some(at) = ampersand {
+            self.append_literal(&mut output, &rest[..at], attribute);
+            let offset = start + (raw.len() - rest.len()) + at;
+            let reference = &rest[at..];
+            let Some(end) = memchr::memchr2(b'&', b';', &reference.as_bytes()[1..])
+                .map(|end| end + 1)
+                .filter(|&end| reference.as_bytes()[end] == b';')
+            else {
+                return Err(error_at(offset, "unclosed XML reference"));
+            };
+            let name = &reference[1..end];
+            if name.starts_with('#') {
+                let ch = BytesRef::new(name)
+                    .resolve_char_ref()
+                    .ok()
+                    .flatten()
+                    .filter(|&ch| {
+                        !matches!(ch, '\0' | '\u{fffe}' | '\u{ffff}')
+                            && (self.version == XmlVersion::Explicit1_1
+                                || ch >= ' '
+                                || matches!(ch, '\t' | '\n' | '\r'))
+                    })
+                    .ok_or_else(|| error_at(offset, "invalid XML character reference"))?;
+                output.push(ch);
+            } else if let Some(value) = resolve_xml_entity(name) {
+                output.push_str(value);
+            } else if !is_name(name) {
+                return Err(error_at(offset, "invalid XML entity name"));
+            } else if self.doctype_seen {
+                output.push_str(&reference[..=end]);
+            } else {
+                return Err(error_at(offset, "unknown XML entity"));
             }
+            rest = &reference[end + 1..];
+            ampersand = memchr::memchr(b'&', rest.as_bytes());
         }
-        Ok(decoded)
+        self.append_literal(&mut output, rest, attribute);
+        Ok(output)
+    }
+
+    fn append_literal(&self, output: &mut String, text: &str, attribute: bool) {
+        let normalized = BytesText::from_escaped(text).xml_content(self.version);
+        if attribute {
+            output.extend(
+                normalized
+                    .chars()
+                    .map(|ch| if matches!(ch, '\t' | '\n') { ' ' } else { ch }),
+            );
+        } else {
+            output.push_str(&normalized);
+        }
     }
 
     fn test(&mut self, span: Range<usize>, text: &[u8]) {
@@ -294,7 +376,7 @@ impl Engine<'_, '_> {
             let depth = self.stack.len() - 1;
             let target = match self.query.scope {
                 Scope::Own => depth,
-                Scope::Parent(n) => depth.saturating_sub(n as usize),
+                Scope::Parent(n) => depth.saturating_sub(n as usize).max(depth.min(1)),
                 Scope::Top => depth.min(1),
             };
             self.stack[target].selected = true;
@@ -304,6 +386,24 @@ impl Engine<'_, '_> {
 }
 
 fn is_name(name: &str) -> bool {
+    const ASCII: [u8; 256] = {
+        let mut chars = [0; 256];
+        let mut byte = 0;
+        while byte < 128 {
+            chars[byte] = match byte as u8 {
+                b':' | b'A'..=b'Z' | b'_' | b'a'..=b'z' => 3,
+                b'-' | b'.' | b'0'..=b'9' => 1,
+                _ => 0,
+            };
+            byte += 1;
+        }
+        chars
+    };
+    if name.is_ascii() {
+        return name.as_bytes().split_first().is_some_and(|(&first, rest)| {
+            ASCII[first as usize] & 2 != 0 && rest.iter().all(|&b| ASCII[b as usize] != 0)
+        });
+    }
     fn start(ch: char) -> bool {
         // XML NameStartChar, including ':' for unresolved prefixes.
         matches!(ch,
@@ -321,21 +421,61 @@ fn is_name(name: &str) -> bool {
             || matches!(ch, '-' | '.' | '0'..='9' | '\u{B7}' | '\u{300}'..='\u{36F}' | '\u{203F}'..='\u{2040}'))
 }
 
-fn attribute_error(start: usize, error: AttrError) -> FormatError {
-    let offset = match error {
-        AttrError::ExpectedEq(offset)
-        | AttrError::ExpectedValue(offset)
-        | AttrError::UnquotedValue(offset)
-        | AttrError::ExpectedQuote(offset, _)
-        | AttrError::Duplicated(offset, _) => offset,
-    };
-    error_at(start + offset, error)
+fn xml_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
 }
 
-fn error_at(offset: usize, message: impl std::fmt::Display) -> FormatError {
+fn forbidden_literal(input: &[u8]) -> Option<usize> {
+    input
+        .iter()
+        .position(|&byte| byte < b' ' && !xml_whitespace(byte))
+        .or_else(|| {
+            memchr::memchr_iter(0xef, input)
+                .find(|&at| matches!(input.get(at + 1..at + 3), Some([0xbf, 0xbe | 0xbf])))
+        })
+}
+
+fn reader_error(error: quick_xml::Error) -> &'static str {
+    match error {
+        quick_xml::Error::Encoding(_) => "invalid UTF-8 in XML input",
+        quick_xml::Error::Syntax(error) => match error {
+            SyntaxError::InvalidBangMarkup => "invalid XML markup",
+            SyntaxError::UnclosedPI => "unclosed XML processing instruction",
+            SyntaxError::UnclosedXmlDecl => "unclosed XML declaration",
+            SyntaxError::UnclosedComment => "unclosed XML comment",
+            SyntaxError::UnclosedDoctype => "unclosed DOCTYPE",
+            SyntaxError::UnclosedCData => "unclosed CDATA",
+            SyntaxError::UnclosedTag => "unclosed XML tag",
+            SyntaxError::UnclosedSingleQuotedAttributeValue
+            | SyntaxError::UnclosedDoubleQuotedAttributeValue => "unclosed XML attribute value",
+        },
+        quick_xml::Error::IllFormed(error) => match error {
+            IllFormedError::MismatchedEndTag { .. } => "mismatched XML end tag",
+            IllFormedError::UnmatchedEndTag(_) => "unmatched XML end tag",
+            IllFormedError::DoubleHyphenInComment => "double hyphen in XML comment",
+            IllFormedError::UnclosedReference => "unclosed XML reference",
+            IllFormedError::MissingDoctypeName => "missing XML document type name",
+            _ => "invalid XML document",
+        },
+        _ => "invalid XML document",
+    }
+}
+
+fn attribute_error(start: usize, error: AttrError) -> FormatError {
+    let (offset, message) = match error {
+        AttrError::ExpectedEq(offset) => (offset, "expected '=' after XML attribute name"),
+        AttrError::ExpectedValue(offset) => (offset, "missing XML attribute value"),
+        AttrError::UnquotedValue(offset) => (offset, "XML attribute value must be quoted"),
+        AttrError::ExpectedQuote(offset, _) => (offset, "unclosed XML attribute value"),
+        AttrError::Duplicated(offset, _) => (offset, "duplicate XML attribute"),
+    };
+    error_at(start + offset, message)
+}
+
+fn error_at(offset: usize, message: &str) -> FormatError {
     FormatError {
         offset,
-        message: message.to_string(),
+        message: message.to_owned(),
     }
 }
 
