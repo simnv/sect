@@ -226,7 +226,6 @@ impl<'a> Engine<'a> {
                         emit: sink.wants_lines(),
                         lines: Vec::new(),
                         stack: Vec::new(),
-                        last_nonblank: None,
                         owned: Vec::new(),
                         base: 0,
                         first_lineno: 1,
@@ -430,18 +429,20 @@ impl Stream<'_> {
     }
 }
 
-/// One line of the current top-level block.
+/// One line of the current top-level block: 8 bytes.
+#[derive(Clone, Copy)]
 struct BlockLine {
-    /// Offset in the block bytes.
-    start: usize,
-    /// Indentation; `None` for a blank line.
-    indent: Option<usize>,
-    matched: bool,
-    /// A match selects the section of this line.
-    selected: bool,
-    /// Index of the last line of the section of this line.
-    last: usize,
+    /// Indentation (saturated below `BLANK`), or `BLANK`.
+    indent: u32,
+    /// `MATCHED` and `SELECTED`.
+    flags: u8,
 }
+
+const BLANK: u32 = u32::MAX;
+/// The line matches a section pattern (the `:` mark of `-n`).
+const MATCHED: u8 = 1;
+/// A match selects the section of this line.
+const SELECTED: u8 = 2;
 
 /// `-p` and `-t`: a line can select the section of an earlier line, so the
 /// lines of the current top-level block are held until the block ends. A
@@ -453,11 +454,12 @@ struct Blocks<'a> {
     /// Levels up from a match to the selected ancestor (`usize::MAX`: top).
     level: usize,
     invert: bool,
+    /// Output lines; false when only sections are counted. Then the block
+    /// bytes are not kept.
     emit: bool,
     lines: Vec<BlockLine>,
     /// The open sections: indices of the ancestors of the next line.
     stack: Vec<usize>,
-    last_nonblank: Option<usize>,
     /// Block bytes from earlier chunks.
     owned: Vec<u8>,
     /// Start of the block bytes in the current chunk.
@@ -503,75 +505,68 @@ impl Blocks<'_> {
             }
             let end = line_end(chunk, at);
             let width = indent(content(&chunk[at..end]), self.tab);
-            if width.is_none() && self.lines.is_empty() {
-                // A blank line before the first block belongs to no block
-                // (spec 4.3): print it at once (-v) or drop it.
-                if self.invert && self.emit {
-                    sink.lines(&chunk[at..end], *lineno, false)?;
+            let Some(width) = width else {
+                if self.lines.is_empty() {
+                    // A blank line before the first block belongs to no
+                    // block (spec 4.3): print it at once (-v) or drop it.
+                    if self.invert && self.emit {
+                        sink.lines(&chunk[at..end], *lineno, false)?;
+                    }
+                } else {
+                    self.lines.push(BlockLine {
+                        indent: BLANK,
+                        flags: 0,
+                    });
                 }
                 *lineno += 1;
                 at = end;
                 continue;
-            }
-            if let Some(width) = width {
-                while let Some(&open) = self.stack.last() {
-                    if self.lines[open].indent < Some(width) {
-                        break;
-                    }
-                    self.lines[open].last = self.last_nonblank.unwrap_or(open);
-                    self.stack.pop();
-                    if self.stack.len() == self.selected_depth {
-                        self.selected_depth = usize::MAX;
-                    }
+            };
+            let width = width.min(BLANK as usize - 1) as u32;
+            while let Some(&open) = self.stack.last() {
+                if self.lines[open].indent < width {
+                    break;
                 }
-                if self.stack.is_empty() {
-                    // A line with no parent starts a new block.
-                    self.end_block(&chunk[..at], sink)?;
+                self.stack.pop();
+                if self.stack.len() == self.selected_depth {
+                    self.selected_depth = usize::MAX;
                 }
             }
-            if self.lines.is_empty() {
+            if self.stack.is_empty() {
+                // A line with no parent starts a new block.
+                self.end_block(&chunk[..at], sink)?;
                 self.base = at;
                 self.first_lineno = *lineno;
             }
             let index = self.lines.len();
             let depth = self.stack.len();
-            let mut matched = false;
-            if width.is_some() {
-                // A match selects the ancestor `level` levels up (stack
-                // position `depth - level`), the top if there are fewer
-                // ancestors, the line itself if none. It changes nothing if
-                // that section is inside a selected section (only -n needs
-                // the mark).
-                let needed =
-                    numbers || depth == 0 || self.selected_depth > depth.saturating_sub(self.level);
-                matched = needed && search.is_match_at(at, end);
-            }
+            // A match selects the ancestor `level` levels up (stack position
+            // `depth - level`), the top if there are fewer ancestors, the
+            // line itself if none. It changes nothing if that section is
+            // inside a selected section (only -n needs the mark).
+            let needed =
+                numbers || depth == 0 || self.selected_depth > depth.saturating_sub(self.level);
+            let matched = needed && search.is_match_at(at, end);
             self.lines.push(BlockLine {
-                start: self.owned.len() + at - self.base,
                 indent: width,
-                matched,
-                selected: false,
-                last: index,
+                flags: if matched { MATCHED } else { 0 },
             });
-            if width.is_some() {
-                if matched {
-                    let target_pos = depth.saturating_sub(self.level);
-                    let target = if depth == 0 {
-                        index
-                    } else {
-                        self.stack[target_pos]
-                    };
-                    self.lines[target].selected = true;
-                    self.selected_any = true;
-                    self.selected_depth = self.selected_depth.min(target_pos);
-                }
-                self.stack.push(index);
-                self.last_nonblank = Some(index);
+            if matched {
+                let target_pos = depth.saturating_sub(self.level);
+                let target = if depth == 0 {
+                    index
+                } else {
+                    self.stack[target_pos]
+                };
+                self.lines[target].flags |= SELECTED;
+                self.selected_any = true;
+                self.selected_depth = self.selected_depth.min(target_pos);
             }
+            self.stack.push(index);
             *lineno += 1;
             at = end;
         }
-        if !self.lines.is_empty() {
+        if self.emit && !self.lines.is_empty() {
             self.owned.extend_from_slice(&chunk[self.base..]);
         }
         Ok(())
@@ -583,46 +578,59 @@ impl Blocks<'_> {
         if self.lines.is_empty() {
             return Ok(());
         }
-        for &open in &self.stack {
-            self.lines[open].last = self.last_nonblank.unwrap_or(open);
-        }
-        self.stack.clear();
-        let tail = &tail[self.base..];
-        let bytes = if self.owned.is_empty() {
-            tail
+        let bytes = if !self.emit {
+            &[][..]
+        } else if self.owned.is_empty() {
+            &tail[self.base..]
         } else {
-            self.owned.extend_from_slice(tail);
+            self.owned.extend_from_slice(&tail[self.base..]);
             &self.owned[..]
         };
-        let numbers = sink.line_numbers();
-        // Last line of the selected sections seen so far.
-        let mut cover: Option<usize> = None;
-        // Start index of the run of lines with the same output decision.
-        let mut run = 0;
-        let mut run_out = false;
-        for (i, line) in self.lines.iter().enumerate() {
-            if line.selected && cover.is_none_or(|c| i > c) {
-                sink.section();
-                cover = Some(line.last);
+        if !self.selected_any {
+            // No selection: no line matched, so with -v the whole block is
+            // output as it is, and without -v nothing.
+            if self.invert {
+                sink.lines(bytes, self.first_lineno, false)?;
             }
-            let out = self.emit && cover.is_some_and(|c| i <= c) != self.invert;
-            if numbers {
-                if out {
-                    let end = self.lines.get(i + 1).map_or(bytes.len(), |l| l.start);
-                    let lineno = self.first_lineno + i as u64;
-                    sink.lines(&bytes[line.start..end], lineno, line.matched)?;
-                }
-            } else if out != run_out {
-                if run_out {
-                    sink.lines(&bytes[self.lines[run].start..line.start], 0, false)?;
-                }
-                run = i;
-                run_out = out;
+            self.drop_block();
+            return Ok(());
+        }
+        let mut out = BlockOutput {
+            bytes,
+            emit: self.emit,
+            numbers: sink.line_numbers(),
+            pos: 0,
+            pending: 0,
+            run: 0,
+            run_out: false,
+            lineno: self.first_lineno,
+        };
+        // Indentation of the outermost open selected section: a later
+        // non-blank line is in the union while it is deeper.
+        let mut cover: Option<u32> = None;
+        // Blank lines that wait for the next non-blank line.
+        let mut blanks = 0;
+        for line in &self.lines {
+            if line.indent == BLANK {
+                blanks += 1;
+                continue;
             }
+            let continues = cover.is_some_and(|c| line.indent > c);
+            // Blank lines belong to a section only if it continues.
+            out.lines(blanks, continues != self.invert, false, sink)?;
+            blanks = 0;
+            if !continues {
+                cover = None;
+                if line.flags & SELECTED != 0 {
+                    sink.section();
+                    cover = Some(line.indent);
+                }
+            }
+            let inside = cover.is_some();
+            out.lines(1, inside != self.invert, line.flags & MATCHED != 0, sink)?;
         }
-        if run_out && !numbers {
-            sink.lines(&bytes[self.lines[run].start..], 0, false)?;
-        }
+        out.lines(blanks, self.invert, false, sink)?;
+        out.finish(sink)?;
         self.drop_block();
         Ok(())
     }
@@ -632,7 +640,6 @@ impl Blocks<'_> {
         self.lines.clear();
         self.stack.clear();
         self.owned.clear();
-        self.last_nonblank = None;
         self.selected_any = false;
         self.selected_depth = usize::MAX;
     }
@@ -640,6 +647,79 @@ impl Blocks<'_> {
     fn finish<W: Write>(&mut self, sink: &mut Sink<W>) -> io::Result<()> {
         self.base = 0;
         self.end_block(&[], sink)
+    }
+}
+
+/// Writes the lines of a block in runs (or one by one with `-n`). Line ends
+/// are found only where the output decision changes: a block that is output
+/// as one run needs no search.
+struct BlockOutput<'b> {
+    bytes: &'b [u8],
+    emit: bool,
+    numbers: bool,
+    /// A line start in `bytes`.
+    pos: usize,
+    /// Lines after `pos` that belong to the current run.
+    pending: usize,
+    /// Start of the current run of lines with the same decision.
+    run: usize,
+    run_out: bool,
+    lineno: u64,
+}
+
+impl BlockOutput<'_> {
+    /// Moves `pos` over the pending lines.
+    #[inline]
+    fn locate(&mut self) {
+        for _ in 0..self.pending {
+            self.pos = line_end(self.bytes, self.pos);
+        }
+        self.pending = 0;
+    }
+
+    /// The next `n` lines are output (`out`) or not.
+    #[inline]
+    fn lines<W: Write>(
+        &mut self,
+        n: usize,
+        out: bool,
+        matched: bool,
+        sink: &mut Sink<W>,
+    ) -> io::Result<()> {
+        if n == 0 || !self.emit {
+            return Ok(());
+        }
+        if self.numbers {
+            if out {
+                self.locate();
+                let start = self.pos;
+                self.pending = n;
+                self.locate();
+                sink.lines(&self.bytes[start..self.pos], self.lineno, matched)?;
+            } else {
+                self.pending += n;
+            }
+            self.lineno += n as u64;
+        } else if out == self.run_out {
+            self.pending += n;
+        } else {
+            self.locate();
+            if self.run_out {
+                sink.lines(&self.bytes[self.run..self.pos], 0, false)?;
+            }
+            self.run = self.pos;
+            self.run_out = out;
+            self.pending = n;
+        }
+        Ok(())
+    }
+
+    /// Outputs the last run; it ends at the end of the block.
+    fn finish<W: Write>(&mut self, sink: &mut Sink<W>) -> io::Result<()> {
+        if self.emit && !self.numbers && self.run_out {
+            sink.lines(&self.bytes[self.run..], 0, false)?;
+        }
+        Ok(())
     }
 }
 
