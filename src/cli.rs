@@ -50,7 +50,7 @@ impl Default for Config {
             include: Vec::new(),
             exclude: Vec::new(),
             line_number: false,
-            tab_width: 8,
+            tab_width: 4,
             line_buffered: false,
             format: Format::Auto,
             no_filename: false,
@@ -89,7 +89,7 @@ Options:
       --include RE       After selection, keep only the lines that match RE
       --exclude RE       After selection, drop the lines that match RE
   -n, --line-number      Prefix each line with its line number
-      --tab-width N      Width of a tab for indentation, 1 to 255 (default 8)
+      --tab-width N      Width of a tab for indentation, 1 to 255 (default 4)
       --line-buffered    Flush the output after each line
   -f, --format FMT       Input format: auto (default) or text
       --no-filename      Do not print file headers
@@ -426,6 +426,11 @@ mod tests {
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn default_tab_width_is_four() {
+        assert_eq!(run(&["x"]).tab_width, 4);
     }
 
     #[test]

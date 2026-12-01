@@ -1,6 +1,7 @@
 Additional text-mode edge cases: tabs, blank lines, option forms, stages, count, line numbers, errors.
-=== tab indentation with default tab width 8
+=== tab indentation with tab width 8
 --- args
+--tab-width=8
 ^block
 --- input
 block
@@ -14,6 +15,8 @@ block
        not-child-7-spaces
 === tab stop advances to next multiple of tab-width
 --- args
+--tab-width
+8
 ^       seven
 --- input
        seven

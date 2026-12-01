@@ -190,8 +190,10 @@ fn invalid_utf8_input_is_copied_unchanged() {
 #[test]
 fn tabs_use_the_tab_width() {
     let input = b"a\n\tb\n        c\n\t d\ne\n";
+    // Default tab width 4: "\tb" has indentation 4, "c" 8 and "\t d" 5.
+    check(&sect(&["b"], input), b"\tb\n        c\n\t d\n", 0);
     // Tab width 8: the tab line and the 8-space line have the same indentation.
-    check(&sect(&["b"], input), b"\tb\n", 0);
+    check(&sect(&["--tab-width", "8", "b"], input), b"\tb\n", 0);
     check(
         &sect(&["--tab-width", "4", "b"], input),
         b"\tb\n        c\n\t d\n",
