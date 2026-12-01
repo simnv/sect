@@ -218,7 +218,6 @@ impl<'a> Engine<'a> {
                     Select::Parent(_) | Select::Top => Kind::Blocks(Blocks {
                         matcher,
                         tab: opts.tab_width,
-                        top: opts.select == Select::Top,
                         level: match opts.select {
                             Select::Parent(level) => usize::from(level),
                             _ => usize::MAX,
@@ -232,6 +231,7 @@ impl<'a> Engine<'a> {
                         base: 0,
                         first_lineno: 1,
                         selected_any: false,
+                        selected_depth: usize::MAX,
                     }),
                 }
             }
@@ -450,7 +450,6 @@ struct BlockLine {
 struct Blocks<'a> {
     matcher: &'a Matcher,
     tab: usize,
-    top: bool,
     /// Levels up from a match to the selected ancestor (`usize::MAX`: top).
     level: usize,
     invert: bool,
@@ -466,6 +465,9 @@ struct Blocks<'a> {
     first_lineno: u64,
     /// A line of the current block is selected.
     selected_any: bool,
+    /// Smallest stack position of a selected open section (`usize::MAX`:
+    /// none). Every open section above it is not selected.
+    selected_depth: usize,
 }
 
 impl Blocks<'_> {
@@ -518,6 +520,9 @@ impl Blocks<'_> {
                     }
                     self.lines[open].last = self.last_nonblank.unwrap_or(open);
                     self.stack.pop();
+                    if self.stack.len() == self.selected_depth {
+                        self.selected_depth = usize::MAX;
+                    }
                 }
                 if self.stack.is_empty() {
                     // A line with no parent starts a new block.
@@ -529,11 +534,16 @@ impl Blocks<'_> {
                 self.first_lineno = *lineno;
             }
             let index = self.lines.len();
+            let depth = self.stack.len();
             let mut matched = false;
             if width.is_some() {
-                // With -t, more matches in a selected block change nothing.
-                // The block top (if any) is line 0 of the block.
-                let needed = numbers || !self.top || self.lines.first().is_none_or(|l| !l.selected);
+                // A match selects the ancestor `level` levels up (stack
+                // position `depth - level`), the top if there are fewer
+                // ancestors, the line itself if none. It changes nothing if
+                // that section is inside a selected section (only -n needs
+                // the mark).
+                let needed =
+                    numbers || depth == 0 || self.selected_depth > depth.saturating_sub(self.level);
                 matched = needed && search.is_match_at(at, end);
             }
             self.lines.push(BlockLine {
@@ -545,15 +555,15 @@ impl Blocks<'_> {
             });
             if width.is_some() {
                 if matched {
-                    // The ancestor `level` levels up, the top if there are
-                    // fewer ancestors, the line itself if it has none.
-                    let depth = self.stack.len();
-                    let target = match depth {
-                        0 => index,
-                        _ => self.stack[depth.saturating_sub(self.level)],
+                    let target_pos = depth.saturating_sub(self.level);
+                    let target = if depth == 0 {
+                        index
+                    } else {
+                        self.stack[target_pos]
                     };
                     self.lines[target].selected = true;
                     self.selected_any = true;
+                    self.selected_depth = self.selected_depth.min(target_pos);
                 }
                 self.stack.push(index);
                 self.last_nonblank = Some(index);
@@ -624,6 +634,7 @@ impl Blocks<'_> {
         self.owned.clear();
         self.last_nonblank = None;
         self.selected_any = false;
+        self.selected_depth = usize::MAX;
     }
 
     fn finish<W: Write>(&mut self, sink: &mut Sink<W>) -> io::Result<()> {
