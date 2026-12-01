@@ -40,7 +40,7 @@ sect [OPTIONS] (-e PATTERN | --begin RE | --until RE | --include RE | --exclude 
 | `--include RE` | After section selection, keep only lines that match RE. Repeatable (any). |
 | `--exclude RE` | After section selection, drop lines that match RE. Repeatable (any). |
 | `-n, --line-number` | Prefix each line with its input line number (see 4.6). |
-| `--tab-width N` | Width of a tab for indentation, 1 to 255. Default 8. |
+| `--tab-width N` | Width of a tab for indentation, 1 to 255. Default 4. |
 | `--line-buffered` | Flush the output after each line (for `tail -f \| sect ... \| other`). |
 | `-f, --format FMT` | `auto` (default), `text`, `json`, `jsonl`, `yaml`, `toml`, `xml`. |
 | `-k, --key` / `-V, --value` | Structured formats: test only keys / only scalar values. |
@@ -149,6 +149,11 @@ A format that is not implemented yet in the current milestone is processed as `t
 - `-c` counts the selected members that are not inside another selected member.
 - `--include` / `--exclude` filter the output lines.
 - JSON acceptance: the RFC 8259 grammar. No limit on the length of a number. A lone surrogate escape (`\\uD800`) is accepted and is U+FFFD in the text given to the pattern. A UTF-8 byte-order mark at the start is skipped. Duplicate keys are each tested. Bytes that are not valid UTF-8 inside a string are an error.
+- The document root is not a container: `-p` and `-t` stop at the children of the root (for XML: the child elements of the root element). Only a match on the root itself selects the root. `-p` with a level that is larger than the depth gives the same result as `-t`.
+- TOML table member: the header, its own lines, and all its sub-table sections (`[a.b]`, `[[a.c]]`) wherever they are in the file. This one definition applies to a match on a header, to each `-p` level and to `-t`; `-p` on a key in a table selects that table member. A dotted pair `a.b.c = 1` is one member. Comment lines directly above a key or header belong to it; a comment run with no blank line between two sections belongs to the next header; comment lines above an array item do not belong to the item.
+- XML acceptance: a well-formed document of XML 1.0 or 1.1. The DOCTYPE is skipped: its content is not checked and no declaration in it is read. The five predefined entities and character references are decoded. A reference to another entity is not an error when the document has a DOCTYPE: the text given to the pattern holds the reference as written (`&name;`); with no DOCTYPE it is an error. The content of the XML declaration and of processing instructions is not checked.
+- XML text: a text run is trimmed of space, tab, CR and LF on the raw bytes (so `&#32;` stays), and the hit is the trimmed raw span. CDATA, a comment or a processing instruction ends a run: `<a>foo<![CDATA[bar]]>baz</a>` has three scalars. CDATA content is tested as written.
+- Encoding of structured input: the engines read UTF-8. The integration layer looks at the byte-order mark, at `--encoding`, and for XML at the `encoding` of the XML declaration, and converts other encodings before the engine runs (the output is then UTF-8 unless `--output-encoding` says otherwise).
 - JSON Lines: each line is one document. Memory is constant for input of any size.
 - A parse error: print what was selected before the error, write `sect: FILE:LINE:COL: message` to stderr, exit code 2. The message names `-f text`.
 - Recommended parsers (see `research/03-rust-tech.md`): `jiter` for JSON, `saphyr-parser` with a character-to-byte mapping for YAML, `toml_parser` for TOML, `quick-xml` for XML. No full DOM where the parser permits it.

@@ -1,12 +1,15 @@
 //! `sect`: Cisco-style `section` filter. See `.scratch/section-cli/spec.md`.
 //!
 //! Pipeline: [`cli::parse`] makes a [`cli::Config`]; the patterns become
-//! [`matcher::Matcher`]s; [`text::process`] runs the range and section stages
+//! [`matcher::Matcher`]s; [`text::Text`] runs the range and section stages
 //! on each input; the [`sink::Sink`] does the line filters, line numbers,
 //! headers, count and the buffered write.
 
+#![forbid(unsafe_code)]
+
 pub mod cli;
 pub mod format;
+pub mod json;
 pub mod lines;
 pub mod matcher;
 pub mod sink;
@@ -14,6 +17,7 @@ pub mod text;
 pub mod toml;
 pub mod xml;
 
+use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, IsTerminal, Write};
@@ -22,7 +26,7 @@ use std::process::ExitCode;
 use cli::{Action, Config};
 use matcher::{MatchOptions, Matcher};
 use sink::{Count, Sink, SinkOptions};
-use text::TextOptions;
+use text::{Text, TextOptions};
 
 /// Entry point for the `sect` and `section` binaries.
 pub fn run() -> ExitCode {
@@ -40,7 +44,7 @@ where
         Ok(Action::Help) => print(&format!("{}\n\n{}\n", cli::USAGE, cli::HELP)),
         Ok(Action::Version) => print(&format!("sect {}\n", env!("CARGO_PKG_VERSION"))),
         Err(msg) => {
-            eprintln!("sect: {msg}\nTry 'sect --help' for more information.");
+            report(&[msg.as_bytes(), b"\nTry 'sect --help' for more information."]);
             2
         }
     };
@@ -52,11 +56,19 @@ fn print(text: &str) -> u8 {
     match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
         Ok(()) => 0,
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => 0,
-        Err(e) => {
-            eprintln!("sect: write error: {}", message(&e));
-            2
-        }
+        Err(e) => output_error(&e),
     }
+}
+
+/// Writes `sect: PARTS...` and LF to stderr. A failed write is ignored.
+fn report(parts: &[&[u8]]) {
+    let mut err = io::stderr().lock();
+    let mut line = b"sect: ".to_vec();
+    for part in parts {
+        line.extend_from_slice(part);
+    }
+    line.push(b'\n');
+    let _ = err.write_all(&line);
 }
 
 /// Runs the filter. Returns the exit code.
@@ -84,7 +96,7 @@ fn execute(cfg: &Config) -> u8 {
     let (section, begin, until, include, exclude) = match compiled {
         Ok(m) => m,
         Err(msg) => {
-            eprintln!("sect: {msg}");
+            report(&[msg.as_bytes()]);
             return 2;
         }
     };
@@ -106,7 +118,7 @@ fn execute(cfg: &Config) -> u8 {
     let stdout = io::stdout();
     let interactive = stdout.is_terminal();
     let mut sink = Sink::new(
-        io::BufWriter::with_capacity(128 * 1024, stdout.lock()),
+        io::BufWriter::with_capacity(256 * 1024, stdout.lock()),
         SinkOptions {
             include,
             exclude,
@@ -115,51 +127,48 @@ fn execute(cfg: &Config) -> u8 {
             headers: several && !cfg.no_filename,
             count_labels: several && !cfg.no_filename,
             flush_chunks: interactive,
+            line_buffered: cfg.line_buffered,
         },
     );
-    let text = TextOptions {
+    let mut text = Text::new(TextOptions {
         section: section.as_ref(),
         select: cfg.select,
         invert: cfg.invert,
         begin: begin.as_ref(),
         until: until.as_ref(),
         tab_width: cfg.tab_width,
-    };
+    });
 
     let mut any_error = false;
     let mut any_selected = false;
+    // Bytes of stdin that were read but not used (after an --until line).
+    let mut stdin_rest = Vec::new();
+    let mut file_rest = Vec::new();
     for &input in &inputs {
-        let label = if input == "-" {
-            "(standard input)".into()
-        } else {
-            input.to_string_lossy()
-        };
-        let mut opened = true;
+        let label = label(input);
         let result = if input == "-" {
             sink.start_file(&label);
-            text::process(&text, io::stdin().lock(), &mut sink)
+            text.process(io::stdin().lock(), &mut stdin_rest, &mut sink)
         } else {
             match open(input) {
                 Ok(file) => {
                     sink.start_file(&label);
-                    text::process(&text, file, &mut sink)
+                    let result = text.process(file, &mut file_rest, &mut sink);
+                    file_rest.clear();
+                    result
                 }
-                Err(e) => {
-                    opened = false;
-                    Err(text::Error::Input(e))
-                }
+                Err(e) => Err(text::Error::Input(e)),
             }
         };
         match result {
             Ok(()) => {}
             Err(text::Error::Input(e)) => {
-                eprintln!("sect: {label}: {}", message(&e));
+                // No count line for an input with a read error (spec 4.5).
+                report(&[&label, b": ", message(&e).as_bytes()]);
                 any_error = true;
+                continue;
             }
             Err(text::Error::Output(e)) => return output_error(&e),
-        }
-        if !opened {
-            continue;
         }
         match sink.end_file() {
             Ok(selected) => any_selected |= selected,
@@ -178,10 +187,28 @@ fn execute(cfg: &Config) -> u8 {
     }
 }
 
+/// The label of an input in headers, counts and errors: the file name as
+/// its original bytes on Unix (spec 5).
+fn label(input: &OsStr) -> Cow<'_, [u8]> {
+    if input == "-" {
+        return Cow::Borrowed(b"(standard input)");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Cow::Borrowed(input.as_bytes())
+    }
+    #[cfg(not(unix))]
+    match input.to_string_lossy() {
+        Cow::Borrowed(s) => Cow::Borrowed(s.as_bytes()),
+        Cow::Owned(s) => Cow::Owned(s.into_bytes()),
+    }
+}
+
 /// Opens an input file. A directory is an error.
 fn open(path: &OsStr) -> io::Result<File> {
     if std::fs::metadata(path)?.is_dir() {
-        return Err(io::Error::other("Is a directory"));
+        return Err(io::ErrorKind::IsADirectory.into());
     }
     File::open(path)
 }
@@ -191,13 +218,16 @@ fn output_error(e: &io::Error) -> u8 {
     if e.kind() == io::ErrorKind::BrokenPipe {
         0
     } else {
-        eprintln!("sect: write error: {}", message(e));
+        report(&[b"write error: ", message(e).as_bytes()]);
         2
     }
 }
 
-/// The error text without the " (os error N)" suffix.
+/// The error text without the " (os error N)" suffix (spec 5).
 fn message(e: &io::Error) -> String {
+    if e.kind() == io::ErrorKind::IsADirectory {
+        return "is a directory".to_string();
+    }
     let text = e.to_string();
     match text.find(" (os error ") {
         Some(i) => text[..i].to_string(),

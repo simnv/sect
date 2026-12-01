@@ -1,23 +1,26 @@
-//! The line matcher. It hides the regex engine from the rest of the program.
+//! The matcher. It hides the regex engine from the rest of the program.
 //!
-//! The patterns use the syntax of the `regex` crate with its byte API
-//! (`regex::bytes`), so input that is not valid UTF-8 works. The matcher is
-//! compiled one time from the parsed pattern (HIR) with the same engine
-//! (`regex-automata` meta regex) that `regex::bytes::Regex` uses.
+//! The patterns use the syntax of the `regex` crate on bytes, so input that
+//! is not valid UTF-8 works. Each pattern is parsed with the default flags
+//! of the crate (`regex-syntax`) and compiled one time with the engine of the
+//! crate (`regex-automata` meta regex, which `regex::bytes::Regex` uses).
 //!
-//! A pattern sees one line without its line ending. Because the content of a
-//! line never contains LF, the matcher removes LF from the pattern before it
-//! compiles it. Then one regex serves two purposes:
+//! There are two compile modes ([`Target`]):
 //!
-//! - test one line ([`Matcher::is_match`]);
-//! - scan a buffer of many lines in one search ([`LineSearch`]), which is
-//!   much faster than one search per line when matches are sparse. A match
-//!   cannot cross a line ending, and `^`/`$` are compiled in multi-line mode,
-//!   so a buffer match is a line match. The cases where this is not true
-//!   are detected: a match that includes the CR of CRLF is tested again on
-//!   its line; for `$` in a buffer with CR, a second regex (with `$` that
-//!   also matches before CR) finds candidate lines that are tested again;
-//!   `\A`, `\z` and a single-line `^`/`$` use the per-line test only.
+//! - Lines (text mode): a pattern sees the content of one line, without its
+//!   line ending. The content never contains LF, so the matcher removes LF
+//!   from the pattern, and it changes `^`/`$`/`\A`/`\z` (start and end of
+//!   the text) into their multi-line forms. On one line content this changes
+//!   nothing. But then the same regex can also scan a buffer of many lines in
+//!   one search ([`LineSearch`]): a match cannot cross a line ending, and the
+//!   anchors match at each line. This is much faster than one search per
+//!   line when matches are sparse. The scan never changes a result: a match
+//!   that includes the CR of CRLF is tested again on its line, and for `$`
+//!   in a buffer with CR a second regex (where `$` also matches before CR)
+//!   finds candidate lines, and each is tested again.
+//! - Values (structured formats): a pattern sees one value, as the `regex`
+//!   crate does. LF is ordinary data; `^`/`$` are the start and end of the
+//!   value. No buffer scan.
 
 use std::borrow::Cow;
 
@@ -37,6 +40,16 @@ pub struct MatchOptions {
     pub fixed: bool,
 }
 
+/// What a matcher is applied to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Target {
+    /// The content of one line (text mode). Buffer scans are possible.
+    #[default]
+    Lines,
+    /// One complete value that can contain LF (structured formats).
+    Values,
+}
+
 /// A compiled set of patterns. A line matches if one of the patterns matches.
 #[derive(Debug)]
 pub struct Matcher {
@@ -51,13 +64,22 @@ enum Scan {
     /// before CR) and a test of each candidate line. `None` if the pattern
     /// has no `$`: then `re` is exact on all buffers.
     Lines(Option<Box<meta::Regex>>),
-    /// The pattern uses `\A`, `\z` or a single-line `^`/`$`: test each line.
+    /// No scan (values): test each line.
     Never,
 }
 
 impl Matcher {
-    /// Compiles `patterns` into one matcher. The error is a message for the user.
+    /// Compiles `patterns` for line contents. The error is a message for the user.
     pub fn new(patterns: &[String], opts: MatchOptions) -> Result<Matcher, String> {
+        Matcher::with_target(patterns, opts, Target::Lines)
+    }
+
+    /// Compiles `patterns` for the given target.
+    pub fn with_target(
+        patterns: &[String],
+        opts: MatchOptions,
+        target: Target,
+    ) -> Result<Matcher, String> {
         let mut parsed = Vec::with_capacity(patterns.len());
         for pattern in patterns {
             let source: Cow<str> = if opts.fixed {
@@ -68,25 +90,24 @@ impl Matcher {
             let hir = ParserBuilder::new()
                 .utf8(false)
                 .case_insensitive(opts.ignore_case)
-                .multi_line(true)
                 .build()
                 .parse(&source)
                 .map_err(|e| format!("invalid pattern: {e}"))?;
             parsed.push(hir);
         }
-        let hir = Hir::alternation(
-            parsed
-                .iter()
-                .cloned()
-                .map(|h| without_lf(h, false))
-                .collect(),
-        );
-        let looks = hir.properties().look_set();
-        let scan = if looks.contains(Look::Start) || looks.contains(Look::End) {
-            Scan::Never
-        } else if looks.contains(Look::EndLF) {
-            let cr = Hir::alternation(parsed.into_iter().map(|h| without_lf(h, true)).collect());
-            Scan::Lines(Some(Box::new(compile(&cr)?)))
+        if target == Target::Values {
+            return Ok(Matcher {
+                re: compile(&Hir::alternation(parsed))?,
+                scan: Scan::Never,
+            });
+        }
+        let lines = |cr_end| {
+            let alternatives = parsed.iter().cloned().map(|h| for_lines(h, cr_end));
+            Hir::alternation(alternatives.collect())
+        };
+        let hir = lines(false);
+        let scan = if hir.properties().look_set().contains(Look::EndLF) {
+            Scan::Lines(Some(Box::new(compile(&lines(true))?)))
         } else {
             Scan::Lines(None)
         };
@@ -96,7 +117,8 @@ impl Matcher {
         })
     }
 
-    /// True if the pattern matches the line content (no line ending).
+    /// True if the pattern matches the line content (no line ending), or the
+    /// value for [`Target::Values`].
     #[inline]
     pub fn is_match(&self, content: &[u8]) -> bool {
         self.re.is_match(content)
@@ -212,12 +234,13 @@ impl LineSearch<'_> {
     }
 }
 
-/// Removes LF from all classes and literals: the content of a line never
-/// contains LF, so this does not change which lines match, and a buffer
-/// match then cannot cross a line ending. With `cr_end`, a multi-line `$`
-/// also matches before CR.
-fn without_lf(hir: Hir, cr_end: bool) -> Hir {
-    let sub = |h: Hir| without_lf(h, cr_end);
+/// Changes a pattern for line contents: removes LF from all classes and
+/// literals, and makes the start and end anchors multi-line. The content of a
+/// line never contains LF, so this does not change which lines match, and a
+/// buffer match then cannot cross a line ending. With `cr_end`, a `$` also
+/// matches before CR (a superset, for candidates that are tested again).
+fn for_lines(hir: Hir, cr_end: bool) -> Hir {
+    let sub = |h: Hir| for_lines(h, cr_end);
     match hir.into_kind() {
         HirKind::Empty => Hir::empty(),
         HirKind::Literal(lit) if lit.0.contains(&b'\n') => Hir::fail(),
@@ -230,7 +253,9 @@ fn without_lf(hir: Hir, cr_end: bool) -> Hir {
             class.difference(&ClassBytes::new([ClassBytesRange::new(b'\n', b'\n')]));
             Hir::class(Class::Bytes(class))
         }
-        HirKind::Look(Look::EndLF) if cr_end => Hir::look(Look::EndCRLF),
+        HirKind::Look(Look::Start) => Hir::look(Look::StartLF),
+        HirKind::Look(Look::End | Look::EndLF) if cr_end => Hir::look(Look::EndCRLF),
+        HirKind::Look(Look::End) => Hir::look(Look::EndLF),
         HirKind::Look(look) => Hir::look(look),
         HirKind::Repetition(mut rep) => {
             rep.sub = Box::new(sub(*rep.sub));
@@ -324,6 +349,100 @@ mod tests {
         let hay = b"\xff\xfeab\n\xffcd\n";
         assert_eq!(starts(&m("cd"), hay, true), [5]);
         assert_eq!(starts(&m(r"(?-u)^\xff"), hay, true), [0, 5]);
+    }
+
+    #[test]
+    fn r_flag_without_m_keeps_line_content_anchors() {
+        assert_eq!(starts(&m("(?R)b$"), b"b\r\r\nb\n", true), [4]);
+        assert_eq!(starts(&m("(?R)^b"), b"a\rb\nb\n", true), [4]);
+        assert_eq!(starts(&m("(?mR)^b"), b"a\rb\nc\n", true), [0]);
+        assert_eq!(starts(&m("(?mR)a$"), b"a\rb\nc\n", true), [0]);
+    }
+
+    /// The scan and the per-line test agree with `regex::bytes` (default
+    /// flags) on each line content, for many patterns and buffers.
+    #[test]
+    fn agrees_with_the_regex_crate() {
+        let patterns = [
+            "a",
+            "^a",
+            "a$",
+            "^$",
+            "",
+            "^",
+            "$",
+            "x*",
+            r"\Aa",
+            r"a\z",
+            r"\Aa\z",
+            r"(?m)^a",
+            r"(?m)a$",
+            "(?R)a$",
+            "(?R)^a",
+            "(?mR)a$",
+            "(?mR)^a",
+            r"\r",
+            r"\r$",
+            r"[\r]",
+            r"\s$",
+            r"a\s*$",
+            r"\ba\b",
+            r"\Ba",
+            r"(?s)a.b",
+            r"a\nb",
+            "[^b]$",
+            "(?i)A",
+            r"(?-u:\xff)",
+            "(?R).$",
+            "(?s).$",
+            r"a\r?$",
+            "(?U)a+$",
+        ];
+        let hays: [&[u8]; 8] = [
+            b"a\nb\n",
+            b"a\r\nb\r\n",
+            b"a\rb\nab\r\r\n\r\n",
+            b"\r\na\r\n a",
+            b"xa \n a\r\n\n",
+            b"a\xff\nb\xff\r\n",
+            b"ab\nba\r",
+            b"",
+        ];
+        for p in patterns {
+            let ours = m(p);
+            let reference = regex::bytes::Regex::new(p).unwrap();
+            for hay in hays {
+                let mut want = Vec::new();
+                let mut at = 0;
+                while at < hay.len() {
+                    let end = line_end(hay, at);
+                    if reference.is_match(content(&hay[at..end])) {
+                        want.push(at);
+                    }
+                    at = end;
+                }
+                assert_eq!(starts(&ours, hay, false), want, "{p:?} on {hay:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn value_mode_treats_lf_as_data() {
+        let v = |p: &str| {
+            Matcher::with_target(&[p.to_string()], MatchOptions::default(), Target::Values).unwrap()
+        };
+        assert!(v(r"a\nb").is_match(b"a\nb"));
+        assert!(!v("^b").is_match(b"a\nb"));
+        assert!(v("(?m)^b").is_match(b"a\nb"));
+        assert!(!v("a$").is_match(b"a\nb"));
+        assert!(v(r"a\sb").is_match(b"a\nb"));
+        assert!(!v("a.b").is_match(b"a\nb"));
+        assert!(v("(?s)a.b").is_match(b"a\nb"));
+        assert!(v("^a\r$").is_match(b"a\r"));
+        // Lines mode for comparison: LF never matches.
+        assert!(!m(r"a\nb").is_match(b"a\nb"));
+        // A value matcher used on lines tests each line.
+        assert_eq!(v("^b").lines(b"a\nb\n", false).find(0), Some(2));
     }
 
     #[test]
