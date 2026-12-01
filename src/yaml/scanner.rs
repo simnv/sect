@@ -36,6 +36,8 @@ const KEY_LIMIT: usize = 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     StreamEnd,
+    /// A byte-order mark at the start of a line between documents.
+    Bom,
     Directive,
     DocStart,
     DocEnd,
@@ -131,6 +133,10 @@ pub(crate) struct Scanner<'a> {
     run_col: usize,
     run_next: usize,
     run_pending: bool,
+    /// The character column at `cc_pos` on the line at `cc_line`.
+    cc_line: usize,
+    cc_pos: usize,
+    cc_chars: usize,
 }
 
 impl<'a> Scanner<'a> {
@@ -155,6 +161,9 @@ impl<'a> Scanner<'a> {
             run_col: 0,
             run_next: NONE,
             run_pending: false,
+            cc_line: NONE,
+            cc_pos: 0,
+            cc_chars: 0,
         }
     }
 
@@ -278,6 +287,21 @@ impl<'a> Scanner<'a> {
         Ok(())
     }
 
+    /// The column in characters. Indentation is counted in characters: text
+    /// before a token in a flow collection can be non-ASCII. The count goes
+    /// on from the last call on the same line.
+    fn char_col(&mut self) -> usize {
+        if self.cc_line != self.c.line_start {
+            self.cc_line = self.c.line_start;
+            self.cc_pos = self.c.line_start;
+            self.cc_chars = 0;
+        }
+        let text = &self.c.s[self.cc_pos..self.c.pos];
+        self.cc_chars += text.iter().filter(|&&b| b & 0xC0 != 0x80).count();
+        self.cc_pos = self.c.pos;
+        self.cc_chars
+    }
+
     /// The start of the comment run directly above, if a block member that
     /// starts here owns it.
     fn lead_here(&self) -> usize {
@@ -363,6 +387,20 @@ impl<'a> Scanner<'a> {
             return self.fetch_stream_end();
         }
         let ch = self.c.peek();
+        if self.c.is_bom() {
+            if col > 0 || self.flow_level > 0 {
+                return err(self.c.pos, "a byte order mark inside a document");
+            }
+            // Not content: the column stays 0.
+            self.unroll_indent(-1);
+            self.remove_simple_key()?;
+            self.simple_key_allowed = true;
+            let start = self.c.pos;
+            self.c.pos += 3;
+            self.c.line_start = self.c.pos;
+            self.push(Token::new(Kind::Bom, start, start + 3));
+            return Ok(());
+        }
         if col == 0 {
             if ch == b'%' {
                 return self.fetch_directive();
@@ -385,7 +423,12 @@ impl<'a> Scanner<'a> {
                 return Ok(());
             }
         }
-        if (col as isize) < self.indent {
+        // A character is 1 to 4 bytes: count the characters only if the
+        // byte column does not show that the indentation is enough.
+        let indent = self.indent;
+        if (col as isize) < indent
+            || (indent > 0 && col < 4 * indent as usize && (self.char_col() as isize) < indent)
+        {
             return err(self.c.pos, "invalid indentation");
         }
         let nc = self.c.at(1);
@@ -436,14 +479,14 @@ impl<'a> Scanner<'a> {
                 }
                 b' ' | b'\t' => self.c.pos += 1,
                 b'\n' | b'\r' => self.line_break(),
-                b'#' => self.comment(),
+                b'#' => self.comment()?,
                 _ => break,
             }
         }
         if let Some(at) = self.interrupted_plain_by_comment.take() {
             // The line directly after the comment.
             let mut next = Cursor::new(self.c.s, at, 0);
-            next.skip_to_break();
+            let _ = next.skip_line();
             next.skip_break();
             if self.flow_level == 0
                 && !self.c.at_end()
@@ -470,7 +513,7 @@ impl<'a> Scanner<'a> {
     }
 
     /// Skips a comment, and records it if it is alone on its line.
-    fn comment(&mut self) {
+    fn comment(&mut self) -> Result<()> {
         if self.c.only_blanks_before() {
             let col = self.c.col();
             if self.run_next != self.c.line_start || self.run_col != col {
@@ -479,7 +522,7 @@ impl<'a> Scanner<'a> {
             }
             self.run_pending = true;
         }
-        self.c.skip_to_break();
+        self.c.skip_line()
     }
 
     fn fetch_stream_end(&mut self) -> Result<()> {
@@ -503,11 +546,11 @@ impl<'a> Scanner<'a> {
         self.simple_key_allowed = false;
         let start = self.c.pos;
         self.c.pos += 1;
-        while is_word(self.c.peek()) || self.c.peek() == b'_' {
+        while !is_blankz(self.c.peek()) {
             self.c.pos += 1;
         }
         let name = &self.c.s[start + 1..self.c.pos];
-        if name.is_empty() || !is_blankz(self.c.peek()) {
+        if name.is_empty() {
             return err(start, "expected a directive name");
         }
         let yaml = name == b"YAML";
@@ -652,7 +695,7 @@ impl<'a> Scanner<'a> {
                     self.line_break();
                     need = false;
                 }
-                b'#' => self.comment(),
+                b'#' => self.comment()?,
                 _ => break,
             }
         }
@@ -718,7 +761,7 @@ impl<'a> Scanner<'a> {
         self.simple_key_allowed = false;
         let start = self.c.pos;
         self.c.pos += 1;
-        while !is_blankz(self.c.peek()) && !is_flow(self.c.peek()) {
+        while !is_blankz(self.c.peek()) && !is_flow(self.c.peek()) && !self.c.is_bom() {
             self.c.pos += 1;
         }
         if self.c.pos == start + 1 {
@@ -782,11 +825,34 @@ impl<'a> Scanner<'a> {
         Ok(())
     }
 
+    /// A `%XX` escape in a tag: one to four of them make one UTF-8
+    /// character.
     fn uri_escape(&mut self, start: usize) -> Result<()> {
-        if !(self.c.at(1).is_ascii_hexdigit() && self.c.at(2).is_ascii_hexdigit()) {
+        let mut bytes = [0u8; 4];
+        let mut width = 1;
+        let mut i = 0;
+        while i < width {
+            let hex = |b: u8| (b as char).to_digit(16);
+            let (Some(hi), Some(lo), b'%') = (hex(self.c.at(1)), hex(self.c.at(2)), self.c.peek())
+            else {
+                return err(start, "invalid URI escape in a tag");
+            };
+            bytes[i] = (hi * 16 + lo) as u8;
+            if i == 0 {
+                width = match bytes[0] {
+                    0x00..=0x7F => 1,
+                    0xC0..=0xDF => 2,
+                    0xE0..=0xEF => 3,
+                    0xF0..=0xF7 => 4,
+                    _ => return err(start, "invalid URI escape in a tag"),
+                };
+            }
+            self.c.pos += 3;
+            i += 1;
+        }
+        if std::str::from_utf8(&bytes[..width]).is_err() {
             return err(start, "invalid URI escape in a tag");
         }
-        self.c.pos += 3;
         Ok(())
     }
 
@@ -869,7 +935,7 @@ impl<'a> Scanner<'a> {
                 self.c.pos += 1;
                 loop {
                     self.c.skip_plain_run(flow);
-                    if self.c.peek() == b':' && can_be_plain(&self.c, flow) {
+                    if matches!(self.c.peek(), b':' | 0xEF) && can_be_plain(&self.c, flow) {
                         self.c.pos += 1;
                         continue;
                     }
@@ -922,7 +988,9 @@ impl<'a> Scanner<'a> {
 /// Whether the character at the cursor can be in a plain scalar.
 fn can_be_plain(c: &Cursor<'_>, flow: bool) -> bool {
     let ch = c.peek();
-    if ch == b':' {
+    if c.is_bom() {
+        false
+    } else if ch == b':' {
         let nc = c.at(1);
         !(is_blankz(nc) || (flow && is_flow(nc)))
     } else {

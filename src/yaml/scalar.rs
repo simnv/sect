@@ -306,13 +306,12 @@ pub(crate) fn block(
         leading_blank = trailing_blank;
 
         let from = c.pos;
-        let s = c.s;
-        let to = from + memchr::memchr3(b'\n', b'\r', 0, &s[from..]).unwrap_or(s.len() - from);
+        c.skip_line()?;
+        let (s, to) = (c.s, c.pos);
         push(&mut out, &s[from..to]);
         if let Some(i) = s[from..to].iter().rposition(|&b| !is_blank(b)) {
             end = from + i + 1;
         }
-        c.pos = to;
         leading_break = true;
         if !is_break(c.peek()) {
             break;

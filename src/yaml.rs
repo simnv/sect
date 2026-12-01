@@ -24,7 +24,8 @@
 //! Memory in addition to the input: the open collections and members
 //! (proportional to the nesting depth), the token queue (bounded by the
 //! 1024-byte limit of a simple key), one buffer of the largest tested
-//! scalar, and the result.
+//! scalar, the anchor names of the current document (borrowed slices, for
+//! the alias check), and the result.
 //!
 //! # Rules for YAML
 //!
@@ -38,7 +39,9 @@
 //!   member.
 //! - A block scalar ends at the last non-blank byte of its content; trailing
 //!   blank lines are not a part of it.
-//! - An alias is tested as the text `*name`. Anchors and tags are not tested.
+//! - An alias is tested as the text `*name` and is not expanded. Anchors and
+//!   tags are not tested. An alias to an anchor that is not earlier in the
+//!   same document is an error.
 //! - The root node of each document of a stream is the "whole document" of
 //!   the contract: a scalar root that matches selects itself.
 
@@ -46,6 +49,7 @@ mod cursor;
 mod scalar;
 mod scanner;
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use crate::format::{FormatError, Query, Scope, Selection};
@@ -60,6 +64,7 @@ pub fn select(input: &[u8], query: &Query<'_>) -> Selection {
         state: State::ImplicitDocumentStart,
         states: Vec::new(),
         handles: Vec::new(),
+        anchors: HashSet::new(),
         sel: Selector {
             query,
             open: Vec::new(),
@@ -206,6 +211,8 @@ struct Parser<'a, 'q> {
     sel: Selector<'q>,
     /// The tag handles of the `%TAG` directives of this document.
     handles: Vec<&'a [u8]>,
+    /// The anchor names of this document, for the check of aliases.
+    anchors: HashSet<&'a [u8]>,
 }
 
 impl Parser<'_, '_> {
@@ -274,7 +281,7 @@ impl Parser<'_, '_> {
 
     fn document_start(&mut self, implicit: bool) -> Result<()> {
         let mut t = self.peek()?;
-        while t.kind == Kind::DocEnd {
+        while matches!(t.kind, Kind::DocEnd | Kind::Bom) {
             self.take(t);
             t = self.peek()?;
         }
@@ -286,6 +293,7 @@ impl Parser<'_, '_> {
             Kind::Directive | Kind::DocStart => self.explicit_document_start()?,
             _ if implicit => {
                 self.handles.clear();
+                self.anchors.clear();
                 self.states.push(State::DocumentEnd);
                 self.state = State::BlockNode;
             }
@@ -297,6 +305,7 @@ impl Parser<'_, '_> {
     fn explicit_document_start(&mut self) -> Result<()> {
         let mut version = false;
         self.handles.clear();
+        self.anchors.clear();
         let mut t = self.peek()?;
         while t.kind == Kind::Directive {
             let mut words = self.input[t.start..t.end]
@@ -331,7 +340,7 @@ impl Parser<'_, '_> {
         let t = self.peek()?;
         if matches!(
             t.kind,
-            Kind::Directive | Kind::DocStart | Kind::DocEnd | Kind::StreamEnd
+            Kind::Directive | Kind::DocStart | Kind::DocEnd | Kind::Bom | Kind::StreamEnd
         ) {
             self.pop_state();
             Ok(())
@@ -342,7 +351,17 @@ impl Parser<'_, '_> {
 
     fn document_end(&mut self) -> Result<()> {
         self.sel.close_all();
-        let t = self.peek()?;
+        let mut t = self.peek()?;
+        if t.kind == Kind::Bom {
+            let bom = t.start;
+            while t.kind == Kind::Bom {
+                self.take(t);
+                t = self.peek()?;
+            }
+            if !matches!(t.kind, Kind::DocStart | Kind::DocEnd | Kind::StreamEnd) {
+                return err(bom, "a byte order mark inside a document");
+            }
+        }
         if t.kind == Kind::DocEnd {
             self.take(t);
             self.state = State::ImplicitDocumentStart;
@@ -363,6 +382,9 @@ impl Parser<'_, '_> {
             self.sel.open(t.start);
         }
         if t.kind == Kind::Alias {
+            if !self.anchors.contains(&self.input[t.start + 1..t.end]) {
+                return err(t.start, "an alias to an undefined anchor");
+            }
             self.pop_state();
             self.take(t);
             self.scalar(role, t);
@@ -404,7 +426,10 @@ impl Parser<'_, '_> {
     /// Takes an anchor or a tag. A named tag handle (`!name!`) must have a
     /// `%TAG` directive.
     fn property(&mut self, t: Token) -> Result<()> {
-        if t.kind == Kind::Tag {
+        if t.kind == Kind::Anchor {
+            let input = self.input;
+            self.anchors.insert(&input[t.start + 1..t.end]);
+        } else {
             let text = &self.input[t.start..t.end];
             if let Some(i) = text[1..].iter().position(|&b| b == b'!')
                 && i > 0

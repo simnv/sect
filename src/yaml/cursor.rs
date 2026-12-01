@@ -23,6 +23,7 @@ const BLANK: u8 = 1; // space, tab
 const BREAKZ: u8 = 2; // LF, CR, NUL (the cursor gives NUL at the end)
 const FLOW: u8 = 4; // , [ ] { }
 const COLON: u8 = 8;
+const BOM_START: u8 = 16; // the first byte of a byte-order mark
 
 static CLASS: [u8; 256] = {
     let mut t = [0u8; 256];
@@ -37,6 +38,7 @@ static CLASS: [u8; 256] = {
     t[b'{' as usize] = FLOW;
     t[b'}' as usize] = FLOW;
     t[b':' as usize] = COLON;
+    t[0xEF] = BOM_START;
     t
 };
 
@@ -134,18 +136,37 @@ impl<'a> Cursor<'a> {
             .all(|&c| is_blank(c))
     }
 
+    /// A UTF-8 byte-order mark at the cursor.
+    #[inline]
+    pub fn is_bom(&self) -> bool {
+        self.peek() == 0xEF && self.at(1) == 0xBB && self.at(2) == 0xBF
+    }
+
     /// `---` or `...` followed by a blank, a break or the end.
     pub fn is_document_indicator(&self) -> bool {
         let rest = &self.s[self.pos.min(self.s.len())..];
         (rest.starts_with(b"---") || rest.starts_with(b"...")) && is_blankz(self.at(3))
     }
 
-    /// Moves to the next line break or to the end of the input.
-    pub fn skip_to_break(&mut self) {
-        self.pos = match memchr::memchr2(b'\n', b'\r', &self.s[self.pos..]) {
-            Some(i) => self.pos + i,
-            None => self.s.len(),
-        };
+    /// Moves to the next line break, NUL or end of the input. A byte-order
+    /// mark on the way is an error.
+    pub fn skip_line(&mut self) -> Result<()> {
+        let s = self.s;
+        let mut i = self.pos;
+        loop {
+            while i < s.len() && CLASS[s[i] as usize] & (BREAKZ | BOM_START) == 0 {
+                i += 1;
+            }
+            self.pos = i;
+            if i < s.len() && s[i] == 0xEF {
+                if self.is_bom() {
+                    return err(i, "a byte order mark inside a document");
+                }
+                i += 1;
+                continue;
+            }
+            return Ok(());
+        }
     }
 
     /// Skips blanks (tabs only if `tabs`) and a comment, up to the line
@@ -169,17 +190,18 @@ impl<'a> Cursor<'a> {
                         "comments must be separated from other tokens by whitespace",
                     );
                 }
-                b'#' => self.skip_to_break(),
+                b'#' => self.skip_line()?,
                 _ => return Ok((found_tabs, found_spaces)),
             }
         }
     }
 
     /// Advances over bytes that cannot end a plain scalar: not blank, not a
-    /// break, not `:`, and (in flow context) not a flow indicator.
+    /// break, not `:`, not the first byte of a byte-order mark, and (in flow
+    /// context) not a flow indicator.
     #[inline]
     pub fn skip_plain_run(&mut self, flow: bool) {
-        let stop = BLANK | BREAKZ | COLON | if flow { FLOW } else { 0 };
+        let stop = BLANK | BREAKZ | COLON | BOM_START | if flow { FLOW } else { 0 };
         let s = self.s;
         let mut i = self.pos;
         while i < s.len() && CLASS[s[i] as usize] & stop == 0 {
