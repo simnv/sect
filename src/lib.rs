@@ -11,6 +11,7 @@ pub mod lines;
 pub mod matcher;
 pub mod sink;
 pub mod text;
+pub mod yaml;
 
 use std::ffi::OsStr;
 use std::fs::File;

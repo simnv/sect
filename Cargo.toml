@@ -30,3 +30,6 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[dev-dependencies]
+saphyr-parser = "0.4.1"
