@@ -197,14 +197,15 @@ impl<'a> Scanner<'a> {
         }
     }
 
+    // Not inlined: the parser peeks at many places, and the scanner is large.
+    #[inline(never)]
     fn fetch_more_tokens(&mut self) -> Result<()> {
         loop {
             if !self.tokens.is_empty() {
                 if self.possible == 0 {
                     break;
                 }
-                self.stale_simple_keys()?;
-                match self.first_possible() {
+                match self.stale_simple_keys()? {
                     Some(i) if self.simple_keys[i].token_number == self.tokens_parsed => {}
                     _ => break,
                 }
@@ -228,17 +229,34 @@ impl<'a> Scanner<'a> {
     }
 
     /// A simple key that is too long, or (in block context) not on this
-    /// line, cannot be a key any more.
-    fn stale_simple_keys(&mut self) -> Result<()> {
+    /// line, cannot be a key any more. Returns the first possible key.
+    #[inline]
+    fn stale_simple_keys(&mut self) -> Result<Option<usize>> {
         if self.possible == 0 {
-            return Ok(());
+            return Ok(None);
+        }
+        if self.flow_level == 0 {
+            // Block context: only the key of level 0 can be possible.
+            let k = &mut self.simple_keys[0];
+            if !k.possible {
+                return Ok(None);
+            }
+            if k.pos + KEY_LIMIT >= self.c.pos && k.line_start == self.c.line_start {
+                return Ok(Some(0));
+            }
+            if k.required {
+                return err(self.c.pos, "expected ':' after a mapping key");
+            }
+            k.possible = false;
+            self.possible -= 1;
+            return Ok(None);
         }
         while let Some(i) = self.first_possible() {
             let k = self.simple_keys[i];
             let stale = k.pos + KEY_LIMIT < self.c.pos
                 || (self.flow_level == 0 && k.line_start < self.c.line_start);
             if !stale {
-                break;
+                return Ok(Some(i));
             }
             if k.required {
                 return err(self.c.pos, "expected ':' after a mapping key");
@@ -246,7 +264,7 @@ impl<'a> Scanner<'a> {
             self.simple_keys[i].possible = false;
             self.possible -= 1;
         }
-        Ok(())
+        Ok(None)
     }
 
     fn save_simple_key(&mut self) {
@@ -287,9 +305,8 @@ impl<'a> Scanner<'a> {
         Ok(())
     }
 
-    /// The column in characters. Indentation is counted in characters: text
-    /// before a token in a flow collection can be non-ASCII. The count goes
-    /// on from the last call on the same line.
+    /// The column in characters. The count goes on from the last call on
+    /// the same line.
     fn char_col(&mut self) -> usize {
         if self.cc_line != self.c.line_start {
             self.cc_line = self.c.line_start;
@@ -423,11 +440,18 @@ impl<'a> Scanner<'a> {
                 return Ok(());
             }
         }
-        // A character is 1 to 4 bytes: count the characters only if the
-        // byte column does not show that the indentation is enough.
+        // Indentation is counted in characters. In block context only
+        // spaces are before the first token of a line, so the byte column is
+        // the character column; in a flow collection, a token can follow
+        // non-ASCII text that starts the line. A character is 1 to 4 bytes:
+        // count the characters only if the byte column does not show that
+        // the indentation is enough.
         let indent = self.indent;
         if (col as isize) < indent
-            || (indent > 0 && col < 4 * indent as usize && (self.char_col() as isize) < indent)
+            || (self.flow_level > 0
+                && indent > 0
+                && col < 4 * indent as usize
+                && (self.char_col() as isize) < indent)
         {
             return err(self.c.pos, "invalid indentation");
         }
@@ -477,7 +501,8 @@ impl<'a> Scanner<'a> {
                         return err(self.c.pos, "tabs are not allowed in block indentation");
                     }
                 }
-                b' ' | b'\t' => self.c.pos += 1,
+                b' ' => self.c.skip_spaces(),
+                b'\t' => self.c.pos += 1,
                 b'\n' | b'\r' => self.line_break(),
                 b'#' => self.comment()?,
                 _ => break,

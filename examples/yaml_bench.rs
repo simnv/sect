@@ -37,6 +37,7 @@ fn main() {
             Scope::Own,
         ),
         ("keys only, no match", &never, true, false, Scope::Own),
+        ("nothing tested", &never, false, false, Scope::Own),
         ("values `web-7`, own", &some, true, true, Scope::Own),
         ("values `web-7`, top", &some, true, true, Scope::Top),
     ] {

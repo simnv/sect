@@ -128,6 +128,17 @@ impl<'a> Cursor<'a> {
         self.line_start = self.pos;
     }
 
+    /// Skips spaces.
+    #[inline]
+    pub fn skip_spaces(&mut self) {
+        let s = self.s;
+        let mut i = self.pos;
+        while i < s.len() && s[i] == b' ' {
+            i += 1;
+        }
+        self.pos = i;
+    }
+
     /// True if only spaces and tabs are between the line start and the
     /// cursor.
     pub fn only_blanks_before(&self) -> bool {
