@@ -115,7 +115,7 @@ fn execute(cfg: &Config) -> u8 {
     let stdout = io::stdout();
     let interactive = stdout.is_terminal();
     let mut sink = Sink::new(
-        io::BufWriter::with_capacity(128 * 1024, stdout.lock()),
+        io::BufWriter::with_capacity(256 * 1024, stdout.lock()),
         SinkOptions {
             include,
             exclude,
