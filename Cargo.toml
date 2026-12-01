@@ -19,11 +19,13 @@ name = "section"
 path = "src/bin/section.rs"
 
 [dependencies]
-jiter = { version = "0.19.0", default-features = false }
 lexopt = "0.3.2"
 memchr = "2.8.3"
 regex-automata = "0.4.19"
 regex-syntax = "0.8.12"
+
+[dev-dependencies]
+serde_json = { version = "1.0.154", features = ["raw_value"] }
 
 [profile.release]
 opt-level = 3

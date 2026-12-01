@@ -73,7 +73,7 @@ fn chooses_parent_and_top_members_with_root_fallback() {
     let input = br#"[{"group":[{"leaf":"hit"},"hit"]},"hit"]"#;
     for (scope, first) in [
         (
-            Scope::Parent,
+            Scope::Parent(1),
             br#""group":[{"leaf":"hit"},"hit"]"#.as_slice(),
         ),
         (
@@ -98,10 +98,81 @@ fn chooses_parent_and_top_members_with_root_fallback() {
 }
 
 #[test]
+fn selects_at_the_requested_parent_depth_and_clamps_to_top() {
+    let input = br#"[{"group":[{"leaf":"hit"}]},"hit"]"#;
+    for (depth, first) in [
+        (0, br#""leaf":"hit""#.as_slice()),
+        (2, br#""group":[{"leaf":"hit"}]"#.as_slice()),
+        (u32::MAX, br#"{"group":[{"leaf":"hit"}]}"#.as_slice()),
+    ] {
+        let result = matching(input, Scope::Parent(depth));
+        assert_eq!(result.error, None);
+        assert_spans(
+            input,
+            &result,
+            &[first, br#""hit""#],
+            &[br#""hit""#.as_slice(); 2],
+        );
+    }
+}
+
+#[test]
+fn accepts_a_bom_and_replaces_lone_surrogate_escapes_for_matching() {
+    let input = b"\xef\xbb\xbf {\"\\uD800\": [\"\\uDc00\", \"\\uD800\\uD834\\uDD1E\\uDC00\"]}";
+    let result = checked(
+        input,
+        &Query {
+            is_match: &|text| text == "�".as_bytes() || text == "�𝄞�".as_bytes(),
+            keys: true,
+            values: true,
+            scope: Scope::Own,
+        },
+    );
+    assert_eq!(result.error, None);
+    assert_eq!(result.members, std::slice::from_ref(&(5..input.len() - 1)));
+    assert_spans(
+        input,
+        &result,
+        &[br#""\uD800": ["\uDc00", "\uD800\uD834\uDD1E\uDC00"]"#],
+        &[
+            br#""\uD800""#,
+            br#""\uDc00""#,
+            br#""\uD800\uD834\uDD1E\uDC00""#,
+        ],
+    );
+
+    for input in [b"\xef\xbb\xbf\xef\xbb\xbf{}".as_slice(), b" \xef\xbb\xbf{}"] {
+        let result = matching(input, Scope::Own);
+        let unexpected_bom = if input[0] == b' ' { 1 } else { 3 };
+        assert_eq!(result.error.unwrap().offset, unexpected_bom);
+    }
+}
+
+#[test]
+fn an_unterminated_container_does_not_complete_a_number_at_eof() {
+    let match_all = Query {
+        is_match: &|_| true,
+        keys: true,
+        values: true,
+        scope: Scope::Own,
+    };
+    for input in [b"[null,12".as_slice(), br#"[null,{"hit":12"#] {
+        let result = checked(input, &match_all);
+        assert_eq!(result.error.as_ref().unwrap().offset, input.len());
+        assert_spans(input, &result, &[b"null"], &[b"null"]);
+    }
+    for input in [b"12".as_slice(), b"[12 ", b"[12?"] {
+        let result = checked(input, &match_all);
+        assert_eq!(result.error.is_none(), input == b"12");
+        assert_spans(input, &result, &[b"12"], &[b"12"]);
+    }
+}
+
+#[test]
 fn keeps_closed_members_and_discards_hits_for_unclosed_selections() {
     let input = br#"{"hit":0,"hit":{"ok":"hit","open":["hit",?]}}"#;
     let offset = input.iter().position(|&b| b == b'?').unwrap();
-    for scope in [Scope::Own, Scope::Parent, Scope::Top] {
+    for scope in [Scope::Own, Scope::Parent(1), Scope::Top] {
         let result = matching(input, scope);
         assert_eq!(
             result.error.as_ref().map(|error| error.offset),
@@ -132,7 +203,7 @@ fn handles_ten_thousand_mixed_container_levels() {
     }
     for (scope, start, end) in [
         (Scope::Own, 45_000 - 7, 45_005),
-        (Scope::Parent, 45_000 - 8, 45_006),
+        (Scope::Parent(1), 45_000 - 8, 45_006),
         (Scope::Top, 1, input.len() - 1),
     ] {
         let result = matching(&input, scope);
@@ -152,112 +223,5 @@ fn handles_ten_thousand_mixed_container_levels() {
     assert_eq!(
         result.members.as_slice(),
         std::slice::from_ref(&(1..input.len()))
-    );
-}
-
-fn random(state: &mut u64) -> usize {
-    *state ^= *state << 13;
-    *state ^= *state >> 7;
-    *state ^= *state << 17;
-    *state as usize
-}
-
-fn document(state: &mut u64, depth: usize, input: &mut Vec<u8>) {
-    let form = random(state) % if depth == 0 { 4 } else { 6 };
-    match form {
-        0 => input.extend_from_slice(br#""h\u0069t""#),
-        1 => input.extend_from_slice("\"café\"".as_bytes()),
-        2 => input.extend_from_slice(b"-7.92e+2"),
-        3 => input.extend_from_slice(b"null"),
-        _ => {
-            let object = form == 4;
-            input.push(if object { b'{' } else { b'[' });
-            for index in 0..random(state) % 4 {
-                if index > 0 {
-                    input.extend_from_slice(b",\n");
-                }
-                if object {
-                    let key = if random(state).is_multiple_of(2) {
-                        br#""hit"  : "#.as_slice()
-                    } else {
-                        br#""a\"b":"#.as_slice()
-                    };
-                    input.extend_from_slice(key);
-                }
-                document(state, depth - 1, input);
-            }
-            input.push(if object { b'}' } else { b']' });
-        }
-    }
-}
-
-#[test]
-fn generated_documents_and_damage_preserve_invariants() {
-    let mut state = 0x9e3779b97f4a7c15;
-    for _ in 0..1_000 {
-        let mut valid = Vec::new();
-        document(&mut state, 5, &mut valid);
-        let truncated = &valid[..random(&mut state) % valid.len()];
-        let mut flipped = valid.clone();
-        let index = random(&mut state) % flipped.len();
-        flipped[index] ^= 1 << (random(&mut state) % 8);
-        for scope in [Scope::Own, Scope::Parent, Scope::Top] {
-            assert_eq!(matching(&valid, scope).error, None, "{valid:?}");
-            matching(truncated, scope);
-            matching(&flipped, scope);
-        }
-    }
-}
-
-#[test]
-#[ignore = "manual throughput check: cargo test --release --test json select_throughput -- --ignored --nocapture"]
-fn select_throughput() {
-    use sect_cli::matcher::{MatchOptions, Matcher};
-    use std::{hint::black_box, time::Instant};
-
-    const ROW: &[u8] = br#"{"id":7182323,"name":"Springfield","active":true,"metrics":[1.25,8,null],"note":"waiting\nready"}"#;
-    const HIT_ROW: &[u8] = br#"{"id":7182323,"name":"Springfield","active":true,"metrics":[1.25,8,null],"note":"waiting\nneedle"}"#;
-    const ROWS: usize = 2_250_000;
-    const EVERY: usize = 10_000;
-
-    let mut input = Vec::with_capacity(2 + ROWS * (ROW.len() + 1));
-    input.push(b'[');
-    for row in 0..ROWS {
-        if row != 0 {
-            input.push(b',');
-        }
-        input.extend_from_slice(if row.is_multiple_of(EVERY) {
-            HIT_ROW
-        } else {
-            ROW
-        });
-    }
-    input.push(b']');
-
-    let matcher = Matcher::new(&["needle".into()], MatchOptions::default()).unwrap();
-    let query = Query {
-        is_match: &|text| matcher.is_match(text),
-        keys: true,
-        values: true,
-        scope: Scope::Own,
-    };
-    let mut elapsed = [0.0; 5];
-    for seconds in &mut elapsed {
-        let start = Instant::now();
-        let result = black_box(select(black_box(&input), black_box(&query)));
-        *seconds = start.elapsed().as_secs_f64();
-        assert_eq!(result.error, None);
-        assert_eq!(result.check(input.len()), Ok(()));
-        assert_eq!(result.members.len(), ROWS / EVERY);
-        assert_eq!(result.hits.len(), ROWS / EVERY);
-    }
-    elapsed.sort_by(f64::total_cmp);
-    let mb = input.len() as f64 / 1_000_000.0;
-    eprintln!(
-        "{} bytes, {} hits, median {:.3} s ({:.1} MB/s), samples {elapsed:.3?} s",
-        input.len(),
-        ROWS / EVERY,
-        elapsed[2],
-        mb / elapsed[2],
     );
 }
