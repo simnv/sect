@@ -11,6 +11,7 @@ pub mod lines;
 pub mod matcher;
 pub mod sink;
 pub mod text;
+pub mod toml;
 pub mod xml;
 
 use std::ffi::OsStr;
