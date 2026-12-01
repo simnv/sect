@@ -31,7 +31,7 @@ sect [OPTIONS] (-e PATTERN | --begin RE | --until RE | --include RE | --exclude 
 | `-i, --ignore-case` | Match without case. Default is case-sensitive, as on Cisco IOS. |
 | `-F, --fixed-strings` | Patterns are literal strings. |
 | `--cisco` | Cisco regex dialect: `_` matches start of line, end of line, space, comma, `{`, `}`, `(`, `)`. `\_` is a literal underscore. |
-| `-p, --parent` | For each match, select the section of its direct parent. |
+| `-p, --parent[=N]` | For each match, select the section of its ancestor N levels up. Default N is 1 (the direct parent). Forms: `-p`, `-pp` (each `p` adds one level), `-p2` (digits attached to the short option), `--parent=2`. A separate word is never the level: in `-p 2 file`, `2` is the pattern. |
 | `-t, --top` | For each match, select the top-level section that contains it. |
 | `-v, --invert` | Print all lines EXCEPT the selected sections. |
 | `-c, --count` | Print only a count (see 4.5). |
@@ -50,7 +50,8 @@ sect [OPTIONS] (-e PATTERN | --begin RE | --until RE | --include RE | --exclude 
 | `-l, --files-with-matches` | Print only the names of files with a selection. |
 | `--no-filename` | Do not print file headers. |
 | `--color WHEN` | `auto` (default), `always`, `never`. `NO_COLOR` is obeyed. |
-| `--encoding ENC` | `auto` (default), `utf-8`, `utf-16le`, `utf-16be`. |
+| `--output-encoding ENC` | Encoding of the output: an encoding name as for `--encoding`, or `same` (the encoding of the input). Default: see 5.1. |
+| `--encoding ENC` | `auto` (default) or an encoding name as in `iconv -f`: `utf-8`, `utf-16le`, `utf-16be`, `windows-1251`, `cp866`, `koi8-r`, `iso-8859-1`, `shift_jis`, `gbk` and the other names of the WHATWG Encoding Standard. |
 | `-h, --help`, `--version` | Usual meaning. |
 
 `-p` and `-t` together: `-t` wins. `-i`, `-F` and `--cisco` apply to all patterns of the run, the line-filter patterns included. `-F` and `--cisco` together is a usage error.
@@ -77,7 +78,7 @@ More option rules: `-v`, `-p` and `-t` have no effect without a section pattern.
 ### 4.3 Selection
 
 - Default: each line that matches a section pattern selects its own section (Cisco IOS behavior: a match on a child line does not print the parent).
-- `-p`: each matching line selects the section of its parent. If it has no parent, it selects its own section.
+- `-p` with level N: each matching line selects the section of its ancestor N levels up (N = 1 is the parent, N = 2 is the parent of the parent). If the line has fewer than N ancestors, it selects the section of its top; with no parent, its own section. N is 1 to 255.
 - `-t`: each matching line selects the section of its top.
 - The output is the union of the selected sections. Each input line is printed one time at most, in input order.
 - `-v`: the output is all lines that are NOT in the union.
@@ -127,7 +128,10 @@ Default mode and `-v` in default mode use constant memory (plus pending blank li
 - Input that starts with a UTF-16 LE or BE byte-order mark is decoded, and the output is UTF-8.
 - A UTF-8 byte-order mark is skipped for matching and is not printed.
 - All other input is processed as bytes and copied unchanged. CRLF stays CRLF.
-- `--encoding` overrides the detection.
+- `--encoding NAME` overrides the detection. The names are those of the WHATWG Encoding Standard as the `encoding_rs` crate implements them (about 40 encodings with their usual aliases, for example `cp1251`, `windows-1251`, `koi8-r`, `cp866`/`ibm866`, `latin1`, `shift_jis`, `euc-jp`, `gbk`, `gb18030`, `big5`, `euc-kr`). The system `iconv` library is not used: the binary stays static and equal on all platforms. An unknown name is a usage error that lists the supported names. `--encoding list` prints the names.
+- With a named encoding other than UTF-8, the input is decoded, patterns match the decoded text (so a Cyrillic pattern finds text in a `cp1251` file), and the output is UTF-8. A byte sequence that is not valid in the encoding becomes U+FFFD.
+- `--output-encoding NAME` encodes the output in NAME. `same` means the encoding of the input (the detected or named one), so a `cp1251` or UTF-16 file comes out in its own encoding. Default without the option: decoded input gives UTF-8, byte-path input is copied unchanged. `--output-encoding` on byte-path input treats the input as UTF-8. A character that the output encoding cannot hold becomes `?`. UTF-16 output starts with a byte-order mark. File headers and counts are written in the output encoding too.
+- Without `--encoding`, there is no guess of legacy encodings: input without a byte-order mark stays on the byte path. ASCII patterns then still work on all ASCII-compatible encodings.
 
 ## 6. Format detection
 
@@ -139,7 +143,7 @@ A format that is not implemented yet in the current milestone is processed as `t
 
 - The regex is tested against each key (element name, attribute name for XML) and each scalar value (as written in the source, without quotes; for JSON strings, after unescape). `-k` and `-V` restrict the test.
 - A match selects the **member**: the key with its whole value subtree (`"key": {...}` in JSON, `key:` and its block in YAML, the key/value line or table in TOML, the element in XML). A match on a scalar in an array selects that array element.
-- `-p` selects the member that contains the matched member. `-t` selects the top-level member (child of the document root). With no containing member, the match selects itself.
+- `-p` selects the member that contains the matched member; with level N, the container N levels up (not past the top-level member). `-t` selects the top-level member (child of the document root). With no containing member, the match selects itself.
 - Output is the original bytes of each selected member, in input order, each one time at most. For formats where the member starts in the middle of a line (JSON on one line), the output is the member bytes and LF. For line-based layouts (YAML, pretty JSON, TOML) the output is the complete source lines of the member, so indentation and comments inside the member stay.
 - `-v` is the input without the selected members (byte ranges removed; the result is not always a valid document).
 - `-c` counts the selected members that are not inside another selected member.
