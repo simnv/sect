@@ -1,26 +1,58 @@
 //! Throughput of `sect_cli::yaml::select` alone, without output.
 //!
 //! ```text
-//! cargo run --release --example yaml_bench [FILE] [MB]
+//! cargo run --release --example yaml_bench [FILE | MB] [json]
 //! ```
 //!
 //! Without FILE, a stream of Kubernetes-like documents of MB megabytes
-//! (default 100) is made in memory. For comparison, the time of the event
-//! loop of `saphyr-parser` on the same input is shown (events only: no
-//! byte offsets, no selection).
+//! (default 100) is made in memory; with `json`, one JSON array on one line.
+//! For comparison, the time of the event loop of `saphyr-parser` on the same
+//! input is shown (events only: no byte offsets, no selection). The peak heap
+//! of `select` (in addition to the input) is measured with a counting
+//! allocator.
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use sect_cli::format::{Query, Scope};
 use sect_cli::yaml::select;
 
+/// Counts the bytes in use and their peak.
+struct Counting;
+
+static IN_USE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let now = IN_USE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
+        PEAK.fetch_max(now, Ordering::Relaxed);
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        IN_USE.fetch_sub(layout.size(), Ordering::Relaxed);
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let json = args.iter().any(|a| a == "json");
     let data = match args.first() {
-        Some(path) if path.parse::<usize>().is_err() => std::fs::read(path).expect("read the file"),
+        Some(path) if path.parse::<usize>().is_err() && path != "json" => {
+            std::fs::read(path).expect("read the file")
+        }
         _ => {
             let mb = args.iter().find_map(|a| a.parse().ok()).unwrap_or(100);
-            make(mb * 1_000_000)
+            if json {
+                make_json(mb * 1_000_000)
+            } else {
+                make(mb * 1_000_000)
+            }
         }
     };
     let mb = data.len() as f64 / 1e6;
@@ -49,16 +81,21 @@ fn main() {
         };
         let mut best = f64::MAX;
         let mut found = 0;
+        let mut heap = 0;
         for _ in 0..5 {
+            let base = IN_USE.load(Ordering::Relaxed);
+            PEAK.store(base, Ordering::Relaxed);
             let t = Instant::now();
             let s = select(&data, &q);
             best = best.min(t.elapsed().as_secs_f64());
+            heap = PEAK.load(Ordering::Relaxed) - base;
             assert!(s.error.is_none(), "{:?}", s.error);
             found = s.members.len();
         }
         println!(
-            "select, {name:28} {:7.0} MB/s  ({found} members)",
-            mb / best
+            "select, {name:28} {:7.0} MB/s  ({found} members, peak heap {} KiB)",
+            mb / best,
+            heap / 1024
         );
     }
 
@@ -75,6 +112,27 @@ fn main() {
             mb / dt
         );
     }
+}
+
+/// One JSON array on one line.
+fn make_json(size: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(size + 200);
+    out.push(b'[');
+    let mut i = 0usize;
+    while out.len() < size {
+        if i > 0 {
+            out.extend_from_slice(b", ");
+        }
+        out.extend_from_slice(
+            format!(
+                r#"{{"id": {i}, "name": "item-{i}", "tags": ["a", "b\u00e9"], "ok": true, "n": null}}"#
+            )
+            .as_bytes(),
+        );
+        i += 1;
+    }
+    out.push(b']');
+    out
 }
 
 /// A stream of Kubernetes-like documents with comments, flow collections,
