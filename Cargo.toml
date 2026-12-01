@@ -1,0 +1,28 @@
+[package]
+name = "sect-cli"
+version = "0.1.0"
+edition = "2024"
+description = "Cisco-style `section` filter for text, JSON, YAML, TOML and XML"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "sect_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sect"
+path = "src/bin/sect.rs"
+
+[[bin]]
+name = "section"
+path = "src/bin/section.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

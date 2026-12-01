@@ -1,0 +1,162 @@
+Parent, top and invert selection (spec 4.2, 4.3).
+=== parent flag prints the direct parent block
+--- args
+-p
+10\.0\.0\.1
+--- input
+router bgp 65000
+ address-family ipv4
+  neighbor 10.0.0.1 activate
+  neighbor 10.0.0.2 activate
+ address-family ipv6
+  neighbor fd00::1 activate
+router ospf 1
+ router-id 1.1.1.1
+--- expected
+ address-family ipv4
+  neighbor 10.0.0.1 activate
+  neighbor 10.0.0.2 activate
+=== top flag prints the top-level block
+--- args
+-t
+10\.0\.0\.1
+--- input
+router bgp 65000
+ address-family ipv4
+  neighbor 10.0.0.1 activate
+  neighbor 10.0.0.2 activate
+ address-family ipv6
+  neighbor fd00::1 activate
+router ospf 1
+ router-id 1.1.1.1
+--- expected
+router bgp 65000
+ address-family ipv4
+  neighbor 10.0.0.1 activate
+  neighbor 10.0.0.2 activate
+ address-family ipv6
+  neighbor fd00::1 activate
+=== parent flag on a line with no parent prints its own section
+--- args
+-p
+^router ospf
+--- input
+router bgp 65000
+ address-family ipv4
+  neighbor 10.0.0.1 activate
+router ospf 1
+ router-id 1.1.1.1
+--- expected
+router ospf 1
+ router-id 1.1.1.1
+=== parent sections that overlap print each line once
+--- args
+-p
+10\.0\.0\.1|address-family ipv6
+--- input
+router bgp 65000
+ address-family ipv4
+  neighbor 10.0.0.1 activate
+  neighbor 10.0.0.2 activate
+ address-family ipv6
+  neighbor fd00::1 activate
+router ospf 1
+ router-id 1.1.1.1
+--- expected
+router bgp 65000
+ address-family ipv4
+  neighbor 10.0.0.1 activate
+  neighbor 10.0.0.2 activate
+ address-family ipv6
+  neighbor fd00::1 activate
+=== parent flag with matches in two blocks
+--- args
+-p
+description uplink
+--- input
+interface Gi0/0
+ description uplink A
+ shutdown
+interface Gi0/1
+ description access
+interface Gi0/2
+ mtu 9000
+ description uplink B
+end
+--- expected
+interface Gi0/0
+ description uplink A
+ shutdown
+interface Gi0/2
+ mtu 9000
+ description uplink B
+=== parent of a late child after a deeper block
+--- args
+-p
+^  last$
+--- input
+root
+ mid
+  first
+   deep
+  last
+ other
+--- expected
+ mid
+  first
+   deep
+  last
+=== invert removes the matched sections
+--- args
+-v
+^router bgp
+--- input
+hostname r1
+router bgp 65000
+ neighbor 10.0.0.1 remote-as 1
+router ospf 1
+ router-id 1.1.1.1
+--- expected
+hostname r1
+router ospf 1
+ router-id 1.1.1.1
+=== invert with parent removes the parent block
+--- args
+-v
+-p
+10\.0\.0\.1
+--- input
+router bgp 65000
+ address-family ipv4
+  neighbor 10.0.0.1 activate
+  neighbor 10.0.0.2 activate
+ address-family ipv6
+  neighbor fd00::1 activate
+router ospf 1
+ router-id 1.1.1.1
+--- expected
+router bgp 65000
+ address-family ipv6
+  neighbor fd00::1 activate
+router ospf 1
+ router-id 1.1.1.1
+=== invert with no match prints all lines
+--- args
+-v
+nomatch
+--- input
+a
+ b
+--- expected
+a
+ b
+=== invert that removes all lines gives exit code 1
+--- args
+-v
+^a
+--- input
+a
+ b
+--- expected
+--- status
+1

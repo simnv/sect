@@ -1,0 +1,185 @@
+Range, line filters, count, line numbers (spec 4.4 to 4.6).
+=== begin prints from the first match to the end
+--- args
+--begin
+^router ospf
+--- input
+router bgp 1
+ neighbor 1.1.1.1 remote-as 2
+router ospf 1
+ router-id 1.1.1.1
+line vty 0 4
+--- expected
+router ospf 1
+ router-id 1.1.1.1
+line vty 0 4
+=== begin with until gives a range that includes the until line
+--- args
+--begin
+^router ospf
+--until
+^line
+--- input
+router bgp 1
+line con 0
+router ospf 1
+ router-id 1.1.1.1
+line vty 0 4
+ login
+end
+--- expected
+router ospf 1
+ router-id 1.1.1.1
+line vty 0 4
+=== until alone stops after the first match
+--- args
+--until
+ospf
+--- input
+router bgp 1
+router ospf 1
+ router-id 1.1.1.1
+--- expected
+router bgp 1
+router ospf 1
+=== begin with no match gives exit code 1
+--- args
+--begin
+nomatch
+--- input
+a
+b
+--- expected
+--- status
+1
+=== include keeps only the matching lines
+--- args
+--include
+neighbor
+--- input
+router bgp 1
+ neighbor 1.1.1.1 remote-as 2
+ neighbor 2.2.2.2 remote-as 3
+router ospf 1
+--- expected
+ neighbor 1.1.1.1 remote-as 2
+ neighbor 2.2.2.2 remote-as 3
+=== exclude drops the matching lines
+--- args
+--exclude
+^!
+--- input
+!
+hostname r1
+!
+end
+--- expected
+hostname r1
+end
+=== range then section then line filter
+--- args
+--begin
+^router bgp 2
+-e
+address-family
+--exclude
+10\.0\.0\.2
+--- input
+router bgp 1
+ address-family ipv4
+  neighbor 10.0.0.9 activate
+router bgp 2
+ address-family ipv4
+  neighbor 10.0.0.1 activate
+  neighbor 10.0.0.2 activate
+ bgp log-neighbor-changes
+--- expected
+ address-family ipv4
+  neighbor 10.0.0.1 activate
+=== lines before begin cannot be parents
+--- args
+--begin
+address-family ipv4
+-p
+-e
+activate
+--- input
+router bgp 1
+ address-family ipv4
+  neighbor 10.0.0.1 activate
+ address-family ipv6
+  neighbor fd00::1 activate
+--- expected
+ address-family ipv4
+  neighbor 10.0.0.1 activate
+ address-family ipv6
+  neighbor fd00::1 activate
+=== count of sections ignores nested matches
+--- args
+-c
+interface
+--- input
+interface Gi0/0
+ description interface to core
+interface Gi0/1
+ shutdown
+interface Gi0/2
+line vty 0 4
+--- expected
+3
+=== count with no match prints zero and exit code 1
+--- args
+-c
+nomatch
+--- input
+a
+--- expected
+0
+--- status
+1
+=== count with parent counts the parent blocks
+--- args
+-c
+-p
+description
+--- input
+interface Gi0/0
+ description a
+ description b
+interface Gi0/1
+ description c
+--- expected
+2
+=== count without section pattern counts lines
+--- args
+-c
+--include
+neighbor
+--- input
+router bgp 1
+ neighbor 1.1.1.1 remote-as 2
+ neighbor 2.2.2.2 remote-as 3
+--- expected
+2
+=== line numbers mark matched and other lines
+--- args
+-n
+^ class VOICE$
+--- input
+policy-map BLUE
+ class VOICE
+  priority percent 10
+ class class-default
+--- expected
+2: class VOICE
+3-  priority percent 10
+=== line numbers without section pattern use a colon
+--- args
+-n
+--include
+b
+--- input
+a
+b
+--- expected
+2:b

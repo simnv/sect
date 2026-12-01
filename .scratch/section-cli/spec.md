@@ -1,0 +1,164 @@
+# Spec: `sect` (also installed as `section`)
+
+Status: agreed with the user on 2026-12-01. Research is in `research/`.
+
+## 1. Purpose
+
+`sect` is a command-line filter that works like the Cisco IOS output modifier `| section`, on Linux, macOS and Windows. It reads a file or stdin, finds the lines (or keys and values) that match a regular expression, and prints each match together with its block. For plain text the block comes from indentation. For JSON, JSON Lines, YAML, TOML and XML the block is the matched member with its whole subtree, printed as the ORIGINAL source bytes.
+
+Unique value against existing tools: Cisco-style sections, structured formats with byte-exact output, no query path, automatic format detection, one static binary.
+
+## 2. Names and packaging
+
+- Crate: `sect-cli`. Library target `sect_cli`. Two binaries with the same behavior: `sect` and `section`.
+- Language: Rust, stable toolchain. Licence at publication: `MIT OR Apache-2.0`. Do not copy code from the GPL tool `auerswal/section`.
+- The repository is local and private until milestone 4. No remote, no publish, no release pipeline before that.
+
+## 3. Command line
+
+```
+sect [OPTIONS] PATTERN [FILE...]
+sect [OPTIONS] (-e PATTERN | --begin RE | --until RE | --include RE | --exclude RE)... [FILE...]
+```
+
+- With no FILE, or FILE `-`, the input is stdin.
+- If `-e` or one of the line-filter options is present, all positional arguments are FILEs. If not, the first positional argument is the section PATTERN.
+- No pattern and no line filter: usage error, exit code 2.
+
+| Option | Meaning |
+|---|---|
+| `-e, --regexp RE` | Section pattern. Repeatable. A line matches if one of the patterns matches. |
+| `-i, --ignore-case` | Match without case. Default is case-sensitive, as on Cisco IOS. |
+| `-F, --fixed-strings` | Patterns are literal strings. |
+| `--cisco` | Cisco regex dialect: `_` matches start of line, end of line, space, comma, `{`, `}`, `(`, `)`. `\_` is a literal underscore. |
+| `-p, --parent` | For each match, select the section of its direct parent. |
+| `-t, --top` | For each match, select the top-level section that contains it. |
+| `-v, --invert` | Print all lines EXCEPT the selected sections. |
+| `-c, --count` | Print only a count (see 4.5). |
+| `--begin RE` | Drop all lines before the first line that matches RE. |
+| `--until RE` | Stop after the first line that matches RE (that line is printed). |
+| `--include RE` | After section selection, keep only lines that match RE. Repeatable (any). |
+| `--exclude RE` | After section selection, drop lines that match RE. Repeatable (any). |
+| `-n, --line-number` | Prefix each line with its input line number (see 4.6). |
+| `--tab-width N` | Width of a tab for indentation. Default 8. |
+| `-f, --format FMT` | `auto` (default), `text`, `json`, `jsonl`, `yaml`, `toml`, `xml`. |
+| `-k, --key` / `-V, --value` | Structured formats: test only keys / only scalar values. |
+| `-o, --output FMT` | Structured formats: convert the selection to `json`, `yaml` or `toml` (milestone 4). |
+| `-r, --recursive` | Walk directory operands. Obeys `.gitignore`, skips hidden and binary files. |
+| `-g, --glob GLOB` | With `-r`: include or exclude (`!GLOB`) paths. Repeatable. |
+| `-l, --files-with-matches` | Print only the names of files with a selection. |
+| `--no-filename` | Do not print file headers. |
+| `--color WHEN` | `auto` (default), `always`, `never`. `NO_COLOR` is obeyed. |
+| `--encoding ENC` | `auto` (default), `utf-8`, `utf-16le`, `utf-16be`. |
+| `-h, --help`, `--version` | Usual meaning. |
+
+`-p` and `-t` together: `-t` wins. `-i`, `-F` and `--cisco` apply to all patterns of the run, the line-filter patterns included. `-F` and `--cisco` together is a usage error.
+
+Regex engine: the `regex` crate, byte API (`regex::bytes`), so input that is not valid UTF-8 still works. No backreferences, no lookaround.
+
+## 4. Text mode (indentation)
+
+### 4.1 Lines and indentation
+
+- A line ends at LF. A CR immediately before the LF is part of the line ending: patterns do not see it, and it is printed unchanged. A last line without LF is a line; it is printed without an added LF.
+- The indentation of a line is the display width of its leading spaces and tabs. A tab advances to the next multiple of `--tab-width`.
+- A blank line (empty, or only spaces and tabs) has no indentation.
+
+### 4.2 Section, parent, top
+
+- The **section** of a non-blank line H is H plus all following lines up to, but not including, the next non-blank line with indentation less than or equal to the indentation of H. Blank lines inside the section belong to it. Blank lines at the end of the section do not belong to it.
+- The **parent** of a line L is the nearest preceding non-blank line with indentation less than the indentation of L. A line can have no parent.
+- The **top** of a line L is the last line found when you go from L to its parent again and again.
+- A blank line never matches a section pattern and is never a header.
+
+### 4.3 Selection
+
+- Default: each line that matches a section pattern selects its own section (Cisco IOS behavior: a match on a child line does not print the parent).
+- `-p`: each matching line selects the section of its parent. If it has no parent, it selects its own section.
+- `-t`: each matching line selects the section of its top.
+- The output is the union of the selected sections. Each input line is printed one time at most, in input order.
+- `-v`: the output is all lines that are NOT in the union.
+
+### 4.4 Stages and their order
+
+One run can combine the operations. The order is fixed:
+
+1. **Range**: `--begin` and `--until`. Lines outside the range do not exist for the later stages (they cannot be parents). With both options, `--until` is searched in the lines after the `--begin` line.
+2. **Section**: `PATTERN` / `-e` with `-p`, `-t`, `-v`. If there is no section pattern, all lines of the range pass.
+3. **Line filter**: `--include`, then `--exclude`.
+4. **Count**: `-c`.
+
+### 4.5 Count
+
+- With a section pattern: `-c` prints the number of selected sections that are not inside another selected section. Line filters do not change this number.
+- With no section pattern: `-c` prints the number of lines that pass stage 3.
+- The count is one decimal number and LF. With more than one file, the form is `FILE:COUNT`.
+
+### 4.6 Line numbers
+
+`-n` prints the 1-based input line number before each line: `N:` for a line that matches a section pattern (or for all lines when there is no section pattern), `N-` for the other lines. Example: `2: class VOICE`, `3-  priority percent 10`.
+
+### 4.7 Memory
+
+Default mode and `-v` in default mode use constant memory (plus pending blank lines). `-p` and `-t` hold at most the current top-level block.
+
+## 5. Input, output, exit codes
+
+- Exit code 0: one line or more was selected (for `-c`: the count is more than 0). 1: no selection. 2: error (usage, unreadable file, parse error). With more than one file: 2 if an error occurred, else 0 if a file had a selection, else 1.
+- Output is the original bytes of the selected lines. No separators between sections.
+- More than one FILE operand, or `-r`: before the output of each file that has a selection, print `==> FILE <==` and LF, and one empty line between files. `--no-filename` stops this.
+- Color: only when stdout is a terminal (or `--color always`). The matched text is bold red, file headers are bold. Color never goes into a pipe.
+- A closed output pipe (for example `sect x f | head -1`) ends the program quietly with exit code 0.
+- Errors go to stderr in the form `sect: FILE: message`.
+- A directory operand without `-r` is an error for that operand; the other operands are processed.
+- `-r`: files are processed in sorted path order. A file with a NUL byte in its first 8 KiB (and no UTF-16 byte-order mark) is binary and is skipped.
+
+### 5.1 Encoding
+
+- Input that starts with a UTF-16 LE or BE byte-order mark is decoded, and the output is UTF-8.
+- A UTF-8 byte-order mark is skipped for matching and is not printed.
+- All other input is processed as bytes and copied unchanged. CRLF stays CRLF.
+- `--encoding` overrides the detection.
+
+## 6. Format detection
+
+Order: `-f`, then file extension (`.json`, `.jsonl`/`.ndjson`, `.yaml`/`.yml`, `.toml`, `.xml`), then a sniff of up to 16 KiB of the input. Only strong evidence selects a structured format (complete JSON value, XML declaration or root tag, a YAML document mark with mapping lines). In all other cases the format is `text`. `--begin` or `--until` with `-f auto` selects `text`; with an explicit structured format they are a usage error.
+
+A format that is not implemented yet in the current milestone is processed as `text` in `auto` mode, and is a clear error with an explicit `-f`.
+
+## 7. Structured mode (milestones 2 and 3)
+
+- The regex is tested against each key (element name, attribute name for XML) and each scalar value (as written in the source, without quotes; for JSON strings, after unescape). `-k` and `-V` restrict the test.
+- A match selects the **member**: the key with its whole value subtree (`"key": {...}` in JSON, `key:` and its block in YAML, the key/value line or table in TOML, the element in XML). A match on a scalar in an array selects that array element.
+- `-p` selects the member that contains the matched member. `-t` selects the top-level member (child of the document root). With no containing member, the match selects itself.
+- Output is the original bytes of each selected member, in input order, each one time at most. For formats where the member starts in the middle of a line (JSON on one line), the output is the member bytes and LF. For line-based layouts (YAML, pretty JSON, TOML) the output is the complete source lines of the member, so indentation and comments inside the member stay.
+- `-v` is the input without the selected members (byte ranges removed; the result is not always a valid document).
+- `-c` counts the selected members that are not inside another selected member.
+- `--include` / `--exclude` filter the output lines.
+- JSON Lines: each line is one document. Memory is constant for input of any size.
+- A parse error: print what was selected before the error, write `sect: FILE:LINE:COL: message` to stderr, exit code 2. The message names `-f text`.
+- Recommended parsers (see `research/03-rust-tech.md`): `jiter` for JSON, `saphyr-parser` with a character-to-byte mapping for YAML, `toml_parser` for TOML, `quick-xml` for XML. No full DOM where the parser permits it.
+- All formats implement one internal seam: given the input bytes and the matcher, produce the ordered, merged list of byte ranges to print. The sink (line numbers, color, headers, line filters, count) is shared with text mode.
+
+## 8. Conversion (milestone 4)
+
+`-o json|yaml|toml` prints ONE merged document: a pruned copy of the input tree that contains each selected member at its original path. Comments are lost. All matches of one document are held in memory. For JSON Lines input, each input record gives one merged output record.
+
+## 9. Quality and performance
+
+- Test-first. The conformance cases in `tests/cases/*.case` are the contract; `cargo test` runs them against the built binary. Each task adds cases.
+- `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` are clean. No `unsafe` unless a measurement proves the need and a comment explains the safety.
+- "Superfast" has no fixed number yet. At the end of milestones 1 and 2, a benchmark compares `sect` with `rg`, `grep`, `awk`, `jq` on large inputs; targets are then set from the profile. Design for speed from the start: byte slices, `memchr` for line ends, one compiled matcher, a large buffered locked stdout, no per-line allocation.
+- Start-up must stay small: prefer `lexopt` over `clap`.
+- Must build and pass tests on Linux, macOS and Windows.
+
+## 10. Milestones
+
+1. **M1** Text mode, the stages, recursion, color, encoding, `--cisco`.
+2. **M2** JSON and JSON Lines, format detection.
+3. **M3** YAML, TOML, XML.
+4. **M4** `-o` conversion, then licence files, publication and release pipeline (`cargo-dist`, Homebrew tap, Scoop).
+
+## 11. Open points
+
+- IOS behavior for `!` at column zero and for banner bodies is not verified by a device capture. Both follow the general indentation rule.

@@ -1,0 +1,197 @@
+Default text mode (spec 4.1 to 4.3). Lines before the first case are ignored.
+=== ios top-level match with two indentation levels
+--- args
+^policy-map BLUE$
+--- input
+hostname r1
+policy-map BLUE
+ class VOICE
+  priority percent 10
+ class class-default
+  fair-queue
+policy-map GREEN
+ class class-default
+  bandwidth percent 25
+end
+--- expected
+policy-map BLUE
+ class VOICE
+  priority percent 10
+ class class-default
+  fair-queue
+=== child block ends at a same-indent sibling
+--- args
+^ class VOICE$
+--- input
+policy-map BLUE
+ class VOICE
+  priority percent 10
+ class class-default
+  fair-queue
+policy-map GREEN
+ class VOICE
+  bandwidth percent 25
+end
+--- expected
+ class VOICE
+  priority percent 10
+ class VOICE
+  bandwidth percent 25
+=== leaf match does not print the parent
+--- args
+^ description uplink$
+--- input
+interface GigabitEthernet0/0
+ description uplink
+ ip address 192.0.2.1 255.255.255.0
+interface GigabitEthernet0/1
+ description access
+ shutdown
+end
+--- expected
+ description uplink
+=== match in header and in child prints each line once
+--- args
+bgp
+--- input
+router bgp 65000
+ bgp log-neighbor-changes
+ neighbor 10.0.0.1 remote-as 65001
+router ospf 1
+ network 10.0.0.0 0.0.0.255 area 0
+--- expected
+router bgp 65000
+ bgp log-neighbor-changes
+ neighbor 10.0.0.1 remote-as 65001
+=== adjacent sections have no separator
+--- args
+^interface
+--- input
+interface Gi0/0
+ shutdown
+interface Gi0/1
+ no cdp enable
+line vty 0 4
+ login
+--- expected
+interface Gi0/0
+ shutdown
+interface Gi0/1
+ no cdp enable
+=== no match gives exit code 1
+--- args
+nomatch
+--- input
+interface Gi0/0
+ shutdown
+--- expected
+--- status
+1
+=== blank line inside a block stays and trailing blank lines are dropped
+--- args
+^def a
+--- input
+def a():
+    x = 1
+
+    y = 2
+
+def b():
+    pass
+--- expected
+def a():
+    x = 1
+
+    y = 2
+=== match is case-sensitive by default
+--- args
+serial
+--- input
+interface Serial0/0
+ shutdown
+--- expected
+--- status
+1
+=== ignore case flag
+--- args
+-i
+serial
+--- input
+interface Serial0/0
+ shutdown
+end
+--- expected
+interface Serial0/0
+ shutdown
+=== more than one pattern with -e
+--- args
+-e
+^router ospf
+-e
+^line
+--- input
+router bgp 1
+ neighbor 1.1.1.1 remote-as 2
+router ospf 1
+ router-id 1.1.1.1
+line vty 0 4
+ login
+--- expected
+router ospf 1
+ router-id 1.1.1.1
+line vty 0 4
+ login
+=== fixed string does not use regex rules
+--- args
+-F
+1.1
+--- input
+ip 1.1
+ip 1x1
+--- expected
+ip 1.1
+=== spaces and alternation in one pattern
+--- args
+ip access|access list
+--- input
+ip access-list extended A
+ permit ip any any
+access list 5
+snmp-server community x
+--- expected
+ip access-list extended A
+ permit ip any any
+access list 5
+=== match on the last block of the input
+--- args
+^b
+--- input
+a
+b
+ c
+--- expected
+b
+ c
+=== three levels and return to level two
+--- args
+^ level2 a
+--- input
+level1
+ level2 a
+  level3 x
+   level4 y
+  level3 z
+ level2 b
+  level3 q
+--- expected
+ level2 a
+  level3 x
+   level4 y
+  level3 z
+=== no pattern is a usage error
+--- args
+--- input
+x
+--- expected
+--- status
+2
