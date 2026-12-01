@@ -134,7 +134,7 @@ throughput_gate("`-t` sparse multi-block", A, ["-t", r"255\.255\.254"], 6.0)
 throughput_gate("`-p` 5 % multi-block (`activate`)", A, ["-p", "activate"], 2.0)
 throughput_gate("`-t` 5 % multi-block (`activate`)", A, ["-t", "activate"], 2.0)
 for mode in ["-p", "-t"]:
-    name = f"`{mode}` 500 MB single block | wc -c"
+    name = f"`{mode}` 500 MB single block piped to wc"
     if want(name):
         size = os.path.getsize(path(E))
         cmd = f"{shlex.quote(SECT)} {mode} NEEDLE_AT_END {shlex.quote(path(E))} | wc -c"
@@ -158,7 +158,7 @@ for mode, extra in [("default", ""), ("-v", "-v ")]:
         row(name, f"{A} via stdin", "<= 5.0 MiB, growth <= 0.5 MiB (50 MB to 1 GB)",
             f"{full:.2f} MiB (50 MB: {small:.2f})", ok)
 
-name = "Worst-case `-t` RSS (single block | wc -c)"
+name = "Worst-case `-t` RSS (single block piped to wc)"
 if want(name):
     size = os.path.getsize(path(E))
     with open(path(E), "rb") as f:

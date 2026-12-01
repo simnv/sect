@@ -231,6 +231,7 @@ impl<'a> Engine<'a> {
                         owned: Vec::new(),
                         base: 0,
                         first_lineno: 1,
+                        selected_any: false,
                     }),
                 }
             }
@@ -463,6 +464,8 @@ struct Blocks<'a> {
     /// Start of the block bytes in the current chunk.
     base: usize,
     first_lineno: u64,
+    /// A line of the current block is selected.
+    selected_any: bool,
 }
 
 impl Blocks<'_> {
@@ -476,7 +479,26 @@ impl Blocks<'_> {
         let mut search = self.matcher.lines(chunk, true);
         self.base = 0;
         let mut at = 0;
+        // No block skip is possible before this offset.
+        let mut skip_until = 0;
         while at < chunk.len() {
+            if !self.invert && !self.selected_any && at >= skip_until {
+                // Blocks without a match give no output: skip to the start of
+                // the block that contains the next match. A column-0 line is
+                // always a block start, and the blocks before it end there.
+                let stop = search.find(at).unwrap_or(chunk.len());
+                skip_until = stop;
+                if let Some(top) = last_column0_line(chunk, at, stop)
+                    && top > at
+                {
+                    if numbers {
+                        *lineno += count_lf(&chunk[at..top]);
+                    }
+                    self.drop_block();
+                    at = top;
+                    continue;
+                }
+            }
             let end = line_end(chunk, at);
             let width = indent(content(&chunk[at..end]), self.tab);
             if width.is_none() && self.lines.is_empty() {
@@ -531,6 +553,7 @@ impl Blocks<'_> {
                         _ => self.stack[depth.saturating_sub(self.level)],
                     };
                     self.lines[target].selected = true;
+                    self.selected_any = true;
                 }
                 self.stack.push(index);
                 self.last_nonblank = Some(index);
@@ -590,16 +613,45 @@ impl Blocks<'_> {
         if run_out && !numbers {
             sink.lines(&bytes[self.lines[run].start..], 0, false)?;
         }
+        self.drop_block();
+        Ok(())
+    }
+
+    /// Forgets the current block.
+    fn drop_block(&mut self) {
         self.lines.clear();
+        self.stack.clear();
         self.owned.clear();
         self.last_nonblank = None;
-        Ok(())
+        self.selected_any = false;
     }
 
     fn finish<W: Write>(&mut self, sink: &mut Sink<W>) -> io::Result<()> {
         self.base = 0;
         self.end_block(&[], sink)
     }
+}
+
+/// Start of the last column-0 non-blank line that starts in `from..=to`
+/// (`from` and `to` are line starts or the end of `chunk`).
+fn last_column0_line(chunk: &[u8], from: usize, to: usize) -> Option<usize> {
+    let column0 = |s: usize| match chunk.get(s) {
+        None | Some(b' ' | b'\t' | b'\n') => false,
+        Some(b'\r') => chunk.get(s + 1) != Some(&b'\n'),
+        Some(_) => true,
+    };
+    if column0(to) {
+        return Some(to);
+    }
+    let mut end = to;
+    while let Some(i) = memchr::memrchr(b'\n', &chunk[from..end]) {
+        let start = from + i + 1;
+        if start < to && column0(start) {
+            return Some(start);
+        }
+        end = from + i;
+    }
+    column0(from).then_some(from)
 }
 
 #[cfg(test)]
@@ -617,6 +669,19 @@ mod tests {
             until: None,
             tab_width: 8,
         }
+    }
+
+    #[test]
+    fn last_column0_line_finds_block_starts() {
+        let c = b"a\n b\n\nc\n \r\n d\n\re\n";
+        assert_eq!(last_column0_line(c, 0, c.len()), Some(14));
+        assert_eq!(last_column0_line(c, 0, 14), Some(14));
+        assert_eq!(last_column0_line(c, 0, 11), Some(6));
+        assert_eq!(last_column0_line(c, 0, 6), Some(6));
+        assert_eq!(last_column0_line(c, 0, 5), Some(0));
+        assert_eq!(last_column0_line(c, 2, 5), None);
+        assert_eq!(last_column0_line(b"\r", 0, 0), Some(0));
+        assert_eq!(last_column0_line(b"", 0, 0), None);
     }
 
     /// Spec 4.3: under -p/-t, blank lines before the first block are not
