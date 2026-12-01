@@ -69,7 +69,7 @@ def rss_mib(shell_cmd):
     values = []
     for _ in range(3):
         cmd = shell_cmd.replace("TIME", f"/usr/bin/time {flag}")
-        subprocess.run(["sh", "-c", cmd + " 2>/tmp/sect-gates-time.txt"], check=False, stdout=subprocess.DEVNULL)
+        subprocess.run(["sh", "-c", f"( {cmd} ) 2>/tmp/sect-gates-time.txt"], check=False, stdout=subprocess.DEVNULL)
         with open("/tmp/sect-gates-time.txt") as f:
             text = f.read()
         for line in text.splitlines():

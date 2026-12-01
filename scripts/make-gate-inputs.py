@@ -30,11 +30,16 @@ def stanza(rng, i):
     r = rng.random()
     if r < 0.82:
         a, b, c = rng.randrange(4), rng.randrange(8), rng.randrange(48)
-        mask = "255.255.254.0" if rng.random() < 0.001 else "255.255.255.0"
+        mask = "255.255.254.0" if rng.random() < 0.0015 else "255.255.255.0"
+        address = (
+            f" ip address 10.{rng.randrange(256)}.{rng.randrange(256)}.{rng.randrange(1, 255)} {mask}\n"
+            if rng.random() < 0.66
+            else " no ip address\n"
+        )
         return (
             f"interface GigabitEthernet{a}/{b}/{c}\n"
             f" description uplink to sw{rng.randrange(10000)} port {rng.randrange(97)}\n"
-            f" ip address 10.{rng.randrange(256)}.{rng.randrange(256)}.{rng.randrange(1, 255)} {mask}\n"
+            f"{address}"
             f" no shutdown\n"
             f" service-policy output QOS-{rng.randrange(9)}\n"
             "!\n"
@@ -50,6 +55,7 @@ def stanza(rng, i):
         return (
             f"router bgp {asn}\n bgp log-neighbor-changes\n"
             f" neighbor 10.0.{x}.{y} remote-as {64512 + rng.randrange(667)}\n"
+            f" neighbor 10.0.{x}.{y} description peer {rng.randrange(100000)}\n"
             " address-family ipv4\n"
             f"  neighbor 10.0.{x}.{y} activate\n"
             " exit-address-family\n!\n"
@@ -105,9 +111,9 @@ def write_all_match(path, size):
         while total < size:
             i += 1
             s = (
-                f"interface Loopback{i}\n description loop {i}\n"
-                f" ip address 10.{i % 256}.{(i // 256) % 256}.1 255.255.255.255\n"
-                " no shutdown\n ip ospf area 0\n"
+                f"interface GigabitEthernet0/{i}\n description link to core {i}\n"
+                f" ip address 10.{i % 256}.{(i // 256) % 256}.1 255.255.255.0\n"
+                " no shutdown\n service-policy output QOS-1\n"
             )
             parts.append(s)
             total += len(s)
