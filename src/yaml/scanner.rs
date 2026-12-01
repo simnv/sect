@@ -251,11 +251,12 @@ impl<'a> Scanner<'a> {
             self.possible -= 1;
             return Ok(None);
         }
+        // Flow context: only the length limit (as in libyaml, a key in a
+        // flow collection can span lines). Keys on higher levels start later,
+        // so the first key that is not stale ends the walk.
         while let Some(i) = self.first_possible() {
             let k = self.simple_keys[i];
-            let stale = k.pos + KEY_LIMIT < self.c.pos
-                || (self.flow_level == 0 && k.line_start < self.c.line_start);
-            if !stale {
+            if k.pos + KEY_LIMIT >= self.c.pos {
                 return Ok(Some(i));
             }
             if k.required {
