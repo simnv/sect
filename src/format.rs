@@ -27,9 +27,10 @@
 //!   selects the whole value. Separators around a member (a comma, the line
 //!   end, the indentation before the key) are NOT in the range, except where
 //!   the issue of a format says that leading comment lines belong to it.
-//! - **Scope.** [`Scope::Own`]: the matched member. [`Scope::Parent`]: the
-//!   member (or array item) that directly contains the matched one; with no
-//!   container, the matched member itself. [`Scope::Top`]: the member or
+//! - **Scope.** [`Scope::Own`]: the matched member. [`Scope::Parent`]`(n)`:
+//!   the member (or array item) that contains the matched one `n` levels up
+//!   (`1` is the direct container). With fewer than `n` containers, the
+//!   outermost one; with no container, the matched member itself. [`Scope::Top`]: the member or
 //!   item at the top level of the document that contains the match.
 //! - **Result order.** `members` is sorted by start, and no member overlaps
 //!   or is inside another one: a member inside a selected member is dropped.
@@ -52,8 +53,9 @@ use std::ops::Range;
 pub enum Scope {
     /// The matched member (default).
     Own,
-    /// The direct container of the matched member (`-p`).
-    Parent,
+    /// The container `n` levels above the matched member (`-p`, `-pp`,
+    /// `--parent=N`). `n` is 1 or more.
+    Parent(u32),
     /// The top-level member that contains the match (`-t`).
     Top,
 }
