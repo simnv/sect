@@ -1,0 +1,179 @@
+=== combined short flags invert parent sections
+--- args
+-vpn
+-e
+match
+--- input
+first
+ match
+second
+ keep
+--- expected
+3-second
+4- keep
+=== long attached values and short attached pattern
+--- args
+--format=text
+--tab-width=4
+-FneKEY
+--- input
+KEY
+ child
+end
+--- expected
+1:KEY
+2- child
+=== end of options permits a dashed pattern
+--- args
+--
+-word
+--- input
+-word
+ child
+other
+--- expected
+-word
+ child
+=== top wins even if parent is given last
+--- args
+-tp
+leaf
+--- input
+root
+ mid
+  leaf
+stop
+--- expected
+root
+ mid
+  leaf
+=== blank lines never match a section pattern
+--- args
+^\s*$
+--- input
+
+
+root
+--- expected
+--- status
+1
+=== adjacent matches leave the blank gap for inversion
+--- args
+-v
+^hit
+--- input
+hit one
+ child
+
+hit two
+ other
+
+--- expected
+
+
+=== begin line cannot also be the until line
+--- args
+--begin=hit
+--until=hit
+-n
+--- input
+outside
+hit one
+middle
+hit two
+outside
+--- expected
+2:hit one
+3:middle
+4:hit two
+=== fixed string and case options apply to range and line filters
+--- args
+-Fi
+--begin=[a]
+--until=[z]
+--include=[b]
+--include=[c]
+--exclude=[d]
+--exclude=[e]
+--- input
+[B] before
+[A] begin
+[B] first
+[C] second
+[B] [D] excluded
+[E] [C] excluded
+[Z] end [C]
+[B] late
+--- expected
+[B] first
+[C] second
+[Z] end [C]
+=== section count ignores line filters
+--- args
+-c
+--include=other
+-e
+hit
+--- input
+hit one
+ child
+hit two
+--- expected
+2
+=== count with invert counts the output lines (spec 4.5 ruling)
+--- args
+-vc
+hit
+--- input
+before
+hit
+ child
+after
+--- expected
+2
+=== filtered output determines the exit status
+--- args
+--exclude=.
+-e
+hit
+--- input
+hit
+ child
+--- expected
+--- status
+1
+=== top ignores trailing blanks even at the range end
+--- args
+-t
+--until=^$
+-e
+child
+--- input
+root
+ child
+
+ next
+--- expected
+root
+ child
+=== fixed string keeps leading and trailing anchor characters
+--- args
+-F
+^root$
+--- input
+root
+line has ^root$ inside
+ child
+--- expected
+line has ^root$ inside
+ child
+=== ordinary regex and inline case flags work with literal prefixes
+--- args
+^pi(?i:ng)$
+--- input
+piNG
+ child
+PING
+--- expected
+piNG
+ child

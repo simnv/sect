@@ -32,6 +32,8 @@ pub struct SinkOptions {
     pub count_labels: bool,
     /// Flush after each input chunk (interactive output).
     pub flush_chunks: bool,
+    /// Flush after each write of output lines (`--line-buffered`).
+    pub line_buffered: bool,
 }
 
 /// The output sink.
@@ -48,9 +50,11 @@ pub struct Sink<W: Write> {
 /// borrowed at the same time.
 struct Output<W: Write> {
     w: W,
+    /// Flush after each write of output lines.
+    line_buffered: bool,
     headers: bool,
     count_labels: bool,
-    label: String,
+    label: Vec<u8>,
     /// No output for the current file yet.
     fresh: bool,
     /// Some output was written (for any file).
@@ -71,9 +75,10 @@ impl<W: Write> Sink<W> {
             flush_chunks: opts.flush_chunks,
             out: Output {
                 w,
+                line_buffered: opts.line_buffered,
                 headers: opts.headers && opts.count.is_none(),
                 count_labels: opts.count_labels,
-                label: String::new(),
+                label: Vec::new(),
                 fresh: true,
                 wrote_any: false,
                 ends_lf: true,
@@ -82,10 +87,11 @@ impl<W: Write> Sink<W> {
         }
     }
 
-    /// Starts the output of one input. `label` is used in headers and counts.
-    pub fn start_file(&mut self, label: &str) {
+    /// Starts the output of one input. `label` (the file name as bytes) is
+    /// used in headers and counts.
+    pub fn start_file(&mut self, label: &[u8]) {
         self.out.label.clear();
-        self.out.label.push_str(label);
+        self.out.label.extend_from_slice(label);
         self.out.fresh = true;
         self.out.n = 0;
     }
@@ -96,7 +102,7 @@ impl<W: Write> Sink<W> {
         let o = &mut self.out;
         if self.count.is_some() {
             if o.count_labels {
-                o.w.write_all(o.label.as_bytes())?;
+                o.w.write_all(&o.label)?;
                 o.w.write_all(b":")?;
             }
             write_number(&mut o.w, o.n)?;
@@ -186,6 +192,26 @@ impl<W: Write> Sink<W> {
         Ok(())
     }
 
+    /// Outputs exactly one complete line (the last line of the input can
+    /// have no LF), with its input line number and "matched" mark.
+    #[inline]
+    pub fn line(&mut self, line: &[u8], number: u64, matched: bool) -> io::Result<()> {
+        if self.include.is_some() || self.exclude.is_some() {
+            return self.lines(line, number, matched);
+        }
+        match self.count {
+            Some(Count::Sections) => Ok(()),
+            Some(Count::Lines) => {
+                self.out.n += 1;
+                Ok(())
+            }
+            None => {
+                let numbers = self.numbers.then_some((number, matched));
+                self.out.line(line, numbers)
+            }
+        }
+    }
+
     /// Called after each input chunk.
     #[inline]
     pub fn chunk_done(&mut self) -> io::Result<()> {
@@ -216,7 +242,7 @@ impl<W: Write> Output<W> {
                     self.w.write_all(b"\n")?;
                 }
                 self.w.write_all(b"==> ")?;
-                self.w.write_all(self.label.as_bytes())?;
+                self.w.write_all(&self.label)?;
                 self.w.write_all(b" <==\n")?;
             }
             self.wrote_any = true;
@@ -237,6 +263,9 @@ impl<W: Write> Output<W> {
         self.w.write_all(bytes)?;
         self.ends_lf = bytes.last() == Some(&b'\n');
         self.n += 1;
+        if self.line_buffered {
+            self.w.flush()?;
+        }
         Ok(())
     }
 
@@ -244,19 +273,25 @@ impl<W: Write> Output<W> {
     fn line(&mut self, line: &[u8], number: Option<(u64, bool)>) -> io::Result<()> {
         self.begin()?;
         if let Some((n, matched)) = number {
-            write_number(&mut self.w, n)?;
-            self.w.write_all(if matched { b":" } else { b"-" })?;
+            let mut buf = [0u8; 21];
+            let digits = number_digits(&mut buf[..20], n);
+            buf[20] = if matched { b':' } else { b'-' };
+            self.w.write_all(&buf[20 - digits..])?;
         }
         self.w.write_all(line)?;
         self.ends_lf = line.last() == Some(&b'\n');
         self.n += 1;
+        if self.line_buffered {
+            self.w.flush()?;
+        }
         Ok(())
     }
 }
 
-/// Writes a decimal number without allocation.
-fn write_number(w: &mut impl Write, mut n: u64) -> io::Result<()> {
-    let mut buf = [0u8; 20];
+/// Writes the decimal digits of `n` at the end of `buf` (20 bytes) and
+/// returns their number.
+#[inline]
+fn number_digits(buf: &mut [u8], mut n: u64) -> usize {
     let mut i = buf.len();
     loop {
         i -= 1;
@@ -266,7 +301,14 @@ fn write_number(w: &mut impl Write, mut n: u64) -> io::Result<()> {
             break;
         }
     }
-    w.write_all(&buf[i..])
+    buf.len() - i
+}
+
+/// Writes a decimal number without allocation.
+fn write_number(w: &mut impl Write, n: u64) -> io::Result<()> {
+    let mut buf = [0u8; 20];
+    let digits = number_digits(&mut buf, n);
+    w.write_all(&buf[20 - digits..])
 }
 
 #[cfg(test)]

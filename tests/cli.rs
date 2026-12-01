@@ -131,7 +131,7 @@ fn missing_file_and_directory_are_errors_for_that_operand() {
         "{err}"
     );
     assert!(
-        err.contains(&format!("sect: {dir}: Is a directory\n")),
+        err.contains(&format!("sect: {dir}: is a directory\n")),
         "{err}"
     );
     let out = sect(&["x", &missing], b"");
@@ -190,8 +190,10 @@ fn invalid_utf8_input_is_copied_unchanged() {
 #[test]
 fn tabs_use_the_tab_width() {
     let input = b"a\n\tb\n        c\n\t d\ne\n";
+    // Default tab width 4: "\tb" has indentation 4, "c" 8 and "\t d" 5.
+    check(&sect(&["b"], input), b"\tb\n        c\n\t d\n", 0);
     // Tab width 8: the tab line and the 8-space line have the same indentation.
-    check(&sect(&["b"], input), b"\tb\n", 0);
+    check(&sect(&["--tab-width", "8", "b"], input), b"\tb\n", 0);
     check(
         &sect(&["--tab-width", "4", "b"], input),
         b"\tb\n        c\n\t d\n",
@@ -242,6 +244,9 @@ fn closed_output_pipe_exits_quietly() {
 fn usage_errors_exit_2() {
     for args in [
         &[][..],
+        &["--help=x"],
+        &["--version=1"],
+        &["--tab-width", "256", "p"],
         &["-x", "p"],
         &["--tab-width", "0", "p"],
         &["-r", "p"],
@@ -300,4 +305,113 @@ fn relative_paths_are_printed_as_given() {
         .output()
         .unwrap();
     check(&out, b"==> a.txt <==\nx\n\n==> b.txt <==\nx\n", 0);
+}
+
+#[test]
+fn inline_flags_keep_the_meaning_of_the_regex_crate() {
+    // Without (?m), ^ and $ are the start and end of the line content, also
+    // with the R flag; a lone CR is data.
+    check(&sect(&["(?R)b$"], b"b\r\r\n"), b"", 1);
+    check(&sect(&["(?R)^b"], b"a\rb\n"), b"", 1);
+    check(&sect(&["(?R)x$"], b"x\ry\n"), b"", 1);
+    check(&sect(&["--include", "(?R)^x"], b"z\rx\ny\n"), b"", 1);
+    check(&sect(&["(?mR)^b"], b"a\rb\n"), b"a\rb\n", 0);
+    check(&sect(&[r"\Ab\z"], b"b\r\n b\nc b\n"), b"b\r\n b\n", 0);
+}
+
+#[test]
+fn closed_stderr_does_not_abort() {
+    for args in [&["--bad"][..], &["x", "/nonexistent/file"]] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let status = Command::new(env!("CARGO_BIN_EXE_sect"))
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(writer)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(2), "{args:?}");
+    }
+}
+
+#[test]
+fn read_error_gives_no_count_line() {
+    let d = Dir::new("readerr");
+    let out = Command::new(env!("CARGO_BIN_EXE_sect"))
+        .args(["-c", "a"])
+        .stdin(fs::File::open(&d.0).unwrap())
+        .output()
+        .unwrap();
+    check(&out, b"", 2);
+    assert_eq!(stderr(&out), "sect: (standard input): is a directory\n");
+}
+
+#[test]
+fn second_stdin_operand_continues_after_until() {
+    let out = sect(&["--until=x", "-", "-"], b"x\ny\n");
+    let want = "==> (standard input) <==\nx\n\n==> (standard input) <==\ny\n";
+    check(&out, want.as_bytes(), 0);
+}
+
+#[test]
+fn tab_width_limits() {
+    check(
+        &sect(&["--tab-width=255", "^a"], b"a\n\tb\nc\n"),
+        b"a\n\tb\n",
+        0,
+    );
+    check(
+        &sect(&["--tab-width", "1", "^a"], b"a\n\tb\n"),
+        b"a\n\tb\n",
+        0,
+    );
+}
+
+#[test]
+fn line_buffered_output_comes_before_the_end_of_input() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sect"))
+        .args(["--line-buffered", "x"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    stdin.write_all(b"x 1\ny\n").unwrap();
+    stdin.flush().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut first = [0u8; 4];
+        let r = stdout.read_exact(&mut first).map(|()| first);
+        let _ = tx.send(r.ok());
+    });
+    let got = rx.recv_timeout(std::time::Duration::from_secs(10));
+    drop(stdin);
+    let _ = child.wait();
+    assert_eq!(got.ok().flatten(), Some(*b"x 1\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn file_names_are_printed_as_bytes() {
+    use std::os::unix::ffi::OsStrExt;
+    let d = Dir::new("bytes");
+    let name = std::ffi::OsStr::from_bytes(b"f\xff.txt");
+    let path = d.0.join(name);
+    if fs::write(&path, b"x\n").is_err() {
+        // The file system does not permit names that are not UTF-8 (APFS).
+        return;
+    }
+    let other = d.file("g.txt", b"x\n");
+    let out = Command::new(env!("CARGO_BIN_EXE_sect"))
+        .arg("-c")
+        .arg("x")
+        .arg(&path)
+        .arg(&other)
+        .output()
+        .unwrap();
+    let mut want = path.as_os_str().as_bytes().to_vec();
+    want.extend_from_slice(format!(":1\n{other}:1\n").as_bytes());
+    check(&out, &want, 0);
 }

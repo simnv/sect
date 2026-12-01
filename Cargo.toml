@@ -25,6 +25,7 @@ regex-automata = "0.4.19"
 regex-syntax = "0.8.12"
 
 [dev-dependencies]
+regex = "1.13.2"
 serde_json = { version = "1.0.154", features = ["raw_value"] }
 
 [profile.release]
