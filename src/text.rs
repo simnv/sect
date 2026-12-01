@@ -264,7 +264,8 @@ impl Stream<'_> {
     ) -> io::Result<()> {
         let mut search = self.matcher.lines(chunk, true);
         let mut at = 0;
-        // Selected lines of the open section that are not output yet.
+        // Start of the selected lines that are not output yet. Without -n,
+        // a section is output in large runs, not line by line.
         let mut run = 0;
         while at < chunk.len() {
             let Some(header) = self.open else {
@@ -284,10 +285,11 @@ impl Stream<'_> {
                 let width = indent(content(&chunk[start..end]), self.tab);
                 self.open = Some(width.expect("a blank line never matches"));
                 sink.section();
+                run = start;
                 if self.emit_selected && numbers {
                     sink.lines(&chunk[start..end], *lineno, true)?;
+                    run = end;
                 }
-                run = start;
                 *lineno += 1;
                 at = end;
                 continue;
@@ -308,7 +310,9 @@ impl Stream<'_> {
                         if self.emit_selected {
                             if numbers {
                                 self.flush_pending(chunk, at, sink)?;
-                            } else if !self.pending_owned.is_empty() {
+                                run = at;
+                            } else {
+                                // The blank lines in this chunk are in the run.
                                 sink.lines(&self.pending_owned, 0, false)?;
                             }
                         }
@@ -317,11 +321,12 @@ impl Stream<'_> {
                     if self.emit_selected && numbers {
                         let matched = search.is_match_at(at, end);
                         sink.lines(&chunk[at..end], *lineno, matched)?;
+                        run = end;
                     }
                 }
                 Some(_) => {
                     // The section ends before this line; test it again.
-                    self.close(chunk, run, at, numbers, sink)?;
+                    self.close(chunk, run, at, sink)?;
                     continue;
                 }
             }
@@ -334,7 +339,7 @@ impl Stream<'_> {
             } else {
                 chunk.len()
             };
-            if self.emit_selected && !numbers {
+            if self.emit_selected {
                 sink.lines(&chunk[run..stop], 0, false)?;
             }
             if self.pending {
@@ -346,17 +351,17 @@ impl Stream<'_> {
         Ok(())
     }
 
-    /// Ends the open section at `at`. Pending blank lines are not part of it.
+    /// Ends the open section at `at`. The selected lines from `run` are not
+    /// output yet. Pending blank lines are not part of the section.
     fn close<W: Write>(
         &mut self,
         chunk: &[u8],
         run: usize,
         at: usize,
-        numbers: bool,
         sink: &mut Sink<W>,
     ) -> io::Result<()> {
         let stop = if self.pending { self.pending_from } else { at };
-        if self.emit_selected && !numbers {
+        if self.emit_selected {
             sink.lines(&chunk[run..stop], 0, false)?;
         }
         if self.pending {
@@ -387,7 +392,7 @@ impl Stream<'_> {
 
     fn finish<W: Write>(&mut self, sink: &mut Sink<W>) -> io::Result<()> {
         if self.open.is_some() {
-            self.close(&[], 0, 0, true, sink)?;
+            self.close(&[], 0, 0, sink)?;
         }
         Ok(())
     }

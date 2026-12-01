@@ -13,9 +13,11 @@
 //! - scan a buffer of many lines in one search ([`LineSearch`]), which is
 //!   much faster than one search per line when matches are sparse. A match
 //!   cannot cross a line ending, and `^`/`$` are compiled in multi-line mode,
-//!   so a buffer match is a line match. The few cases where this is not true
-//!   (`\A`, `\z`, `$` before CRLF, a match that includes the CR of CRLF) are
-//!   detected and fall back to the per-line test.
+//!   so a buffer match is a line match. The cases where this is not true
+//!   are detected: a match that includes the CR of CRLF is tested again on
+//!   its line; for `$` in a buffer with CR, a second regex (with `$` that
+//!   also matches before CR) finds candidate lines that are tested again;
+//!   `\A`, `\z` and a single-line `^`/`$` use the per-line test only.
 
 use std::borrow::Cow;
 
@@ -35,17 +37,6 @@ pub struct MatchOptions {
     pub fixed: bool,
 }
 
-/// When a buffer scan gives the same lines as one test per line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Scan {
-    /// Always (no `$`, or no CR in the buffer is needed).
-    Always,
-    /// Only when the buffer has no CR: a multi-line `$` does not match before CRLF.
-    WithoutCr,
-    /// Never: the pattern uses `\A`, `\z` or a single-line `^`/`$`.
-    Never,
-}
-
 /// A compiled set of patterns. A line matches if one of the patterns matches.
 #[derive(Debug)]
 pub struct Matcher {
@@ -53,10 +44,21 @@ pub struct Matcher {
     scan: Scan,
 }
 
+/// How a buffer of lines is scanned.
+#[derive(Debug)]
+enum Scan {
+    /// With `re`; for a buffer with CR, with this regex (`$` also matches
+    /// before CR) and a test of each candidate line. `None` if the pattern
+    /// has no `$`: then `re` is exact on all buffers.
+    Lines(Option<Box<meta::Regex>>),
+    /// The pattern uses `\A`, `\z` or a single-line `^`/`$`: test each line.
+    Never,
+}
+
 impl Matcher {
     /// Compiles `patterns` into one matcher. The error is a message for the user.
     pub fn new(patterns: &[String], opts: MatchOptions) -> Result<Matcher, String> {
-        let mut alternatives = Vec::with_capacity(patterns.len());
+        let mut parsed = Vec::with_capacity(patterns.len());
         for pattern in patterns {
             let source: Cow<str> = if opts.fixed {
                 Cow::Owned(regex_syntax::escape(pattern))
@@ -70,22 +72,28 @@ impl Matcher {
                 .build()
                 .parse(&source)
                 .map_err(|e| format!("invalid pattern: {e}"))?;
-            alternatives.push(without_lf(hir));
+            parsed.push(hir);
         }
-        let hir = Hir::alternation(alternatives);
+        let hir = Hir::alternation(
+            parsed
+                .iter()
+                .cloned()
+                .map(|h| without_lf(h, false))
+                .collect(),
+        );
         let looks = hir.properties().look_set();
         let scan = if looks.contains(Look::Start) || looks.contains(Look::End) {
             Scan::Never
         } else if looks.contains(Look::EndLF) {
-            Scan::WithoutCr
+            let cr = Hir::alternation(parsed.into_iter().map(|h| without_lf(h, true)).collect());
+            Scan::Lines(Some(Box::new(compile(&cr)?)))
         } else {
-            Scan::Always
+            Scan::Lines(None)
         };
-        let re = meta::Builder::new()
-            .configure(meta::Config::new().utf8_empty(false))
-            .build_from_hir(&hir)
-            .map_err(|e| format!("invalid pattern: {e}"))?;
-        Ok(Matcher { re, scan })
+        Ok(Matcher {
+            re: compile(&hir)?,
+            scan,
+        })
     }
 
     /// True if the pattern matches the line content (no line ending).
@@ -98,15 +106,16 @@ impl Matcher {
     /// ends at a line end (or at the end of the input). With `skip_blank`,
     /// blank lines never match (spec 4.2: section patterns).
     pub fn lines<'a>(&'a self, hay: &'a [u8], skip_blank: bool) -> LineSearch<'a> {
-        let scan = match self.scan {
-            Scan::Always => true,
-            Scan::WithoutCr => memchr(b'\r', hay).is_none(),
-            Scan::Never => false,
+        let (scan, confirm) = match &self.scan {
+            Scan::Never => (None, false),
+            Scan::Lines(Some(cr)) if memchr(b'\r', hay).is_some() => (Some(&**cr), true),
+            Scan::Lines(_) => (Some(&self.re), false),
         };
         LineSearch {
             matcher: self,
             hay,
             scan,
+            confirm,
             skip_blank,
             cache_from: usize::MAX,
             cache_next: None,
@@ -114,11 +123,21 @@ impl Matcher {
     }
 }
 
+fn compile(hir: &Hir) -> Result<meta::Regex, String> {
+    meta::Builder::new()
+        .configure(meta::Config::new().utf8_empty(false))
+        .build_from_hir(hir)
+        .map_err(|e| format!("invalid pattern: {e}"))
+}
+
 /// Finds matching lines in one buffer, front to back.
 pub struct LineSearch<'a> {
     matcher: &'a Matcher,
     hay: &'a [u8],
-    scan: bool,
+    /// The regex for buffer scans; `None`: test each line.
+    scan: Option<&'a meta::Regex>,
+    /// Test each candidate line of the scan again.
+    confirm: bool,
     skip_blank: bool,
     /// The last search started at `cache_from` and found `cache_next`.
     cache_from: usize,
@@ -133,10 +152,9 @@ impl LineSearch<'_> {
         if from >= self.cache_from && self.cache_next.is_none_or(|next| from <= next) {
             return self.cache_next;
         }
-        let next = if self.scan {
-            self.scan_from(from)
-        } else {
-            self.each_line_from(from)
+        let next = match self.scan {
+            Some(re) => self.scan_from(re, from),
+            None => self.each_line_from(from),
         };
         self.cache_from = from;
         self.cache_next = next;
@@ -146,7 +164,7 @@ impl LineSearch<'_> {
     /// True if the line `hay[start..end]` matches.
     #[inline]
     pub fn is_match_at(&mut self, start: usize, end: usize) -> bool {
-        if self.scan {
+        if self.scan.is_some() {
             self.find(start) == Some(start)
         } else {
             self.line_matches(&self.hay[start..end])
@@ -170,10 +188,10 @@ impl LineSearch<'_> {
         None
     }
 
-    fn scan_from(&self, mut at: usize) -> Option<usize> {
+    fn scan_from(&self, re: &meta::Regex, mut at: usize) -> Option<usize> {
         let hay = self.hay;
         while at < hay.len() {
-            let m = self.matcher.re.find(Input::new(hay).range(at..))?;
+            let m = re.find(Input::new(hay).range(at..))?;
             let start = memrchr(b'\n', &hay[at..m.start()]).map_or(at, |i| at + i + 1);
             if start == hay.len() {
                 // An empty match after the last LF: that is not a line.
@@ -184,7 +202,8 @@ impl LineSearch<'_> {
             let blank_ok = !(self.skip_blank && is_blank(c));
             // A match inside the content is a line match. A match that
             // includes the CR of a CRLF ending must be tested again.
-            if blank_ok && (m.end() <= start + c.len() || self.matcher.is_match(c)) {
+            let inside = !self.confirm && m.end() <= start + c.len();
+            if blank_ok && (inside || self.matcher.is_match(c)) {
                 return Some(start);
             }
             at = end;
@@ -195,8 +214,10 @@ impl LineSearch<'_> {
 
 /// Removes LF from all classes and literals: the content of a line never
 /// contains LF, so this does not change which lines match, and a buffer
-/// match then cannot cross a line ending.
-fn without_lf(hir: Hir) -> Hir {
+/// match then cannot cross a line ending. With `cr_end`, a multi-line `$`
+/// also matches before CR.
+fn without_lf(hir: Hir, cr_end: bool) -> Hir {
+    let sub = |h: Hir| without_lf(h, cr_end);
     match hir.into_kind() {
         HirKind::Empty => Hir::empty(),
         HirKind::Literal(lit) if lit.0.contains(&b'\n') => Hir::fail(),
@@ -209,17 +230,18 @@ fn without_lf(hir: Hir) -> Hir {
             class.difference(&ClassBytes::new([ClassBytesRange::new(b'\n', b'\n')]));
             Hir::class(Class::Bytes(class))
         }
+        HirKind::Look(Look::EndLF) if cr_end => Hir::look(Look::EndCRLF),
         HirKind::Look(look) => Hir::look(look),
         HirKind::Repetition(mut rep) => {
-            rep.sub = Box::new(without_lf(*rep.sub));
+            rep.sub = Box::new(sub(*rep.sub));
             Hir::repetition(rep)
         }
         HirKind::Capture(mut cap) => {
-            cap.sub = Box::new(without_lf(*cap.sub));
+            cap.sub = Box::new(sub(*cap.sub));
             Hir::capture(cap)
         }
-        HirKind::Concat(subs) => Hir::concat(subs.into_iter().map(without_lf).collect()),
-        HirKind::Alternation(subs) => Hir::alternation(subs.into_iter().map(without_lf).collect()),
+        HirKind::Concat(subs) => Hir::concat(subs.into_iter().map(sub).collect()),
+        HirKind::Alternation(subs) => Hir::alternation(subs.into_iter().map(sub).collect()),
     }
 }
 
@@ -271,6 +293,15 @@ mod tests {
         assert_eq!(starts(&m(r"a\sb"), hay, true), Vec::<usize>::new());
         assert_eq!(starts(&m(r"(?s)a.b"), hay, true), Vec::<usize>::new());
         assert_eq!(starts(&m(r"a[^x]*b"), b"a\na b\n", true), [2]);
+    }
+
+    #[test]
+    fn end_anchor_with_cr_in_the_buffer() {
+        let hay = b"ab\r\na\rb\nb\r\r\nb\n";
+        assert_eq!(starts(&m("b$"), hay, true), [0, 4, 12]);
+        assert_eq!(starts(&m("a$"), hay, true), Vec::<usize>::new());
+        assert_eq!(starts(&m(r"\r$"), hay, true), [8]);
+        assert_eq!(starts(&m(r"(?i)B$|^a"), hay, true), [0, 4, 12]);
     }
 
     #[test]

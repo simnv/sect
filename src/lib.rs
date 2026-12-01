@@ -37,10 +37,7 @@ where
         Ok(Action::Help) => print(&format!("{}\n\n{}\n", cli::USAGE, cli::HELP)),
         Ok(Action::Version) => print(&format!("sect {}\n", env!("CARGO_PKG_VERSION"))),
         Err(msg) => {
-            eprintln!(
-                "sect: {msg}\n{}\nTry 'sect --help' for more information.",
-                cli::USAGE
-            );
+            eprintln!("sect: {msg}\nTry 'sect --help' for more information.");
             2
         }
     };
