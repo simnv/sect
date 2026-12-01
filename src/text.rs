@@ -1,0 +1,557 @@
+//! Text (indentation) mode, spec section 4.
+//!
+//! The input is read in large chunks of complete lines. Each chunk goes
+//! through the range stage (`--begin`, `--until`), then to one of three
+//! section engines, which give the output lines to the [`Sink`]:
+//!
+//! - [`AllLines`]: no section pattern, all lines of the range pass.
+//! - [`Stream`]: the default selection. It holds no lines, only the
+//!   indentation of the open section and pending blank lines, so memory is
+//!   constant. When no section is open, it scans the chunk for the next
+//!   matching line and skips all lines before it in one step.
+//! - [`Blocks`]: `-p` and `-t`. It holds the current top-level block (spec
+//!   4.7), because a later line can select an earlier parent.
+
+use std::io::{self, Read, Write};
+
+use crate::lines::{content, count_lf, count_lines, indent, line_end};
+use crate::matcher::Matcher;
+use crate::sink::Sink;
+
+/// Which section a matching line selects (spec 4.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Select {
+    /// Its own section.
+    #[default]
+    Own,
+    /// The section of its parent (`-p`).
+    Parent,
+    /// The section of its top (`-t`).
+    Top,
+}
+
+/// The text-mode settings for one run.
+pub struct TextOptions<'a> {
+    pub section: Option<&'a Matcher>,
+    pub select: Select,
+    pub invert: bool,
+    pub begin: Option<&'a Matcher>,
+    pub until: Option<&'a Matcher>,
+    pub tab_width: usize,
+}
+
+/// An error while one input is processed.
+#[derive(Debug)]
+pub enum Error {
+    /// Reading the input failed: report it and continue with the next input.
+    Input(io::Error),
+    /// Writing the output failed: stop.
+    Output(io::Error),
+}
+
+const CHUNK: usize = 256 * 1024;
+
+/// Processes one input in text mode.
+pub fn process<R: Read, W: Write>(
+    opts: &TextOptions,
+    mut input: R,
+    sink: &mut Sink<W>,
+) -> Result<(), Error> {
+    let mut engine = Engine::new(opts, sink);
+    let mut range = Range::new(opts);
+    let mut buf = vec![0u8; CHUNK];
+    let mut filled = 0;
+    loop {
+        if filled == buf.len() {
+            // One line is longer than the buffer.
+            buf.resize(buf.len() * 2, 0);
+        }
+        let n = match input.read(&mut buf[filled..]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                // Output what the complete input so far selects.
+                engine.finish(sink).map_err(Error::Output)?;
+                return Err(Error::Input(e));
+            }
+        };
+        let eof = n == 0;
+        let end = if eof {
+            filled
+        } else {
+            let old = filled;
+            filled += n;
+            match memchr::memrchr(b'\n', &buf[old..filled]) {
+                Some(i) => old + i + 1,
+                None => continue,
+            }
+        };
+        let done = range
+            .chunk(&buf[..end], &mut engine, sink)
+            .map_err(Error::Output)?;
+        sink.chunk_done().map_err(Error::Output)?;
+        if eof || done {
+            break;
+        }
+        buf.copy_within(end..filled, 0);
+        filled -= end;
+    }
+    engine.finish(sink).map_err(Error::Output)
+}
+
+/// The range stage (spec 4.4, stage 1).
+struct Range<'a> {
+    begin: Option<&'a Matcher>,
+    until: Option<&'a Matcher>,
+    /// The `--begin` line was found (or there is no `--begin`).
+    inside: bool,
+}
+
+impl<'a> Range<'a> {
+    fn new(opts: &TextOptions<'a>) -> Range<'a> {
+        Range {
+            begin: opts.begin,
+            until: opts.until,
+            inside: opts.begin.is_none(),
+        }
+    }
+
+    /// Gives the part of `chunk` inside the range to the engine. Returns true
+    /// when the range has ended.
+    fn chunk<W: Write>(
+        &mut self,
+        chunk: &[u8],
+        engine: &mut Engine,
+        sink: &mut Sink<W>,
+    ) -> io::Result<bool> {
+        let mut start = 0;
+        let mut until_from = 0;
+        if !self.inside {
+            let begin = self.begin.expect("outside the range only with --begin");
+            let found = begin.lines(chunk, false).find(0);
+            let skip = found.unwrap_or(chunk.len());
+            if engine.numbers {
+                engine.lineno += count_lf(&chunk[..skip]);
+            }
+            let Some(at) = found else {
+                return Ok(false);
+            };
+            self.inside = true;
+            start = at;
+            until_from = line_end(chunk, at);
+        }
+        let mut end = chunk.len();
+        let mut done = false;
+        if let Some(until) = self.until
+            && let Some(at) = until.lines(chunk, false).find(until_from)
+        {
+            end = line_end(chunk, at);
+            done = true;
+        }
+        engine.chunk(&chunk[start..end], sink)?;
+        Ok(done)
+    }
+}
+
+/// The section stage (spec 4.4, stage 2).
+struct Engine<'a> {
+    kind: Kind<'a>,
+    /// Input line number of the next line.
+    lineno: u64,
+    /// Exact line numbers and marks are needed.
+    numbers: bool,
+}
+
+enum Kind<'a> {
+    All,
+    Stream(Stream<'a>),
+    Blocks(Blocks<'a>),
+}
+
+impl<'a> Engine<'a> {
+    fn new<W: Write>(opts: &TextOptions<'a>, sink: &Sink<W>) -> Engine<'a> {
+        let numbers = sink.line_numbers();
+        let kind = match opts.section {
+            None => Kind::All,
+            Some(matcher) => {
+                let emit_selected = !opts.invert && sink.wants_lines();
+                let emit_other = opts.invert && sink.wants_lines();
+                match opts.select {
+                    Select::Own => Kind::Stream(Stream {
+                        matcher,
+                        tab: opts.tab_width,
+                        emit_selected,
+                        emit_other,
+                        open: None,
+                        pending: false,
+                        pending_from: 0,
+                        pending_lineno: 0,
+                        pending_owned: Vec::new(),
+                    }),
+                    Select::Parent | Select::Top => Kind::Blocks(Blocks {
+                        matcher,
+                        tab: opts.tab_width,
+                        top: opts.select == Select::Top,
+                        invert: opts.invert,
+                        emit: sink.wants_lines(),
+                        lines: Vec::new(),
+                        stack: Vec::new(),
+                        last_nonblank: None,
+                        owned: Vec::new(),
+                        base: 0,
+                        first_lineno: 1,
+                    }),
+                }
+            }
+        };
+        Engine {
+            kind,
+            lineno: 1,
+            numbers,
+        }
+    }
+
+    fn chunk<W: Write>(&mut self, chunk: &[u8], sink: &mut Sink<W>) -> io::Result<()> {
+        match &mut self.kind {
+            Kind::All => {
+                sink.lines(chunk, self.lineno, true)?;
+                if self.numbers {
+                    self.lineno += count_lf(chunk);
+                }
+                Ok(())
+            }
+            Kind::Stream(s) => s.chunk(chunk, &mut self.lineno, self.numbers, sink),
+            Kind::Blocks(b) => b.chunk(chunk, &mut self.lineno, self.numbers, sink),
+        }
+    }
+
+    fn finish<W: Write>(&mut self, sink: &mut Sink<W>) -> io::Result<()> {
+        match &mut self.kind {
+            Kind::All => Ok(()),
+            Kind::Stream(s) => s.finish(sink),
+            Kind::Blocks(b) => b.finish(sink),
+        }
+    }
+}
+
+/// The default selection: each matching line selects its own section.
+struct Stream<'a> {
+    matcher: &'a Matcher,
+    tab: usize,
+    /// Output the selected lines (no `-v`).
+    emit_selected: bool,
+    /// Output the other lines (`-v`).
+    emit_other: bool,
+    /// Indentation of the header of the open section.
+    open: Option<usize>,
+    /// Blank lines inside the open section that wait for the next non-blank
+    /// line: they belong to the section only if the section continues.
+    pending: bool,
+    /// Start of the pending blank lines in the current chunk.
+    pending_from: usize,
+    pending_lineno: u64,
+    /// Pending blank lines from earlier chunks.
+    pending_owned: Vec<u8>,
+}
+
+impl Stream<'_> {
+    fn chunk<W: Write>(
+        &mut self,
+        chunk: &[u8],
+        lineno: &mut u64,
+        numbers: bool,
+        sink: &mut Sink<W>,
+    ) -> io::Result<()> {
+        let mut search = self.matcher.lines(chunk, true);
+        let mut at = 0;
+        // Start of the selected lines that are not output yet. Without -n,
+        // a section is output in large runs, not line by line.
+        let mut run = 0;
+        while at < chunk.len() {
+            let Some(header) = self.open else {
+                // No open section: skip to the next matching line.
+                let next = search.find(at);
+                let stop = next.unwrap_or(chunk.len());
+                if at < stop {
+                    if self.emit_other {
+                        sink.lines(&chunk[at..stop], *lineno, false)?;
+                    }
+                    if numbers {
+                        *lineno += count_lf(&chunk[at..stop]);
+                    }
+                }
+                let Some(start) = next else { break };
+                let end = line_end(chunk, start);
+                let width = indent(content(&chunk[start..end]), self.tab);
+                self.open = Some(width.expect("a blank line never matches"));
+                sink.section();
+                run = start;
+                if self.emit_selected && numbers {
+                    sink.lines(&chunk[start..end], *lineno, true)?;
+                    run = end;
+                }
+                *lineno += 1;
+                at = end;
+                continue;
+            };
+            let end = line_end(chunk, at);
+            match indent(content(&chunk[at..end]), self.tab) {
+                None => {
+                    if !self.pending {
+                        self.pending = true;
+                        self.pending_from = at;
+                        self.pending_lineno = *lineno;
+                    }
+                }
+                Some(width) if width > header => {
+                    if self.pending {
+                        // The section continues: its blank lines belong to it.
+                        self.pending = false;
+                        if self.emit_selected {
+                            if numbers {
+                                self.flush_pending(chunk, at, sink)?;
+                                run = at;
+                            } else {
+                                // The blank lines in this chunk are in the run.
+                                sink.lines(&self.pending_owned, 0, false)?;
+                            }
+                        }
+                        self.pending_owned.clear();
+                    }
+                    if self.emit_selected && numbers {
+                        let matched = search.is_match_at(at, end);
+                        sink.lines(&chunk[at..end], *lineno, matched)?;
+                        run = end;
+                    }
+                }
+                Some(_) => {
+                    // The section ends before this line; test it again.
+                    self.close(chunk, run, at, sink)?;
+                    continue;
+                }
+            }
+            *lineno += 1;
+            at = end;
+        }
+        if self.open.is_some() {
+            let stop = if self.pending {
+                self.pending_from
+            } else {
+                chunk.len()
+            };
+            if self.emit_selected {
+                sink.lines(&chunk[run..stop], 0, false)?;
+            }
+            if self.pending {
+                self.pending_owned
+                    .extend_from_slice(&chunk[self.pending_from..]);
+                self.pending_from = 0;
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends the open section at `at`. The selected lines from `run` are not
+    /// output yet. Pending blank lines are not part of the section.
+    fn close<W: Write>(
+        &mut self,
+        chunk: &[u8],
+        run: usize,
+        at: usize,
+        sink: &mut Sink<W>,
+    ) -> io::Result<()> {
+        let stop = if self.pending { self.pending_from } else { at };
+        if self.emit_selected {
+            sink.lines(&chunk[run..stop], 0, false)?;
+        }
+        if self.pending {
+            self.pending = false;
+            if self.emit_other {
+                self.flush_pending(chunk, at, sink)?;
+            }
+            self.pending_owned.clear();
+        }
+        self.open = None;
+        Ok(())
+    }
+
+    /// Outputs the pending blank lines that end before `at`.
+    fn flush_pending<W: Write>(
+        &mut self,
+        chunk: &[u8],
+        at: usize,
+        sink: &mut Sink<W>,
+    ) -> io::Result<()> {
+        let mut lineno = self.pending_lineno;
+        if !self.pending_owned.is_empty() {
+            sink.lines(&self.pending_owned, lineno, false)?;
+            lineno += count_lines(&self.pending_owned);
+        }
+        sink.lines(&chunk[self.pending_from..at], lineno, false)
+    }
+
+    fn finish<W: Write>(&mut self, sink: &mut Sink<W>) -> io::Result<()> {
+        if self.open.is_some() {
+            self.close(&[], 0, 0, sink)?;
+        }
+        Ok(())
+    }
+}
+
+/// One line of the current top-level block.
+struct BlockLine {
+    /// Offset in the block bytes.
+    start: usize,
+    /// Indentation; `None` for a blank line.
+    indent: Option<usize>,
+    matched: bool,
+    /// A match selects the section of this line.
+    selected: bool,
+    /// Index of the last line of the section of this line.
+    last: usize,
+}
+
+/// `-p` and `-t`: a line can select the section of an earlier line, so the
+/// lines of the current top-level block are held until the block ends. A
+/// block starts at each line that has no parent; no later line can select a
+/// line before it.
+struct Blocks<'a> {
+    matcher: &'a Matcher,
+    tab: usize,
+    top: bool,
+    invert: bool,
+    emit: bool,
+    lines: Vec<BlockLine>,
+    /// The open sections: indices of the ancestors of the next line.
+    stack: Vec<usize>,
+    last_nonblank: Option<usize>,
+    /// Block bytes from earlier chunks.
+    owned: Vec<u8>,
+    /// Start of the block bytes in the current chunk.
+    base: usize,
+    first_lineno: u64,
+}
+
+impl Blocks<'_> {
+    fn chunk<W: Write>(
+        &mut self,
+        chunk: &[u8],
+        lineno: &mut u64,
+        numbers: bool,
+        sink: &mut Sink<W>,
+    ) -> io::Result<()> {
+        let mut search = self.matcher.lines(chunk, true);
+        self.base = 0;
+        let mut at = 0;
+        while at < chunk.len() {
+            let end = line_end(chunk, at);
+            let width = indent(content(&chunk[at..end]), self.tab);
+            if let Some(width) = width {
+                while let Some(&open) = self.stack.last() {
+                    if self.lines[open].indent < Some(width) {
+                        break;
+                    }
+                    self.lines[open].last = self.last_nonblank.unwrap_or(open);
+                    self.stack.pop();
+                }
+                if self.stack.is_empty() {
+                    // A line with no parent starts a new block.
+                    self.end_block(&chunk[..at], sink)?;
+                }
+            }
+            if self.lines.is_empty() {
+                self.base = at;
+                self.first_lineno = *lineno;
+            }
+            let index = self.lines.len();
+            let mut matched = false;
+            if width.is_some() {
+                // With -t, more matches in a selected block change nothing.
+                // The block top (if any) is line 0 of the block.
+                let needed = numbers || !self.top || self.lines.first().is_none_or(|l| !l.selected);
+                matched = needed && search.is_match_at(at, end);
+            }
+            self.lines.push(BlockLine {
+                start: self.owned.len() + at - self.base,
+                indent: width,
+                matched,
+                selected: false,
+                last: index,
+            });
+            if width.is_some() {
+                if matched {
+                    let target = if self.top {
+                        self.stack.first()
+                    } else {
+                        self.stack.last()
+                    };
+                    let target = target.copied().unwrap_or(index);
+                    self.lines[target].selected = true;
+                }
+                self.stack.push(index);
+                self.last_nonblank = Some(index);
+            }
+            *lineno += 1;
+            at = end;
+        }
+        self.owned.extend_from_slice(&chunk[self.base..]);
+        Ok(())
+    }
+
+    /// Outputs the current block. `tail` ends where the block ends; the
+    /// block bytes start at `self.base` in it (after `self.owned`).
+    fn end_block<W: Write>(&mut self, tail: &[u8], sink: &mut Sink<W>) -> io::Result<()> {
+        if self.lines.is_empty() {
+            return Ok(());
+        }
+        for &open in &self.stack {
+            self.lines[open].last = self.last_nonblank.unwrap_or(open);
+        }
+        self.stack.clear();
+        let tail = &tail[self.base..];
+        let bytes = if self.owned.is_empty() {
+            tail
+        } else {
+            self.owned.extend_from_slice(tail);
+            &self.owned[..]
+        };
+        let numbers = sink.line_numbers();
+        // Last line of the selected sections seen so far.
+        let mut cover: Option<usize> = None;
+        // Start index of the run of lines with the same output decision.
+        let mut run = 0;
+        let mut run_out = false;
+        for (i, line) in self.lines.iter().enumerate() {
+            if line.selected && cover.is_none_or(|c| i > c) {
+                sink.section();
+                cover = Some(line.last);
+            }
+            let out = self.emit && cover.is_some_and(|c| i <= c) != self.invert;
+            if numbers {
+                if out {
+                    let end = self.lines.get(i + 1).map_or(bytes.len(), |l| l.start);
+                    let lineno = self.first_lineno + i as u64;
+                    sink.lines(&bytes[line.start..end], lineno, line.matched)?;
+                }
+            } else if out != run_out {
+                if run_out {
+                    sink.lines(&bytes[self.lines[run].start..line.start], 0, false)?;
+                }
+                run = i;
+                run_out = out;
+            }
+        }
+        if run_out && !numbers {
+            sink.lines(&bytes[self.lines[run].start..], 0, false)?;
+        }
+        self.lines.clear();
+        self.owned.clear();
+        self.last_nonblank = None;
+        Ok(())
+    }
+
+    fn finish<W: Write>(&mut self, sink: &mut Sink<W>) -> io::Result<()> {
+        self.base = 0;
+        self.end_block(&[], sink)
+    }
+}
