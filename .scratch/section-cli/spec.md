@@ -40,7 +40,8 @@ sect [OPTIONS] (-e PATTERN | --begin RE | --until RE | --include RE | --exclude 
 | `--include RE` | After section selection, keep only lines that match RE. Repeatable (any). |
 | `--exclude RE` | After section selection, drop lines that match RE. Repeatable (any). |
 | `-n, --line-number` | Prefix each line with its input line number (see 4.6). |
-| `--tab-width N` | Width of a tab for indentation. Default 8. |
+| `--tab-width N` | Width of a tab for indentation, 1 to 255. Default 8. |
+| `--line-buffered` | Flush the output after each line (for `tail -f \| sect ... \| other`). |
 | `-f, --format FMT` | `auto` (default), `text`, `json`, `jsonl`, `yaml`, `toml`, `xml`. |
 | `-k, --key` / `-V, --value` | Structured formats: test only keys / only scalar values. |
 | `-o, --output FMT` | Structured formats: convert the selection to `json`, `yaml` or `toml` (milestone 4). |
@@ -54,7 +55,9 @@ sect [OPTIONS] (-e PATTERN | --begin RE | --until RE | --include RE | --exclude 
 
 `-p` and `-t` together: `-t` wins. `-i`, `-F` and `--cisco` apply to all patterns of the run, the line-filter patterns included. `-F` and `--cisco` together is a usage error.
 
-Regex engine: the `regex` crate, byte API (`regex::bytes`), so input that is not valid UTF-8 still works. No backreferences, no lookaround.
+Regex engine: the syntax and the engine of the `regex` crate on bytes (direct use of `regex-syntax` and `regex-automata` is permitted, because a search over a whole buffer needs it), so input that is not valid UTF-8 still works. No backreferences, no lookaround. A pattern is applied to the content of one line with the default flags of the `regex` crate: `^` and `$` are the start and the end of the line content, and inline flags (`(?i)`, `(?m)`, `(?R)`, ...) keep the meaning that the crate gives them on that one line. A fast path must never change a result.
+
+More option rules: `-v`, `-p` and `-t` have no effect without a section pattern. `--begin` or `--until` given more than one time: the last one is used. A pattern or option value that is not valid UTF-8 is a usage error. `--help` and `--version` accept no value (`--help=x` is a usage error).
 
 ## 4. Text mode (indentation)
 
@@ -78,6 +81,7 @@ Regex engine: the `regex` crate, byte API (`regex::bytes`), so input that is not
 - `-t`: each matching line selects the section of its top.
 - The output is the union of the selected sections. Each input line is printed one time at most, in input order.
 - `-v`: the output is all lines that are NOT in the union.
+- Under `-p` and `-t`, blank lines that come before the first block are not held: they are dropped, or printed at once with `-v`.
 
 ### 4.4 Stages and their order
 
@@ -90,9 +94,10 @@ One run can combine the operations. The order is fixed:
 
 ### 4.5 Count
 
-- With a section pattern: `-c` prints the number of selected sections that are not inside another selected section. Line filters do not change this number.
+- With a section pattern and no `-v`: `-c` prints the number of selected sections that are not inside another selected section. Line filters do not change this number.
+- With a section pattern and `-v`: `-c` prints the number of output lines after the line filters.
 - With no section pattern: `-c` prints the number of lines that pass stage 3.
-- The count is one decimal number and LF. With more than one file, the form is `FILE:COUNT`.
+- The count is one decimal number and LF. With more than one file, the form is `FILE:COUNT` for each input that was read without error; `--no-filename` removes the `FILE:` prefix. An input with a read error gets no count line.
 
 ### 4.6 Line numbers
 
@@ -106,10 +111,14 @@ Default mode and `-v` in default mode use constant memory (plus pending blank li
 
 - Exit code 0: one line or more was selected (for `-c`: the count is more than 0). 1: no selection. 2: error (usage, unreadable file, parse error). With more than one file: 2 if an error occurred, else 0 if a file had a selection, else 1.
 - Output is the original bytes of the selected lines. No separators between sections.
-- More than one FILE operand, or `-r`: before the output of each file that has a selection, print `==> FILE <==` and LF, and one empty line between files. `--no-filename` stops this.
+- More than one FILE operand, or `-r`: before the output of each file that has a selection, print `==> FILE <==` and LF, and one empty line between files. `--no-filename` stops this. The label of stdin is `(standard input)`. On Unix the file name is printed as its original bytes.
+- If the output of one input ends without LF and the output of another input follows, one LF is added between them (with and without headers). The output for one input alone stays byte-exact.
+- A read error in the middle of an input: print what was selected from the complete lines read so far (a held `-p`/`-t` block included), then the error, exit code 2, and continue with the next operand.
+- When stdout is a terminal, the output is flushed after each input chunk. `--line-buffered` flushes after each line on any output.
+- The exit code follows the final output: if the line filters remove all selected lines, the exit code is 1.
 - Color: only when stdout is a terminal (or `--color always`). The matched text is bold red, file headers are bold. Color never goes into a pipe.
 - A closed output pipe (for example `sect x f | head -1`) ends the program quietly with exit code 0.
-- Errors go to stderr in the form `sect: FILE: message`.
+- Errors go to stderr in the form `sect: FILE: message`, without the OS error number. A directory gives `sect: DIR: is a directory`. A failed write to stderr is ignored (no abort).
 - A directory operand without `-r` is an error for that operand; the other operands are processed.
 - `-r`: files are processed in sorted path order. A file with a NUL byte in its first 8 KiB (and no UTF-16 byte-order mark) is binary and is skipped.
 
