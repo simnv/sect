@@ -224,6 +224,10 @@ impl<W: Write> Sink<W> {
     pub fn flush(&mut self) -> io::Result<()> {
         self.out.w.flush()
     }
+
+    pub(crate) fn writer_mut(&mut self) -> &mut W {
+        &mut self.out.w
+    }
 }
 
 impl<W: Write> Output<W> {

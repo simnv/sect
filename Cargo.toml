@@ -19,6 +19,7 @@ name = "section"
 path = "src/bin/section.rs"
 
 [dependencies]
+encoding_rs = "0.8.35"
 lexopt = "0.3.2"
 memchr = "2.8.3"
 regex-automata = "0.4.19"

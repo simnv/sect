@@ -7,7 +7,9 @@
 
 #![forbid(unsafe_code)]
 
+mod cisco;
 pub mod cli;
+mod encoding;
 pub mod format;
 pub mod json;
 pub mod lines;
@@ -41,6 +43,7 @@ where
         Ok(Action::Run(cfg)) => execute(&cfg),
         Ok(Action::Help) => print(&format!("{}\n\n{}\n", cli::USAGE, cli::HELP)),
         Ok(Action::Version) => print(&format!("sect {}\n", env!("CARGO_PKG_VERSION"))),
+        Ok(Action::EncodingList) => print(&format!("{}\n", encoding::NAMES)),
         Err(msg) => {
             report(&[msg.as_bytes(), b"\nTry 'sect --help' for more information."]);
             2
@@ -78,6 +81,12 @@ fn execute(cfg: &Config) -> u8 {
     let compile = |patterns: &[String]| -> Result<Option<Matcher>, String> {
         if patterns.is_empty() {
             Ok(None)
+        } else if cfg.cisco {
+            let patterns = patterns
+                .iter()
+                .map(|pattern| cisco::translate(pattern))
+                .collect::<Result<Vec<_>, _>>()?;
+            Matcher::new(&patterns, opts).map(Some)
         } else {
             Matcher::new(patterns, opts).map(Some)
         }
@@ -115,20 +124,18 @@ fn execute(cfg: &Config) -> u8 {
     });
     let stdout = io::stdout();
     let interactive = stdout.is_terminal();
-    let mut sink = Sink::new(
-        io::BufWriter::with_capacity(256 * 1024, stdout.lock()),
-        SinkOptions {
-            include,
-            exclude,
-            line_numbers: cfg.line_number,
-            count,
-            headers: several && !cfg.no_filename,
-            count_labels: several && !cfg.no_filename,
-            flush_chunks: interactive,
-            line_buffered: cfg.line_buffered,
-        },
-    );
-    let mut text = Text::new(TextOptions {
+    let output = io::BufWriter::with_capacity(256 * 1024, stdout.lock());
+    let sink_options = SinkOptions {
+        include,
+        exclude,
+        line_numbers: cfg.line_number,
+        count,
+        headers: several && !cfg.no_filename,
+        count_labels: several && !cfg.no_filename,
+        flush_chunks: interactive,
+        line_buffered: cfg.line_buffered,
+    };
+    let text = Text::new(TextOptions {
         section: section.as_ref(),
         select: cfg.select,
         invert: cfg.invert,
@@ -137,21 +144,66 @@ fn execute(cfg: &Config) -> u8 {
         tab_width: cfg.tab_width,
     });
 
+    if let Some(mode) = cfg.output_encoding {
+        let output = encoding::Writer::new(output, mode);
+        execute_inputs(
+            cfg,
+            &inputs,
+            Sink::new(output, sink_options),
+            text,
+            encoding::Writer::select,
+            encoding::Writer::finish,
+        )
+    } else {
+        execute_inputs(
+            cfg,
+            &inputs,
+            Sink::new(output, sink_options),
+            text,
+            |_, _| {},
+            |_| Ok(()),
+        )
+    }
+}
+
+fn execute_inputs<W: Write>(
+    cfg: &Config,
+    inputs: &[&OsStr],
+    mut sink: Sink<W>,
+    mut text: Text<'_>,
+    select_output: impl Fn(&mut W, &'static encoding_rs::Encoding),
+    finish_output: impl FnOnce(&mut W) -> io::Result<()>,
+) -> u8 {
     let mut any_error = false;
     let mut any_selected = false;
     // Bytes of stdin that were read but not used (after an --until line).
     let mut stdin_rest = Vec::new();
+    let mut stdin_encoding = encoding::Input::default();
     let mut file_rest = Vec::new();
-    for &input in &inputs {
+    for &input in inputs {
         let label = label(input);
         let result = if input == "-" {
             sink.start_file(&label);
-            text.process(io::stdin().lock(), &mut stdin_rest, &mut sink)
+            stdin_encoding.process(
+                io::stdin().lock(),
+                cfg.encoding,
+                &mut stdin_rest,
+                &mut text,
+                &mut sink,
+                &select_output,
+            )
         } else {
             match open(input) {
                 Ok(file) => {
                     sink.start_file(&label);
-                    let result = text.process(file, &mut file_rest, &mut sink);
+                    let result = encoding::Input::default().process(
+                        file,
+                        cfg.encoding,
+                        &mut file_rest,
+                        &mut text,
+                        &mut sink,
+                        &select_output,
+                    );
                     file_rest.clear();
                     result
                 }
@@ -173,7 +225,7 @@ fn execute(cfg: &Config) -> u8 {
             Err(e) => return output_error(&e),
         }
     }
-    if let Err(e) = sink.flush() {
+    if let Err(e) = finish_output(sink.writer_mut()).and_then(|()| sink.flush()) {
         return output_error(&e);
     }
     if any_error {
