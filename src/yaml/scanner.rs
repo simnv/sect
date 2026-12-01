@@ -973,11 +973,14 @@ impl<'a> Scanner<'a> {
             }
             loop {
                 let ch = self.c.peek();
-                if is_blank(ch) {
+                if ch == b' ' {
+                    spaced |= !leading;
+                    self.c.skip_spaces();
+                } else if ch == b'\t' {
                     if !leading {
                         spaced = true;
                         self.c.pos += 1;
-                    } else if ch == b'\t' && (self.c.col() as isize) < indent {
+                    } else if (self.c.col() as isize) < indent {
                         self.c.skip_ws_to_eol(true)?;
                         if !is_breakz(self.c.peek()) {
                             return err(start, "found a tab in the indentation of a plain scalar");

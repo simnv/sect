@@ -185,12 +185,14 @@ impl Selector<'_> {
         }
     }
 
-    /// Records a matching token of the innermost open member.
+    /// Records a matching token of the innermost open member, and marks
+    /// the member that the scope selects.
     fn hit(&mut self, span: Range<usize>) {
-        self.hits.push(span);
+        // Each node is in a member: at least the root node is open.
         let Some(own) = self.open.len().checked_sub(1) else {
             return;
         };
+        self.hits.push(span);
         // Index 0 is the root node, not a container: the top-level members
         // are at index 1.
         let target = match self.query.scope {
