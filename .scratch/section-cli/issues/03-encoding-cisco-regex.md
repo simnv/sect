@@ -1,0 +1,29 @@
+# 03: Encoding and the Cisco regex dialect
+
+Status: needs-triage
+Milestone: M1
+Blocked by: 01
+Owner: Codex sol high fast
+
+## Goal
+
+Add spec section 5.1 (encoding) and the `--cisco` option of spec section 3 to the selected text-mode core.
+
+## Scope
+
+- Encoding detection at the start of each input: UTF-16 LE and BE byte-order marks select decoding with `encoding_rs`, and the output is UTF-8. A UTF-8 byte-order mark is skipped for matching and is not printed. All other input stays on the byte path with no decoding and no copy.
+- `--encoding auto|utf-8|utf-16le|utf-16be` overrides the detection. An incomplete UTF-16 unit at the end of the input is an error message on stderr and exit code 2, after the output of the valid part.
+- The decode path must stream (constant memory), and must not slow down the byte path.
+- `--cisco`: translate each pattern before compilation. An unescaped `_` outside a character class becomes `(?:^|$|[ ,{}()])`. `\_` becomes a literal underscore. `_` inside `[...]` stays a literal underscore. `--cisco` with `-F` is a usage error. The translation applies to section patterns and to the line-filter patterns.
+- Windows: the binary must build and pass the tests with the MSVC target. No Windows machine and no CI are available now (the repository is private and local). As a replacement, run `rustup target add x86_64-pc-windows-msvc` (or `x86_64-pc-windows-gnu`), then `cargo check --target` with that target, and report the result.
+
+## Constraints
+
+- Do not change the text engine behavior. All existing conformance cases stay green.
+- Tests: UTF-16 LE and BE input with and without CRLF, UTF-8 mark, `--encoding` override, odd byte count, and `--cisco` cases from Cisco documentation (`_65001_`, `^_`, `\_`, `[_a]`).
+
+## Done when
+
+`cargo test`, `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` are clean; the Windows target check result is in the report; the work is committed on the worktree branch; the report lists the commit id, new tests, and each unclear point of the spec.
+
+## Comments
