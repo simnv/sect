@@ -1,11 +1,15 @@
 //! Byte-range selection over TOML 1.1 syntax.
+//!
+//! Matching normalizes source CRLF in multiline strings to LF. Source spans
+//! retain the original bytes. Space includes the nesting stacks, results,
+//! requested path prefixes and the largest token that needs decoding.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::iter::Peekable;
 use std::ops::Range;
 
-use toml_parser::decoder::ScalarKind;
+use toml_parser::decoder::{Encoding, ScalarKind, StringBuilder};
 use toml_parser::lexer::{Lexer, Token, TokenKind};
 use toml_parser::parser::{Event, parse_simple_key, parse_value};
 use toml_parser::{ParseError, Source, Span};
@@ -25,13 +29,36 @@ pub fn select(input: &[u8], query: &Query<'_>) -> Selection {
         }
     };
     let source = Source::new(text);
-    let mut groups = TableGroups::new();
-    let mut result = scan(source, invalid_utf8, Some(query), |section, span| {
-        groups.remember(section, span.start);
-    });
+    let mut parser = Parser {
+        source,
+        cursor: Cursor::new(source),
+        invalid_utf8,
+        query,
+        groups: TableGroups::default(),
+        section: Section::default(),
+        root_prefix: None,
+        value_end: 0,
+        completed_end: 0,
+        header_end: 0,
+        members: Vec::new(),
+        collections: Vec::new(),
+        result: Selection::default(),
+    };
+    if let Err(mut error) = parser.document() {
+        if invalid_utf8 && error.offset == text.len() {
+            error = error_at(error.offset, "invalid UTF-8 in TOML input");
+        }
+        parser.result.error = Some(error);
+    }
+    let mut result = parser.result;
 
-    if !groups.anchors.is_empty() {
-        groups.expand(source, invalid_utf8, &mut result.members);
+    if !parser.groups.is_empty() {
+        parser.groups.expand(
+            source,
+            parser.completed_end,
+            parser.header_end,
+            &mut result.members,
+        );
         result
             .members
             .sort_unstable_by_key(|span| (span.start, std::cmp::Reverse(span.end)));
@@ -43,6 +70,9 @@ pub fn select(input: &[u8], query: &Query<'_>) -> Selection {
             end = span.end;
             true
         });
+    }
+    if let Some(error) = &result.error {
+        result.members.retain(|span| span.end <= error.offset);
     }
 
     let mut members = result.members.iter().peekable();
@@ -57,37 +87,11 @@ pub fn select(input: &[u8], query: &Query<'_>) -> Selection {
     result
 }
 
-fn scan<'i>(
-    source: Source<'i>,
-    invalid_utf8: bool,
-    query: Option<&Query<'_>>,
-    report_section: impl FnMut(&Section<'i>, Range<usize>),
-) -> Selection {
-    let mut parser = Parser {
-        source,
-        tokens: source.lex().peekable(),
-        invalid_utf8,
-        query,
-        report_section,
-        section: Section::default(),
-        members: Vec::new(),
-        collections: Vec::new(),
-        result: Selection::default(),
-    };
-    if let Err(error) = parser.document() {
-        parser
-            .result
-            .members
-            .retain(|span| span.end <= error.offset);
-        parser.result.error = Some(error);
-    }
-    parser.result
-}
-
 struct Member {
     start: usize,
     previous_members: usize,
     selected: bool,
+    table_depth: Option<usize>,
 }
 
 struct Collection {
@@ -95,31 +99,12 @@ struct Collection {
     needs_entry: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Coverage {
-    Following,
-    Entire,
-}
-
 #[derive(Default)]
 struct Section<'i> {
     path: Vec<Cow<'i, str>>,
-    is_array: bool,
     start: usize,
     end: usize,
-    previous_members: usize,
-    selected: bool,
-    requests: Vec<Option<Coverage>>,
-}
-
-impl Section<'_> {
-    fn request(&mut self, depth: usize, coverage: Coverage) {
-        self.requests.resize(self.path.len(), None);
-        let request = &mut self.requests[depth - 1];
-        if *request != Some(Coverage::Entire) {
-            *request = Some(coverage);
-        }
-    }
+    requests: Vec<bool>,
 }
 
 #[derive(Default)]
@@ -129,34 +114,43 @@ struct Trivia {
     last_comment: Option<usize>,
 }
 
+impl Trivia {
+    fn before_header(&self) -> Option<usize> {
+        if self.attached.is_some() {
+            self.before_attached
+        } else {
+            self.last_comment
+        }
+    }
+}
+
 // The upstream event parser takes a token slice and recurses into collections.
 // Keep punctuation and collection state here so even one huge assignment
 // needs only the current value's ancestors and a small scalar token buffer.
-struct Parser<'i, 'q, F> {
+struct Parser<'i, 'q> {
     source: Source<'i>,
-    tokens: Peekable<Lexer<'i>>,
+    cursor: Cursor<'i>,
     invalid_utf8: bool,
-    query: Option<&'q Query<'q>>,
-    report_section: F,
+    query: &'q Query<'q>,
+    groups: TableGroups<'i>,
     section: Section<'i>,
+    root_prefix: Option<Cow<'i, str>>,
+    value_end: usize,
+    completed_end: usize,
+    header_end: usize,
     members: Vec<Member>,
     collections: Vec<Collection>,
     result: Selection,
 }
 
-impl<'i, F: FnMut(&Section<'i>, Range<usize>)> Parser<'i, '_, F> {
+impl<'i> Parser<'i, '_> {
     fn document(&mut self) -> Result<(), FormatError> {
         loop {
-            let trivia = self.trivia()?;
-            let next = self.peek();
+            let trivia = self.cursor.trivia(true)?;
+            let next = self.cursor.peek();
             match next.kind() {
                 TokenKind::LeftSquareBracket => {
-                    let preceding_comment = if trivia.attached.is_some() {
-                        trivia.before_attached
-                    } else {
-                        trivia.last_comment
-                    };
-                    self.finish_section(preceding_comment);
+                    self.finish_section(trivia.before_header());
                     self.header(trivia.attached)?;
                 }
                 TokenKind::Eof => {
@@ -167,17 +161,18 @@ impl<'i, F: FnMut(&Section<'i>, Range<usize>)> Parser<'i, '_, F> {
                     return Ok(());
                 }
                 _ => {
+                    self.root_prefix = None;
                     self.pair(trivia.attached)?;
                     self.collection_entries()?;
-                    self.section.end = self.line_end(self.section.end)?;
+                    self.section.end = self.line_end(self.value_end)?;
                 }
             }
         }
     }
 
     fn header(&mut self, leading: Option<usize>) -> Result<(), FormatError> {
-        let open = self.take();
-        let is_array = self.eat(TokenKind::LeftSquareBracket).is_some();
+        let open = self.cursor.take();
+        let is_array = self.cursor.eat(TokenKind::LeftSquareBracket).is_some();
         let matched = self.key(true)?;
         let mut end = self.expect(TokenKind::RightSquareBracket)?.span().end();
         if is_array {
@@ -185,23 +180,19 @@ impl<'i, F: FnMut(&Section<'i>, Range<usize>)> Parser<'i, '_, F> {
         }
         self.section.start = leading.unwrap_or(open.span().start());
         self.section.end = self.line_end(end)?;
-        self.section.is_array = is_array;
-        self.section.previous_members = self.result.members.len();
-        if matched && let Some(query) = self.query {
+        self.header_end = self.section.end;
+        if is_array {
+            self.groups
+                .open_array(&self.section.path, self.section.start);
+        }
+        if matched {
             let depth = self.section.path.len();
-            match query.scope {
-                Scope::Own => self.section.request(depth, Coverage::Following),
-                Scope::Parent(n) => {
-                    let ancestor = depth.saturating_sub(n as usize).max(1);
-                    let coverage = if ancestor < depth {
-                        Coverage::Entire
-                    } else {
-                        Coverage::Following
-                    };
-                    self.section.request(ancestor, coverage);
-                }
-                Scope::Top => self.section.request(1, Coverage::Entire),
-            }
+            let target = match self.query.scope {
+                Scope::Own => depth,
+                Scope::Parent(n) => depth.saturating_sub(n as usize).max(1),
+                Scope::Top => 1,
+            };
+            self.request_table(target);
         }
         Ok(())
     }
@@ -210,58 +201,59 @@ impl<'i, F: FnMut(&Section<'i>, Range<usize>)> Parser<'i, '_, F> {
         if self.section.path.is_empty() {
             return;
         }
-        let span = self.section.start..last_comment.unwrap_or(self.section.end);
-        if self.section.selected {
-            self.result.members.truncate(self.section.previous_members);
-            self.result.members.push(span.clone());
-        }
-        (self.report_section)(&self.section, span);
+        self.completed_end = last_comment.unwrap_or(self.section.end);
         self.section.path.clear();
         self.section.requests.clear();
-        self.section.selected = false;
     }
 
     fn pair(&mut self, leading: Option<usize>) -> Result<(), FormatError> {
-        let token = self.peek();
+        let token = self.cursor.peek();
         self.open_member(leading.unwrap_or(token.span().start()));
         if self.key(false)? {
             self.select_member();
         }
         self.expect(TokenKind::Equals)?;
-        self.space();
+        self.cursor.space();
         self.value()
     }
 
     fn key(&mut self, header: bool) -> Result<bool, FormatError> {
         let mut matched = false;
+        let mut first_root_segment = !header
+            && self.section.path.is_empty()
+            && self.members.len() == 1
+            && self.query.scope != Scope::Own;
         loop {
-            self.space();
-            let token = self.take();
-            let test = self.query.is_some_and(|query| query.keys);
+            self.cursor.space();
+            let token = self.cursor.take();
             let (event, raw) = self.leaf(&[token], parse_simple_key)?;
+            self.cursor.space();
+            let dotted = self.cursor.eat(TokenKind::Dot).is_some();
             let mut decoded = Cow::Borrowed("");
             let mut error = None;
-            if header || test {
+            if header || self.query.keys || (first_root_segment && dotted) {
                 raw.decode_key(&mut decoded, &mut error);
             } else {
                 raw.decode_key(&mut (), &mut error);
             }
             check_error(error, event.span().start())?;
-            if test {
+            if self.query.keys {
                 matched |= self.test(event.span(), decoded.as_bytes());
             }
             if header {
                 self.section.path.push(decoded);
+            } else if first_root_segment && dotted {
+                self.root_prefix = Some(decoded);
             }
-            self.space();
-            if self.eat(TokenKind::Dot).is_none() {
+            first_root_segment = false;
+            if !dotted {
                 return Ok(matched);
             }
         }
     }
 
     fn value(&mut self) -> Result<(), FormatError> {
-        let token = self.take();
+        let token = self.cursor.take();
         let close = match token.kind() {
             TokenKind::LeftSquareBracket => TokenKind::RightSquareBracket,
             TokenKind::LeftCurlyBracket => TokenKind::RightCurlyBracket,
@@ -287,12 +279,12 @@ impl<'i, F: FnMut(&Section<'i>, Range<usize>)> Parser<'i, '_, F> {
         let mut len = 1;
         if matches!(first.kind(), TokenKind::Dot | TokenKind::Atom) {
             loop {
-                let next = self.peek();
+                let next = self.cursor.peek();
                 let count = match next.kind() {
                     TokenKind::Atom | TokenKind::Dot => 1,
                     TokenKind::Whitespace => {
-                        self.take();
-                        if self.peek().kind() != TokenKind::Atom {
+                        self.cursor.take();
+                        if self.cursor.peek().kind() != TokenKind::Atom {
                             break;
                         }
                         2
@@ -306,7 +298,7 @@ impl<'i, F: FnMut(&Section<'i>, Range<usize>)> Parser<'i, '_, F> {
                     tokens[len] = next;
                     len += 1;
                 }
-                tokens[len] = self.take();
+                tokens[len] = self.cursor.take();
                 len += 1;
             }
             if self.invalid_utf8 && tokens[len - 1].span().end() == self.source.input().len() {
@@ -319,24 +311,39 @@ impl<'i, F: FnMut(&Section<'i>, Range<usize>)> Parser<'i, '_, F> {
         let (event, raw) = self.leaf(&tokens[..len], parse_value)?;
         let mut decoded = Cow::Borrowed("");
         let mut error = None;
-        let test = self.query.is_some_and(|query| query.values);
-        let kind = if first.kind().encoding().is_some() && test {
-            raw.decode_scalar(&mut decoded, &mut error)
+        let kind = if let Some(encoding) = first.kind().encoding()
+            && self.query.values
+        {
+            if matches!(
+                encoding,
+                Encoding::MlBasicString | Encoding::MlLiteralString
+            ) && memchr::memchr(b'\r', raw.as_bytes()).is_some()
+            {
+                raw.decode_scalar(&mut NormalizeLines(&mut decoded), &mut error)
+            } else {
+                raw.decode_scalar(&mut decoded, &mut error)
+            }
         } else {
             raw.decode_scalar(&mut (), &mut error)
         };
         check_error(error, event.span().start())?;
+        if matches!(raw.as_bytes(), b"0x" | b"0b" | b"0o") {
+            return Err(error_at(
+                event.span().end(),
+                "expected a digit after the integer prefix",
+            ));
+        }
         if kind == ScalarKind::DateTime {
             raw.as_str()
                 .parse::<toml_datetime::Datetime>()
-                .map_err(|error| error_at(event.span().start(), error.to_string()))?;
+                .map_err(|_| error_at(event.span().start(), "invalid TOML date or time"))?;
         }
         let text = if kind == ScalarKind::String {
             decoded.as_bytes()
         } else {
             raw.as_bytes()
         };
-        if test && self.test(event.span(), text) {
+        if self.query.values && self.test(event.span(), text) {
             self.select_member();
         }
         self.close_member(event.span().end());
@@ -345,12 +352,12 @@ impl<'i, F: FnMut(&Section<'i>, Range<usize>)> Parser<'i, '_, F> {
 
     fn collection_entries(&mut self) -> Result<(), FormatError> {
         while !self.collections.is_empty() {
-            let trivia = self.trivia()?;
-            let token = self.peek();
+            let trivia = self.cursor.trivia(true)?;
+            let token = self.cursor.peek();
             let collection = self.collections.last_mut().expect("open collection");
             let close = collection.close;
             if token.kind() == close {
-                self.take();
+                self.cursor.take();
                 self.collections.pop();
                 self.close_member(token.span().end());
             } else if collection.needs_entry {
@@ -363,7 +370,7 @@ impl<'i, F: FnMut(&Section<'i>, Range<usize>)> Parser<'i, '_, F> {
                 }
             } else if token.kind() == TokenKind::Comma {
                 collection.needs_entry = true;
-                self.take();
+                self.cursor.take();
             } else {
                 return Err(self.expected(token, "comma or closing delimiter"));
             }
@@ -382,6 +389,7 @@ impl<'i, F: FnMut(&Section<'i>, Range<usize>)> Parser<'i, '_, F> {
     ) -> Result<(Event, toml_parser::Raw<'i>), FormatError> {
         let start = tokens[0].span().start();
         let mut error = None;
+        // The token window contains exactly one key segment or scalar.
         let mut event = None;
         parse(
             tokens,
@@ -396,94 +404,26 @@ impl<'i, F: FnMut(&Section<'i>, Range<usize>)> Parser<'i, '_, F> {
         Ok((event, raw))
     }
 
-    fn trivia(&mut self) -> Result<Trivia, FormatError> {
-        let mut trivia = Trivia::default();
-        let mut full_line_comment = false;
-        loop {
-            self.space();
-            let token = self.peek();
-            match token.kind() {
-                TokenKind::Comment => {
-                    self.take();
-                    self.validate_trivia(token)?;
-                    let start = token.span().start();
-                    let before = &self.source.input().as_bytes()[..start];
-                    let before = before.strip_prefix(b"\xef\xbb\xbf").unwrap_or(before);
-                    full_line_comment = before
-                        .iter()
-                        .rev()
-                        .find(|&&byte| !matches!(byte, b' ' | b'\t'))
-                        .is_none_or(|&byte| byte == b'\n');
-                    if full_line_comment && trivia.attached.is_none() {
-                        trivia.attached = Some(start);
-                        trivia.before_attached = trivia.last_comment;
-                    }
-                    trivia.last_comment = Some(token.span().end());
-                }
-                TokenKind::Newline => {
-                    self.take();
-                    self.validate_trivia(token)?;
-                    if !full_line_comment {
-                        trivia.attached = None;
-                    }
-                    full_line_comment = false;
-                }
-                _ => return Ok(trivia),
-            }
-        }
-    }
-
     fn line_end(&mut self, mut end: usize) -> Result<usize, FormatError> {
-        self.space();
-        if let Some(comment) = self.eat(TokenKind::Comment) {
-            self.validate_trivia(comment)?;
+        self.cursor.space();
+        if let Some(comment) = self.cursor.eat(TokenKind::Comment) {
+            self.cursor.validate_trivia(comment)?;
             end = comment.span().end();
         }
-        let token = self.peek();
+        let token = self.cursor.peek();
         match token.kind() {
             TokenKind::Eof => Ok(end),
             TokenKind::Newline => {
-                self.take();
-                self.validate_trivia(token)?;
+                self.cursor.take();
+                self.cursor.validate_trivia(token)?;
                 Ok(end)
             }
             _ => Err(self.expected(token, "end of line")),
         }
     }
 
-    fn validate_trivia(&self, token: Token) -> Result<(), FormatError> {
-        let raw = self.source.get(token).expect("lexer span came from input");
-        let mut error = None;
-        match token.kind() {
-            TokenKind::Comment => raw.decode_comment(&mut error),
-            TokenKind::Newline => raw.decode_newline(&mut error),
-            _ => unreachable!("only comments and newlines need validation"),
-        }
-        check_error(error, token.span().start())
-    }
-
-    fn peek(&mut self) -> Token {
-        *self.tokens.peek().expect("lexer provides EOF")
-    }
-
-    fn take(&mut self) -> Token {
-        let token = self.peek();
-        if token.kind() != TokenKind::Eof {
-            self.tokens.next();
-        }
-        token
-    }
-
-    fn eat(&mut self, kind: TokenKind) -> Option<Token> {
-        (self.peek().kind() == kind).then(|| self.take())
-    }
-
-    fn space(&mut self) {
-        self.eat(TokenKind::Whitespace);
-    }
-
     fn expect(&mut self, kind: TokenKind) -> Result<Token, FormatError> {
-        let token = self.take();
+        let token = self.cursor.take();
         if token.kind() == kind {
             Ok(token)
         } else {
@@ -510,6 +450,7 @@ impl<'i, F: FnMut(&Section<'i>, Range<usize>)> Parser<'i, '_, F> {
             start,
             previous_members: self.result.members.len(),
             selected: false,
+            table_depth: None,
         });
     }
 
@@ -519,11 +460,25 @@ impl<'i, F: FnMut(&Section<'i>, Range<usize>)> Parser<'i, '_, F> {
             self.result.members.truncate(member.previous_members);
             self.result.members.push(member.start..end);
         }
-        self.section.end = end;
+        if let Some(depth) = member.table_depth {
+            if self.section.path.is_empty() {
+                let prefix = self
+                    .root_prefix
+                    .as_ref()
+                    .expect("grouped pair has a dotted key");
+                self.groups.remember(std::slice::from_ref(prefix), None);
+            } else {
+                self.request_table(depth);
+            }
+        }
+        if self.members.is_empty() && self.section.path.is_empty() {
+            self.completed_end = end;
+        }
+        self.value_end = end;
     }
 
     fn test(&mut self, span: Span, decoded: &[u8]) -> bool {
-        let matched = self.query.is_some_and(|query| (query.is_match)(decoded));
+        let matched = (self.query.is_match)(decoded);
         if matched {
             self.result.hits.push(span.start()..span.end());
         }
@@ -533,150 +488,396 @@ impl<'i, F: FnMut(&Section<'i>, Range<usize>)> Parser<'i, '_, F> {
     fn select_member(&mut self) {
         let depth = self.members.len();
         let section_depth = self.section.path.len();
-        match self.query.expect("selection needs a query").scope {
+        match self.query.scope {
             Scope::Own => self.members[depth - 1].selected = true,
             Scope::Parent(n) => {
                 let n = n as usize;
-                if n < depth || section_depth == 0 {
+                if n < depth || (section_depth == 0 && self.root_prefix.is_none()) {
                     self.members[(depth - 1).saturating_sub(n)].selected = true;
-                } else if n == depth || section_depth == 1 {
-                    self.section.selected = true;
                 } else {
                     let parent = section_depth.saturating_sub(n - depth).max(1);
-                    self.section.request(parent, Coverage::Entire);
+                    self.members[depth - 1].table_depth = Some(parent);
                 }
             }
-            Scope::Top if section_depth == 0 => self.members[0].selected = true,
-            Scope::Top => self.section.request(1, Coverage::Entire),
+            Scope::Top if section_depth == 0 && self.root_prefix.is_none() => {
+                self.members[0].selected = true;
+            }
+            Scope::Top => self.members[depth - 1].table_depth = Some(1),
+        }
+    }
+
+    fn request_table(&mut self, depth: usize) {
+        self.section.requests.resize(self.section.path.len(), false);
+        let requested = &mut self.section.requests[depth - 1];
+        if !*requested {
+            *requested = true;
+            self.groups
+                .remember(&self.section.path[..depth], Some(self.section.start));
         }
     }
 }
 
-// A trie stores only requested paths and their prefixes. Two replays resolve
-// which array entries the requests belong to and then emit section ranges in
-// those entries. This permits retroactive selection of split tables without
-// storing metadata for every header in the document.
-struct TableGroups<'i> {
-    paths: Vec<PathNode<'i>>,
-    anchors: Vec<Anchor>,
+struct NormalizeLines<'a, 'i>(&'a mut Cow<'i, str>);
+
+impl<'i> StringBuilder<'i> for NormalizeLines<'_, 'i> {
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn push_str(&mut self, text: &'i str) -> bool {
+        // Raw fragments can contain CRLF. Escaped chars go through push_char.
+        let mut lines = text.split("\r\n");
+        let _ = self.0.push_str(lines.next().unwrap_or_default());
+        for line in lines {
+            let _ = self.0.push_char('\n');
+            let _ = self.0.push_str(line);
+        }
+        true
+    }
+
+    fn push_char(&mut self, ch: char) -> bool {
+        self.0.push_char(ch)
+    }
 }
 
-#[derive(Default)]
-struct PathNode<'i> {
-    children: HashMap<Cow<'i, str>, usize>,
-    array: Option<ArrayEntry>,
+struct Cursor<'i> {
+    source: Source<'i>,
+    tokens: Peekable<Lexer<'i>>,
 }
 
+impl<'i> Cursor<'i> {
+    fn new(source: Source<'i>) -> Self {
+        Self {
+            source,
+            tokens: source.lex().peekable(),
+        }
+    }
+
+    fn peek(&mut self) -> Token {
+        *self.tokens.peek().expect("lexer provides EOF")
+    }
+
+    fn take(&mut self) -> Token {
+        let token = self.peek();
+        if token.kind() != TokenKind::Eof {
+            self.tokens.next();
+        }
+        token
+    }
+
+    fn eat(&mut self, kind: TokenKind) -> Option<Token> {
+        (self.peek().kind() == kind).then(|| self.take())
+    }
+
+    fn space(&mut self) {
+        self.eat(TokenKind::Whitespace);
+    }
+
+    fn trivia(&mut self, validate: bool) -> Result<Trivia, FormatError> {
+        let mut trivia = Trivia::default();
+        let mut full_line_comment = false;
+        loop {
+            self.space();
+            let token = self.peek();
+            match token.kind() {
+                TokenKind::Comment => {
+                    self.take();
+                    if validate {
+                        self.validate_trivia(token)?;
+                    }
+                    let start = token.span().start();
+                    let before = &self.source.input().as_bytes()[..start];
+                    let before = before.strip_prefix(b"\xef\xbb\xbf").unwrap_or(before);
+                    full_line_comment = before
+                        .iter()
+                        .rev()
+                        .find(|&&byte| !matches!(byte, b' ' | b'\t'))
+                        .is_none_or(|&byte| byte == b'\n');
+                    if full_line_comment && trivia.attached.is_none() {
+                        trivia.attached = Some(start);
+                        trivia.before_attached = trivia.last_comment;
+                    }
+                    trivia.last_comment = Some(token.span().end());
+                }
+                TokenKind::Newline => {
+                    self.take();
+                    if validate {
+                        self.validate_trivia(token)?;
+                    }
+                    if !full_line_comment {
+                        trivia.attached = None;
+                    }
+                    full_line_comment = false;
+                }
+                _ => return Ok(trivia),
+            }
+        }
+    }
+
+    fn validate_trivia(&self, token: Token) -> Result<(), FormatError> {
+        let raw = self.source.get(token).expect("lexer span came from input");
+        let mut error = None;
+        match token.kind() {
+            TokenKind::Comment => raw.decode_comment(&mut error),
+            TokenKind::Newline => raw.decode_newline(&mut error),
+            _ => unreachable!("only comments and newlines need validation"),
+        }
+        check_error(error, token.span().start())
+    }
+
+    fn replay_key(&mut self, path: &mut Vec<Cow<'i, str>>, header: bool) {
+        loop {
+            self.space();
+            let token = self.take();
+            self.space();
+            let dotted = self.eat(TokenKind::Dot).is_some();
+            if header || dotted {
+                let raw = self.source.get(token).expect("validated key span");
+                let mut key = Cow::Borrowed("");
+                raw.decode_key(&mut key, &mut ());
+                path.push(key);
+            }
+            if !dotted {
+                break;
+            }
+        }
+    }
+
+    fn replay_line(&mut self, mut value_end: usize) -> (usize, usize) {
+        let mut depth = 0;
+        let mut line_end = value_end;
+        loop {
+            let token = self.take();
+            match token.kind() {
+                TokenKind::Eof => break,
+                TokenKind::Newline if depth == 0 => break,
+                TokenKind::Comment if depth == 0 => {
+                    line_end = token.span().end();
+                    continue;
+                }
+                TokenKind::Whitespace | TokenKind::Newline | TokenKind::Comment => continue,
+                TokenKind::LeftSquareBracket | TokenKind::LeftCurlyBracket => depth += 1,
+                TokenKind::RightSquareBracket | TokenKind::RightCurlyBracket => depth -= 1,
+                _ => {}
+            }
+            value_end = token.span().end();
+            line_end = value_end;
+        }
+        (value_end, line_end)
+    }
+}
+
+// The first parse supplies an end position at a complete value or section.
+// The replay can skip whole assignments with the lexer. It decodes only
+// header paths and the prefixes of root dotted pairs.
+fn replay<'i>(
+    source: Source<'i>,
+    end: usize,
+    mut visit: impl FnMut(&[Cow<'i, str>], bool, Range<usize>),
+) {
+    let mut cursor = Cursor::new(Source::new(&source.input()[..end]));
+    let mut path = Vec::new();
+    let mut section_start = None;
+    let mut section_end = 0;
+    let mut is_array = false;
+    loop {
+        let trivia = cursor.trivia(false).expect("validated trivia");
+        let token = cursor.peek();
+        let eof = token.kind() == TokenKind::Eof;
+        if eof || token.kind() == TokenKind::LeftSquareBracket {
+            if let Some(start) = section_start {
+                let trailing = if eof {
+                    trivia.last_comment
+                } else {
+                    trivia.before_header()
+                };
+                visit(&path, is_array, start..trailing.unwrap_or(section_end));
+            }
+            if eof {
+                break;
+            }
+            section_start = Some(trivia.attached.unwrap_or(token.span().start()));
+            cursor.take();
+            is_array = cursor.eat(TokenKind::LeftSquareBracket).is_some();
+            path.clear();
+            cursor.replay_key(&mut path, true);
+            let mut end = cursor.take().span().end();
+            if is_array {
+                end = cursor.take().span().end();
+            }
+            section_end = cursor.replay_line(end).1;
+        } else if section_start.is_some() {
+            section_end = cursor.replay_line(token.span().start()).1;
+        } else {
+            let start = trivia.attached.unwrap_or(token.span().start());
+            path.clear();
+            cursor.replay_key(&mut path, false);
+            let (end, _) = cursor.replay_line(token.span().end());
+            if !path.is_empty() {
+                visit(&path, false, start..end);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct ArrayEntry {
     parent: Option<usize>,
     start: usize,
 }
 
-struct Anchor {
-    section_start: usize,
-    depth: usize,
-    coverage: Coverage,
+#[derive(Default)]
+struct ArrayIndex<'i> {
+    paths: HashMap<Vec<Cow<'i, str>>, ArrayEntry>,
+    path_bytes: usize,
+    max_depth: usize,
+}
+
+impl<'i> ArrayIndex<'i> {
+    fn epoch(&self, path: &[Cow<'i, str>]) -> Option<usize> {
+        let mut epoch = None;
+        for depth in 1..=path.len().min(self.max_depth) {
+            if let Some(entry) = self.paths.get(&path[..depth])
+                && entry.parent == epoch
+            {
+                epoch = Some(entry.start);
+            }
+        }
+        epoch
+    }
+
+    fn open(&mut self, path: &[Cow<'i, str>], start: usize) -> bool {
+        let parent = self.epoch(&path[..path.len() - 1]);
+        let entry = ArrayEntry { parent, start };
+        if let Some(previous) = self.paths.get_mut(path) {
+            *previous = entry;
+            return true;
+        }
+        let cost =
+            std::mem::size_of_val(path) + path.iter().map(|segment| segment.len()).sum::<usize>();
+        if cost > 64 * 1024 - self.path_bytes {
+            return false;
+        }
+        self.path_bytes += cost;
+        self.max_depth = self.max_depth.max(path.len());
+        self.paths.insert(path.to_vec(), entry);
+        true
+    }
 }
 
 type TableIdentity = (usize, Option<usize>);
 
+#[derive(Default)]
+struct TableGroups<'i> {
+    edges: HashMap<(usize, Cow<'i, str>), usize>,
+    selected: HashSet<TableIdentity>,
+    // Interleaved table paths can leave many array entries active. Bound the
+    // first-pass index and resolve later anchors in a lexer-only pass if full.
+    arrays: ArrayIndex<'i>,
+    arrays_full: bool,
+    unresolved: Vec<(usize, usize)>,
+}
+
 impl<'i> TableGroups<'i> {
-    fn new() -> Self {
-        Self {
-            paths: vec![PathNode::default()],
-            anchors: Vec::new(),
+    fn is_empty(&self) -> bool {
+        self.selected.is_empty() && self.unresolved.is_empty()
+    }
+
+    fn open_array(&mut self, path: &[Cow<'i, str>], start: usize) {
+        if !self.arrays_full && !self.arrays.open(path, start) {
+            self.arrays_full = true;
+            self.arrays = ArrayIndex::default();
         }
     }
 
-    fn remember(&mut self, section: &Section<'i>, start: usize) {
-        let Some(last) = section.requests.iter().rposition(Option::is_some) else {
-            return;
-        };
+    fn remember(&mut self, path: &[Cow<'i, str>], section_start: Option<usize>) {
         let mut node = 0;
-        for (index, segment) in section.path[..=last].iter().enumerate() {
-            node = if let Some(&next) = self.paths[node].children.get(segment.as_ref()) {
-                next
+        for segment in path {
+            let key = (node, Cow::Borrowed(segment.as_ref()));
+            if let Some(&child) = self.edges.get(&key) {
+                node = child;
             } else {
-                let next = self.paths.len();
-                self.paths[node].children.insert(segment.clone(), next);
-                self.paths.push(PathNode::default());
-                next
-            };
-            if let Some(coverage) = section.requests[index] {
-                self.anchors.push(Anchor {
-                    section_start: start,
-                    depth: index,
-                    coverage,
-                });
+                let child = self.edges.len() + 1;
+                self.edges.insert((node, segment.clone()), child);
+                node = child;
             }
+        }
+        if self.arrays_full
+            && let Some(start) = section_start
+        {
+            self.unresolved.push((start, node));
+        } else {
+            self.selected.insert((node, self.arrays.epoch(path)));
         }
     }
 
-    fn expand(&mut self, source: Source<'i>, invalid_utf8: bool, members: &mut Vec<Range<usize>>) {
-        let mut selected: HashMap<TableIdentity, usize> = HashMap::new();
+    fn expand(
+        &mut self,
+        source: Source<'i>,
+        closed_end: usize,
+        header_end: usize,
+        members: &mut Vec<Range<usize>>,
+    ) {
+        let mut arrays = vec![None; self.edges.len() + 1];
         let mut prefixes = Vec::new();
-        let paths = &mut self.paths;
-        let mut anchors = self.anchors.iter().peekable();
-        scan(source, invalid_utf8, None, |section, span| {
-            visit(paths, section, span.start, &mut prefixes);
-            while anchors
-                .peek()
-                .is_some_and(|anchor| anchor.section_start == span.start)
-            {
-                let anchor = anchors.next().expect("anchor at current section");
-                let start = if anchor.coverage == Coverage::Entire {
-                    0
-                } else {
-                    span.start
-                };
-                selected
-                    .entry(prefixes[anchor.depth])
-                    .and_modify(|previous| *previous = (*previous).min(start))
-                    .or_insert(start);
-            }
-        });
-
-        for node in &mut self.paths {
-            node.array = None;
+        if !self.unresolved.is_empty() {
+            let mut anchors = std::mem::take(&mut self.unresolved).into_iter().peekable();
+            replay(
+                source,
+                header_end.max(closed_end),
+                |path, is_array, span| {
+                    self.visit(path, is_array, span.start, &mut arrays, &mut prefixes);
+                    while anchors
+                        .peek()
+                        .is_some_and(|(start, _)| *start == span.start)
+                    {
+                        let (_, node) = anchors.next().expect("anchor at current section");
+                        if let Some(identity) = prefixes.iter().find(|identity| identity.0 == node)
+                        {
+                            self.selected.insert(*identity);
+                        }
+                    }
+                },
+            );
+            arrays.fill(None);
         }
-        scan(source, invalid_utf8, None, |section, span| {
-            visit(&mut self.paths, section, span.start, &mut prefixes);
-            if prefixes
-                .iter()
-                .any(|id| selected.get(id).is_some_and(|&start| start <= span.start))
-            {
+        replay(source, closed_end, |path, is_array, span| {
+            self.visit(path, is_array, span.start, &mut arrays, &mut prefixes);
+            if prefixes.iter().any(|id| self.selected.contains(id)) {
                 members.push(span);
             }
         });
     }
-}
 
-fn visit(
-    paths: &mut [PathNode<'_>],
-    section: &Section<'_>,
-    start: usize,
-    prefixes: &mut Vec<TableIdentity>,
-) {
-    prefixes.clear();
-    let mut node = 0;
-    let mut epoch = None;
-    for (index, segment) in section.path.iter().enumerate() {
-        let Some(&child) = paths[node].children.get(segment.as_ref()) else {
-            break;
-        };
-        node = child;
-        if section.is_array && index + 1 == section.path.len() {
-            paths[node].array = Some(ArrayEntry {
-                parent: epoch,
-                start,
-            });
+    fn visit(
+        &self,
+        path: &[Cow<'_, str>],
+        is_array: bool,
+        start: usize,
+        arrays: &mut [Option<ArrayEntry>],
+        prefixes: &mut Vec<TableIdentity>,
+    ) {
+        prefixes.clear();
+        let mut node = 0;
+        let mut epoch = None;
+        for (index, segment) in path.iter().enumerate() {
+            let Some(&child) = self.edges.get(&(node, Cow::Borrowed(segment.as_ref()))) else {
+                break;
+            };
+            node = child;
+            if is_array && index + 1 == path.len() {
+                arrays[node] = Some(ArrayEntry {
+                    parent: epoch,
+                    start,
+                });
+            }
+            if let Some(array) = arrays[node]
+                && array.parent == epoch
+            {
+                epoch = Some(array.start);
+            }
+            prefixes.push((node, epoch));
         }
-        if let Some(array) = &paths[node].array
-            && array.parent == epoch
-        {
-            epoch = Some(array.start);
-        }
-        prefixes.push((node, epoch));
     }
 }
 
