@@ -6,6 +6,7 @@
 //! headers, count and the buffered write.
 
 pub mod cli;
+pub mod format;
 pub mod lines;
 pub mod matcher;
 pub mod sink;
