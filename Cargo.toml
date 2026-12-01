@@ -19,6 +19,10 @@ name = "section"
 path = "src/bin/section.rs"
 
 [dependencies]
+lexopt = "0.3.2"
+memchr = "2.8.3"
+regex-automata = "0.4.19"
+regex-syntax = "0.8.12"
 
 [profile.release]
 opt-level = 3

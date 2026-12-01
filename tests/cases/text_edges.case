@@ -1,0 +1,340 @@
+Edge cases of text mode (spec 4).
+=== a blank line never matches a section pattern
+--- args
+^\s*$
+--- input
+a
+
+ 	
+b
+--- expected
+--- status
+1
+=== tab is eight columns by default
+--- args
+^a
+--- input
+a
+	b
+        c
+	 d
+e
+--- expected
+a
+	b
+        c
+	 d
+=== tab and eight spaces are the same indentation
+--- args
+b
+--- input
+a
+	b
+        c
+d
+--- expected
+	b
+=== tab width option
+--- args
+--tab-width
+2
+^ x
+--- input
+ x
+	y
+z
+--- expected
+ x
+	y
+=== blank lines between two selected sections are not printed
+--- args
+^s
+--- input
+s1
+ a
+
+s2
+ b
+
+--- expected
+s1
+ a
+s2
+ b
+=== invert prints the trailing blank lines of a section
+--- args
+-v
+^s
+--- input
+s1
+ a
+
+t
+--- expected
+
+t
+=== blank line followed by a deeper line stays in the section
+--- args
+^s
+--- input
+s
+ a
+	
+  b
+t
+--- expected
+s
+ a
+	
+  b
+=== line without parent and with indentation selects its own section with -p
+--- args
+-p
+^  a
+--- input
+  a
+   b
+ c
+--- expected
+  a
+   b
+=== indentation that goes back to a level between two levels
+--- args
+^a
+--- input
+a
+    b
+  c
+d
+--- expected
+a
+    b
+  c
+=== line numbers with invert mark all lines as not matched
+--- args
+-n
+-v
+^b
+--- input
+a
+b
+ c
+d
+--- expected
+1-a
+4-d
+=== line numbers with top mark the matched lines
+--- args
+-n
+-t
+x
+--- input
+r
+ x
+  y
+ x z
+s
+--- expected
+1-r
+2: x
+3-  y
+4: x z
+=== line numbers with parent
+--- args
+-n
+-p
+x
+--- input
+r
+ a
+  x
+  y
+ b
+--- expected
+2- a
+3:  x
+4-  y
+=== count with invert counts the output lines
+--- args
+-c
+-v
+^a
+--- input
+a
+ b
+c
+d
+--- expected
+2
+=== count with top counts the top-level blocks
+--- args
+-c
+-t
+x
+--- input
+r
+ x
+ x
+s
+ y
+t
+ z
+  x
+--- expected
+2
+=== count with own sections inside a selected section
+--- args
+-c
+b
+--- input
+a b
+ b
+  b
+c
+ b
+--- expected
+2
+=== count is not changed by the line filters
+--- args
+-c
+--include
+nothing
+-e
+^a
+--- input
+a
+ b
+--- expected
+1
+=== count of zero lines with only a line filter
+--- args
+-c
+--include
+nothing
+--- input
+a
+--- expected
+0
+--- status
+1
+=== line filters that drop all selected lines give exit code 1
+--- args
+--include
+nothing
+-e
+^a
+--- input
+a
+ b
+--- expected
+--- status
+1
+=== include and exclude together
+--- args
+--include
+neighbor
+--exclude
+shutdown
+--- input
+ neighbor 1 remote-as 2
+ neighbor 1 shutdown
+ neighbor 3 remote-as 4
+ network 5
+--- expected
+ neighbor 1 remote-as 2
+ neighbor 3 remote-as 4
+=== more than one include pattern
+--- args
+--include
+^a
+--include
+^c
+--- input
+a
+b
+c
+--- expected
+a
+c
+=== until is searched after the begin line
+--- args
+--begin
+^x
+--until
+^x
+--- input
+a
+x 1
+b
+x 2
+c
+--- expected
+x 1
+b
+x 2
+=== until with no match goes to the end
+--- args
+--until
+nothing
+--- input
+a
+b
+--- expected
+a
+b
+=== until line can end a section in the middle
+--- args
+--until
+^ b
+-e
+^a
+--- input
+a
+ b
+ c
+--- expected
+a
+ b
+=== begin line with line numbers
+--- args
+--begin
+^c
+-n
+--- input
+a
+b
+c
+d
+--- expected
+3:c
+4:d
+=== invert with line filter and no section pattern prints all lines
+--- args
+-v
+--include
+a
+--- input
+a
+b
+ab
+--- expected
+a
+ab
+=== empty input gives exit code 1
+--- args
+x
+--- input
+--- expected
+--- status
+1
+=== empty pattern matches every non-blank line
+--- args
+-c
+--regexp=
+--- input
+a
+ b
+
+c
+--- expected
+2

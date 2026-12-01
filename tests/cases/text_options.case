@@ -1,0 +1,160 @@
+Option forms and option errors (spec 3).
+=== combined short options
+--- args
+-vp
+10
+--- input
+a
+ b
+  10
+ c
+d
+--- expected
+a
+ c
+d
+=== long option with equals sign
+--- args
+--regexp=^d
+--line-number
+--- input
+a
+d
+ e
+--- expected
+2:d
+3- e
+=== pattern that starts with a dash after -e
+--- args
+-e
+-x
+--- input
+a -x
+b
+--- expected
+a -x
+=== double dash ends the options
+--- args
+--
+-x
+--- input
+a -x
+b
+--- expected
+a -x
+=== options after the pattern
+--- args
+b
+-n
+--- input
+a
+b
+--- expected
+2:b
+=== top wins over parent
+--- args
+-p
+-t
+c
+--- input
+a
+ b
+  c
+d
+--- expected
+a
+ b
+  c
+=== long forms of the selection options
+--- args
+--parent
+--invert
+--count
+c
+--- input
+a
+ b
+  c
+ d
+--- expected
+2
+=== ignore case applies to the line filters
+--- args
+-i
+--include
+NEIGHBOR
+--- input
+router
+ neighbor 1
+ network 2
+--- expected
+ neighbor 1
+=== fixed strings apply to the line filters
+--- args
+-F
+--exclude
+a.b
+--- input
+a.b
+axb
+--- expected
+axb
+=== format text and auto are accepted
+--- args
+-f
+text
+--format=auto
+b
+--- input
+a
+b
+--- expected
+b
+=== structured format is not supported yet
+--- args
+-f
+json
+x
+--- input
+x
+--- expected
+--- status
+2
+=== unknown option is a usage error
+--- args
+--nope
+x
+--- input
+x
+--- expected
+--- status
+2
+=== tab width must be a positive number
+--- args
+--tab-width
+0
+x
+--- input
+x
+--- expected
+--- status
+2
+=== invalid regular expression is an error
+--- args
+a(
+--- input
+a(
+--- expected
+--- status
+2
+=== line filter only, no pattern operand
+--- args
+--exclude
+^ 
+--- input
+a
+ b
+c
+--- expected
+a
+c
