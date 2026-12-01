@@ -12,6 +12,7 @@ Connect the format engines (`src/format.rs` seam: `select(input, query) -> Selec
 
 - Options `-f/--format`, `-k/--key`, `-V/--value`. `-p`/`-t` map to `Scope::Parent`/`Scope::Top`.
 - Format detection of spec section 6: `-f`, then extension, then a sniff of up to 16 KiB; stdin is replayed after the sniff with no data loss. `--begin`/`--until` with `-f auto` select text; with an explicit structured format they are a usage error. A format with no engine yet is text in `auto` mode and an error with an explicit `-f`.
+- Encoding: the engines read UTF-8 only. Before an engine runs, use the byte-order mark, `--encoding`, and for XML the `encoding` attribute of the XML declaration to convert the input (the decoder of issue 03). See spec section 7, "Encoding of structured input".
 - The value matcher: the plain-value compile mode of the matcher (issue 01b, item 6).
 - Reading: a structured document is read completely (memory map for a regular file where safe, or a read to the end). JSON Lines is streamed line by line with constant memory: each line is one document for the JSON engine.
 - The emitter, shared by all formats:
