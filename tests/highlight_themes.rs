@@ -223,6 +223,24 @@ fn theme_flag_env_and_depth_select_the_styles() {
     assert_eq!(out.stdout, b"INFO 192.0.2.1 needle\n");
 }
 
+#[test]
+fn diagnostics_escape_control_characters_in_theme_and_color_options() {
+    for flag in ["--syntax", "--highlight", "--color-depth", "--theme"] {
+        let out = sect(&[flag, "first\nsecond\x1b\u{9b}", "needle"], &[]);
+        assert_eq!(out.status.code(), Some(2), "{flag}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains(r"first\x0asecond\x1b\u{9b}"), "{flag}: {err:?}");
+        assert_eq!(err.lines().count(), 1, "{flag}: {err:?}");
+    }
+    let out = sect(
+        &["--highlight", "always", "needle"],
+        &[("SECT_THEME", "first\nsecond\x1b\u{9b}")],
+    );
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains(r"first\x0asecond\x1b\u{9b}"), "{err:?}");
+    assert_eq!(err.lines().count(), 1, "{err:?}");
+}
+
 /// Run `sect` in a new session with a PTY as its controlling terminal.
 /// `stdout` is "pty" or "pipe". `answer` is "light", "dark", "da1" (only the
 /// DA1 answer) or "none". With `background`, a job-control shell starts

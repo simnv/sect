@@ -48,9 +48,12 @@ impl Choice {
             "auto" => Ok(Self::Auto),
             "always" => Ok(Self::Always),
             "never" => Ok(Self::Never),
-            _ => Err(format!(
-                "invalid highlight mode '{value}': use auto, always or never"
-            )),
+            _ => {
+                let value = crate::escape_diagnostic_value(value);
+                Err(format!(
+                    "invalid highlight mode '{value}': use auto, always or never"
+                ))
+            }
         }
     }
 

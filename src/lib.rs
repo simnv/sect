@@ -130,6 +130,13 @@ pub(crate) fn escape_controls(text: &[u8], keep_lf: bool) -> Cow<'_, [u8]> {
     }
 }
 
+pub(crate) fn escape_diagnostic_value(value: &str) -> Cow<'_, str> {
+    match escape_controls(value.as_bytes(), false) {
+        Cow::Borrowed(_) => Cow::Borrowed(value),
+        Cow::Owned(bytes) => Cow::Owned(String::from_utf8(bytes).expect("escaped UTF-8")),
+    }
+}
+
 /// Runs the filter. Returns the exit code.
 fn execute(cfg: &Config) -> u8 {
     let opts = MatchOptions {
