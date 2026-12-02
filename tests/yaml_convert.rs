@@ -144,6 +144,55 @@ fn review_fable_reproducers() {
 }
 
 #[test]
+fn final_review_reproducers() {
+    // B1: a copied anchor keeps its nested collections.
+    check(
+        &["-o", "json", "^b$"],
+        "a: &a {inside: [1, 2], after: 3}\nb: *a\n",
+        "{\"b\":{\"inside\":[1,2],\"after\":3}}\n",
+        0,
+    );
+    check(
+        &["-o", "json", "^b$"],
+        "a: &a [[1, 2], 3]\nb: *a\n",
+        "{\"b\":[[1,2],3]}\n",
+        0,
+    );
+    // M2: the error of one document; the later documents are printed.
+    let err = check(
+        &["-o", "json", "."],
+        "a: yes\n---\nb: !!int nope\n---\nc: yes\n",
+        "{\"a\":\"yes\"}\n{\"c\":\"yes\"}\n",
+        2,
+    );
+    assert!(err.contains(":3:4: "), "{err}");
+    // M3: a core tag on a key in the output must fit.
+    let err = check(&["-o", "json", "kept"], "!!int abc: kept\n", "", 2);
+    assert!(err.contains(":1:1: "), "{err}");
+    // M4: a tag outside the core schema on a collection is dropped.
+    check(&["-o", "json", "v"], "v: !local []\n", "{\"v\":[]}\n", 0);
+    // M13: an alias key in an omitted pair is not resolved.
+    let input = format!(
+        "base: &a {}x{}\n? *a\n: unused\nwanted: yes\n",
+        "[".repeat(130),
+        "]".repeat(130)
+    );
+    check(
+        &["-o", "json", "^wanted$"],
+        &input,
+        "{\"wanted\":\"yes\"}\n",
+        0,
+    );
+    // m2: the depth error has a position.
+    let input = format!("k: {}x{}\n", "[".repeat(130), "]".repeat(130));
+    let err = check(&["-o", "json", "x"], &input, "", 2);
+    assert!(
+        err.contains("(standard input):1:") && err.contains("deeply"),
+        "{err}"
+    );
+}
+
+#[test]
 fn nested_aliases_fail_fast_with_a_located_error() {
     let mut laughs = String::from("a: &a [x, x, x, x, x, x, x, x, x, x]\n");
     for i in 1..12u8 {
