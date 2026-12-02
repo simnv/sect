@@ -7,7 +7,7 @@ Set Padding 48
 Set Theme "Catppuccin Mocha"
 Set TypingSpeed 35ms
 Hide
-Type "unset NO_COLOR SECT_THEME COLORFGBG && export PS1='$ ' PATH=$PWD/target/release:$PATH TIMEFORMAT='%Rs' COLORTERM=truecolor && cd docs/demo/data && clear"
+Type "unset NO_COLOR SECT_THEME COLORFGBG && export PS1='$ ' PATH=$PWD/target/release:$PATH TIMEFORMAT='%Rs' COLORTERM=truecolor && cd docs/demo/data && kubectl() { case $1 in get) cat kubectl/deploy.yaml;; describe) cat kubectl/describe.txt;; esac; } && clear"
 Enter
 Sleep 500ms
 Show
@@ -18,6 +18,30 @@ Type "sect -p -V nginx k8s.yaml"
 Sleep 400ms
 Enter
 Sleep 3.5s
+Hide
+Type "clear"
+Enter
+Sleep 300ms
+Show
+Type "# Straight from the cluster: the container that runs statsd:"
+Enter
+Sleep 300ms
+Type "kubectl get deploy web -o yaml | sect -p -V statsd"
+Sleep 400ms
+Enter
+Sleep 3.5s
+Hide
+Type "clear"
+Enter
+Sleep 300ms
+Show
+Type "# Only the conditions and events of a crashing pod:"
+Enter
+Sleep 300ms
+Type "kubectl describe pod web-7d9f8c6b5-x2k4p | sect -e '^Conditions' -e '^Events'"
+Sleep 400ms
+Enter
+Sleep 4s
 Hide
 Type "clear"
 Enter

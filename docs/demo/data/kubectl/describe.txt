@@ -1,0 +1,23 @@
+Name:             web-7d9f8c6b5-x2k4p
+Namespace:        shop
+Node:             worker-1/10.0.0.12
+Status:           Running
+Containers:
+  web:
+    Image:          nginx:1.27
+    State:          Waiting
+      Reason:       CrashLoopBackOff
+    Last State:     Terminated
+      Reason:       OOMKilled
+      Exit Code:    137
+    Restart Count:  5
+    Limits:
+      memory:  128Mi
+Conditions:
+  Type              Status
+  Ready             False
+  ContainersReady   False
+Events:
+  Type     Reason     Age                From     Message
+  ----     ------     ----               ----     -------
+  Warning  BackOff    2m (x12 over 10m)  kubelet  Back-off restarting failed container web

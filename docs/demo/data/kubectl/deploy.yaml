@@ -1,0 +1,24 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: shop
+spec:
+  replicas: 3
+  template:
+    spec:
+      containers:
+      - name: web
+        image: nginx:1.27
+        resources:
+          limits:
+            memory: 128Mi
+          requests:
+            cpu: 100m
+      - name: metrics
+        image: prom/statsd-exporter:v0.28
+        resources:
+          limits:
+            memory: 64Mi
+status:
+  readyReplicas: 2
