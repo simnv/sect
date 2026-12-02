@@ -1,0 +1,156 @@
+TOML mode (spec 7, issue 07 and 09). TOML is never sniffed: these cases use -f toml.
+=== a key prints its line with the comment above it
+--- args
+-f
+toml
+^edition$
+--- input
+[package]
+name = "sect"
+# The Rust edition.
+edition = "2024"
+--- expected
+# The Rust edition.
+edition = "2024"
+=== a trailing comment stays on the line
+--- args
+-f
+toml
+version
+--- input
+[package]
+version = "1.0" # bump
+name = "a"
+--- expected
+version = "1.0" # bump
+=== parent of a key is its table
+--- args
+-f
+toml
+-p
+^serde$
+--- input
+[package]
+name = "a"
+
+[dependencies]
+serde = "1"
+memchr = "2"
+--- expected
+[dependencies]
+serde = "1"
+memchr = "2"
+=== a table and its sub-tables wherever they are
+--- args
+-f
+toml
+^a$
+--- input
+[a]
+x = 1
+[b]
+y = 2
+[a.c]
+z = 3
+--- expected
+[a]
+x = 1
+[a.c]
+z = 3
+=== a member of an inline table
+--- args
+-f
+toml
+^features$
+--- input
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+--- expected
+features = ["derive"]
+=== invert removes a member of an inline table with its comma
+--- args
+-f
+toml
+-v
+^version$
+--- input
+serde = { version = "1", features = ["derive"] }
+--- expected
+serde = { features = ["derive"] }
+=== a multi-line string value
+--- args
+-f
+toml
+-V
+second
+--- input
+a = 1
+text = """
+first
+second
+"""
+b = 2
+--- expected
+text = """
+first
+second
+"""
+=== line numbers
+--- args
+-f
+toml
+-n
+-p
+^y$
+--- input
+[a]
+x = 1
+y = 2
+[b]
+--- expected
+1-[a]
+2-x = 1
+3:y = 2
+=== count
+--- args
+-f
+toml
+-c
+^v
+--- input
+v1 = 1
+v2 = 2
+w = 3
+--- expected
+2
+=== a parse error prints the members before it
+--- args
+-f
+toml
+^a$
+--- input
+a = 1
+b =
+--- expected
+a = 1
+--- status
+2
+=== Cargo.toml dependencies with keys only
+--- args
+-f
+toml
+-k
+-t
+regex
+--- input
+[package]
+name = "regex-user"
+
+[dependencies]
+regex = "1"
+
+[dev-dependencies]
+proptest = "1"
+--- expected
+[dependencies]
+regex = "1"

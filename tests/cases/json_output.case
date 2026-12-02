@@ -1,0 +1,477 @@
+JSON output rules: line expansion, member bytes, scopes, -v, -c, -n (spec 7, issue 09).
+=== a member that fills its lines prints as complete lines
+--- args
+b
+--- input
+{
+  "a": 1,
+  "b": [
+    1,
+    2
+  ],
+  "c": 3
+}
+--- expected
+  "b": [
+    1,
+    2
+  ],
+=== a member inside a line prints as its bytes and LF
+--- args
+c
+--- input
+{"a": {"b": 1, "c": 2}, "d": 3}
+--- expected
+"c": 2
+=== two members of one line print on two lines
+--- args
+-e
+a
+-e
+d
+--- input
+{"a": 1, "b": 2, "d": 3}
+--- expected
+"a": 1
+"d": 3
+=== a value match selects its member
+--- args
+^two$
+--- input
+{
+  "one": 1,
+  "x": "two"
+}
+--- expected
+  "x": "two"
+=== a value in an array selects the item
+--- args
+^b$
+--- input
+["a", "b", "c"]
+--- expected
+"b"
+=== escapes are resolved before the match
+--- args
+é"
+--- input
+{"k": "café\"", "n": 1}
+--- expected
+"k": "café\""
+=== numbers are tested as written
+--- args
+e10$
+--- input
+[1.5e10, 123456789012345678901234567890]
+--- expected
+1.5e10
+=== a large number is one value
+--- args
+^1234567890123456789012345678901234567890$
+--- input
+{"big": 1234567890123456789012345678901234567890}
+--- expected
+"big": 1234567890123456789012345678901234567890
+=== duplicate keys are each tested
+--- args
+k
+--- input
+{
+  "k": 1,
+  "k": 2
+}
+--- expected
+  "k": 1,
+  "k": 2
+=== a scalar root selects the whole value
+--- args
+-f
+json
+x
+--- input
+"x"
+--- expected
+"x"
+=== keys only
+--- args
+-k
+name
+--- input
+{
+  "name": "a",
+  "title": "name"
+}
+--- expected
+  "name": "a",
+=== values only
+--- args
+-V
+name
+--- input
+{
+  "name": "a",
+  "title": "name"
+}
+--- expected
+  "title": "name"
+=== parent selects the container member
+--- args
+-p
+port
+--- input
+{
+  "a": {
+    "b": {
+      "port": 1
+    }
+  }
+}
+--- expected
+    "b": {
+      "port": 1
+    }
+=== parent level two
+--- args
+-pp
+port
+--- input
+{
+  "a": {
+    "b": {
+      "port": 1
+    }
+  },
+  "z": 0
+}
+--- expected
+  "a": {
+    "b": {
+      "port": 1
+    }
+  },
+=== top selects the child of the root
+--- args
+-t
+port
+--- input
+{
+  "a": {
+    "b": {"port": 1}
+  },
+  "z": 0
+}
+--- expected
+  "a": {
+    "b": {"port": 1}
+  },
+=== a parent level above the depth is the same as top
+--- args
+-p9
+port
+--- input
+{"a": {"b": {"port": 1}}, "z": 0}
+--- expected
+"a": {"b": {"port": 1}}
+=== the root is not a container
+--- args
+-p
+a
+--- input
+{"a": 1, "b": 2}
+--- expected
+"a": 1
+=== a member inside a selected member prints one time
+--- args
+-e
+a
+-e
+b
+--- input
+{
+  "a": {
+    "b": 1
+  }
+}
+--- expected
+  "a": {
+    "b": 1
+  }
+=== count counts members
+--- args
+-c
+x
+--- input
+[{"x": 1}, {"x": 2}, {"y": {"x": 3}}]
+--- expected
+3
+=== count of an outer member only
+--- args
+-c
+-t
+x
+--- input
+[{"x": 1, "x2": 2}, {"y": 3}]
+--- expected
+1
+=== line numbers mark the lines with a hit
+--- args
+-n
+-p
+port
+--- input
+{
+  "srv": {
+    "host": "a",
+    "port": 80
+  }
+}
+--- expected
+2-  "srv": {
+3-    "host": "a",
+4:    "port": 80
+5-  }
+=== line number of a member inside a line
+--- args
+-n
+b
+--- input
+{
+  "a": {"b": 1}
+}
+--- expected
+2:"b": 1
+=== invert removes complete lines
+--- args
+-v
+b
+--- input
+{
+  "a": 1,
+  "b": {
+    "c": 2
+  },
+  "d": 3
+}
+--- expected
+{
+  "a": 1,
+  "d": 3
+}
+=== invert removes a member inside a line with the comma after it
+--- args
+-v
+a
+--- input
+{"a": 1, "b": 2}
+--- expected
+{"b": 2}
+=== invert removes the last member with the comma before it
+--- args
+-v
+b
+--- input
+{"a": 1, "b": 2}
+--- expected
+{"a": 1}
+=== invert of adjacent members keeps valid JSON
+--- args
+-v
+-e
+b
+-e
+c
+--- input
+[{"a": 1, "b": 2, "c": 3}]
+--- expected
+[{"a": 1}]
+=== invert with line numbers
+--- args
+-v
+-n
+b
+--- input
+{
+  "a": 1,
+  "b": 2,
+  "c": 3
+}
+--- expected
+1-{
+2-  "a": 1,
+4-  "c": 3
+5-}
+=== invert count counts output lines
+--- args
+-v
+-c
+b
+--- input
+{
+  "a": 1,
+  "b": 2
+}
+--- expected
+3
+=== include filters the output lines
+--- args
+--include
+host
+-p
+-e
+port
+--- input
+{
+  "srv": {
+    "host": "a",
+    "port": 80
+  }
+}
+--- expected
+    "host": "a",
+=== exclude that removes all lines gives exit code 1
+--- args
+--exclude
+.
+-e
+port
+--- input
+{"port": 1}
+--- expected
+--- status
+1
+=== files with matches
+--- args
+-l
+port
+--- input
+{"port": 1}
+--- expected
+(standard input)
+=== no match gives exit code 1
+--- args
+zzz
+--- input
+{"port": 1}
+--- expected
+--- status
+1
+=== CRLF line endings stay
+--- args
+b
+--- input
+{
+  "a": 1,
+  "b": 2
+}
+--- expected
+  "b": 2
+=== a byte-order mark is skipped
+--- args
+-v
+zzz
+--- input
+﻿{"a": 1}
+--- expected
+{"a": 1}
+=== empty input is no selection
+--- args
+-f
+json
+a
+--- input
+--- expected
+--- status
+1
+=== a parse error prints the members before it and exits 2
+--- args
+-f
+json
+k
+--- input
+{
+  "k": 1,
+  "j": 2,
+  "k": [
+--- expected
+  "k": 1,
+--- status
+2
+=== a parse error without the literal is not found without strict
+--- args
+-f
+json
+zzz
+--- input
+{"a": }
+--- expected
+--- status
+1
+=== strict reports the parse error
+--- args
+-f
+json
+--strict
+zzz
+--- input
+{"a": }
+--- expected
+--- status
+2
+=== invert prints the lines before the parse error
+--- args
+-v
+-f
+json
+b
+--- input
+{
+  "a": 1,
+  "b": 2,
+  x
+}
+--- expected
+{
+  "a": 1,
+--- status
+2
+=== no section pattern passes all lines
+--- args
+-f
+json
+--include
+a
+--- input
+{
+  "a": 1,
+  "b": 2
+}
+--- expected
+  "a": 1,
+=== a member inside a line with more than one line keeps its column
+--- args
+-p
+^x$
+--- input
+[ {"name": "x",
+    "port": 1} ]
+--- expected
+  {"name": "x",
+    "port": 1}
+=== a member inside a line on one line has no padding
+--- args
+-p
+^x$
+--- input
+[ {"name": "x", "port": 1} ]
+--- expected
+{"name": "x", "port": 1}
+=== padding with line numbers
+--- args
+-n
+^b$
+--- input
+{"a": 1, "b": [1,
+               2]}
+--- expected
+1:         "b": [1,
+2-               2]

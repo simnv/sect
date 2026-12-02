@@ -10,12 +10,23 @@ use crate::text::Select;
 
 pub use crate::encoding::OutputEncoding;
 
-/// Input format (`-f`). Only text mode exists in this milestone.
+/// Input format (`-f`). YAML has no engine yet: `-f yaml` is a usage error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Format {
     #[default]
     Auto,
     Text,
+    Json,
+    Jsonl,
+    Toml,
+    Xml,
+}
+
+impl Format {
+    /// True for a structured format (not `auto` or `text`).
+    pub fn is_structured(self) -> bool {
+        !matches!(self, Format::Auto | Format::Text)
+    }
 }
 
 /// All settings of one run.
@@ -38,6 +49,13 @@ pub struct Config {
     /// Flush the output after each line (`--line-buffered`).
     pub line_buffered: bool,
     pub format: Format,
+    /// Structured formats: test only keys (`-k`).
+    pub keys_only: bool,
+    /// Structured formats: test only scalar values (`-V`).
+    pub values_only: bool,
+    /// Structured formats: check the syntax of each document, also where
+    /// the prefilter skips the engine (`--strict`).
+    pub strict: bool,
     pub recursive: bool,
     pub globs: Vec<String>,
     pub files_with_matches: bool,
@@ -67,6 +85,9 @@ impl Default for Config {
             tab_width: 4,
             line_buffered: false,
             format: Format::Auto,
+            keys_only: false,
+            values_only: false,
+            strict: false,
             recursive: false,
             globs: Vec::new(),
             files_with_matches: false,
@@ -113,7 +134,14 @@ Options:
   -n, --line-number      Prefix each line with its line number
       --tab-width N      Width of a tab for indentation, 1 to 255 (default 4)
       --line-buffered    Flush the output after each line
-  -f, --format FMT       Input format: auto (default) or text
+  -f, --format FMT       Input format: auto (default), text, json, jsonl, toml
+                         or xml
+  -k, --key              Structured formats: test only keys
+  -V, --value            Structured formats: test only scalar values
+      --strict           Structured formats: check the syntax of each document.
+                         Without it, a document or JSON Lines record that
+                         cannot match is skipped, and its syntax errors are
+                         not reported
   -r, --recursive        Walk directory operands (obeys .gitignore, skips hidden and binary)
   -g, --glob GLOB        With -r: include or exclude (!GLOB) paths (repeatable)
   -l, --files-with-matches
@@ -186,7 +214,11 @@ where
                 cfg.format = match value.as_str() {
                     "auto" => Format::Auto,
                     "text" => Format::Text,
-                    "json" | "jsonl" | "yaml" | "toml" | "xml" => {
+                    "json" => Format::Json,
+                    "jsonl" => Format::Jsonl,
+                    "toml" => Format::Toml,
+                    "xml" => Format::Xml,
+                    "yaml" => {
                         return Err(format!("format '{value}' is not supported yet"));
                     }
                     _ => {
@@ -227,7 +259,13 @@ where
                 no_value(&mut parser, "--version")?;
                 return Ok(Action::Version);
             }
-            Short('o' | 'k' | 'V') | Long("output" | "key" | "value") => {
+            Short('k') | Long("key") => cfg.keys_only = true,
+            Short('V') | Long("value") => cfg.values_only = true,
+            Long("strict") => {
+                no_value(&mut parser, "--strict")?;
+                cfg.strict = true;
+            }
+            Short('o') | Long("output") => {
                 let name = match arg {
                     Short(c) => format!("-{c}"),
                     Long(l) => format!("--{l}"),
@@ -241,6 +279,12 @@ where
     }
     if cfg.cisco && cfg.fixed_strings {
         return Err("--cisco cannot be used with --fixed-strings (-F)".into());
+    }
+    if cfg.keys_only && cfg.values_only {
+        return Err("--key (-k) cannot be used with --value (-V)".into());
+    }
+    if cfg.format.is_structured() && (cfg.begin.is_some() || cfg.until.is_some()) {
+        return Err("--begin and --until cannot be used with a structured format (-f)".into());
     }
     if parent > 255 {
         return Err(format!("parent level {parent} is too large: use 1 to 255"));
@@ -482,6 +526,28 @@ mod tests {
     }
 
     #[test]
+    fn structured_options() {
+        for (name, format) in [
+            ("auto", Format::Auto),
+            ("text", Format::Text),
+            ("json", Format::Json),
+            ("jsonl", Format::Jsonl),
+            ("toml", Format::Toml),
+            ("xml", Format::Xml),
+        ] {
+            assert_eq!(run(&["-f", name, "x"]).format, format);
+        }
+        let c = run(&["-k", "--strict", "x"]);
+        assert!(c.keys_only && !c.values_only && c.strict);
+        let c = run(&["--value", "x"]);
+        assert!(c.values_only && !c.keys_only && !c.strict);
+        // --begin and --until select text in auto mode.
+        assert_eq!(run(&["--begin", "a", "x"]).format, Format::Auto);
+        let e = parse(["-f", "yaml", "x"]).unwrap_err();
+        assert!(e.contains("not supported yet"), "{e}");
+    }
+
+    #[test]
     fn default_tab_width_is_four() {
         assert_eq!(run(&["x"]).tab_width, 4);
     }
@@ -513,8 +579,12 @@ mod tests {
             &["--tab-width", "256", "p"],
             &["--help=x"],
             &["--version=1"],
-            &["-f", "json", "p"],
+            &["-f", "yaml", "p"],
             &["-f", "csv", "p"],
+            &["-k", "-V", "p"],
+            &["-f", "json", "--begin", "x", "p"],
+            &["-f", "xml", "--until=x", "p"],
+            &["--strict=1", "p"],
             &["--cisco", "-F", "p"],
             &["--color=yes", "p"],
             &["--color"],

@@ -1,0 +1,144 @@
+XML mode (spec 7, issue 07 and 09).
+=== an element that fills its lines prints as lines
+--- args
+artifactId
+--- input
+<?xml version="1.0"?>
+<project>
+  <groupId>g</groupId>
+  <artifactId>a</artifactId>
+</project>
+--- expected
+  <artifactId>a</artifactId>
+=== top selects the child of the root
+--- args
+-t
+^junit$
+--- input
+<project>
+  <dependencies>
+    <dependency>
+      <artifactId>junit</artifactId>
+    </dependency>
+  </dependencies>
+  <name>x</name>
+</project>
+--- expected
+  <dependencies>
+    <dependency>
+      <artifactId>junit</artifactId>
+    </dependency>
+  </dependencies>
+=== parent selects the parent element
+--- args
+-p
+^junit$
+--- input
+<project>
+  <dependency>
+    <artifactId>junit</artifactId>
+    <version>4</version>
+  </dependency>
+</project>
+--- expected
+  <dependency>
+    <artifactId>junit</artifactId>
+    <version>4</version>
+  </dependency>
+=== one-line XML prints element bytes
+--- args
+b
+--- input
+<a><b x="1">t</b><c/></a>
+--- expected
+<b x="1">t</b>
+=== an attribute value selects its element
+--- args
+-V
+^red$
+--- input
+<svg>
+  <rect fill="red"/>
+  <circle fill="blue"/>
+</svg>
+--- expected
+  <rect fill="red"/>
+=== entities are decoded before the match
+--- args
+a&b
+--- input
+<r><t>a&amp;b</t></r>
+--- expected
+<t>a&amp;b</t>
+=== CDATA content as written
+--- args
+x<y
+--- input
+<r>
+  <code><![CDATA[x<y]]></code>
+</r>
+--- expected
+  <code><![CDATA[x<y]]></code>
+=== invert keeps declaration and comments
+--- args
+-v
+^b$
+--- input
+<?xml version="1.0"?>
+<!-- c -->
+<r>
+  <a/>
+  <b/>
+</r>
+--- expected
+<?xml version="1.0"?>
+<!-- c -->
+<r>
+  <a/>
+</r>
+=== count and line numbers
+--- args
+-c
+item
+--- input
+<list><item/><item/><other/></list>
+--- expected
+2
+=== line numbers mark the hit line
+--- args
+-n
+-p
+^v$
+--- input
+<r>
+  <e>
+    <k>v</k>
+  </e>
+</r>
+--- expected
+2-  <e>
+3:    <k>v</k>
+4-  </e>
+=== a parse error prints the members before it
+--- args
+-f
+xml
+^a$
+--- input
+<r>
+  <a/>
+  <b>
+</r>
+--- expected
+  <a/>
+--- status
+2
+=== an entity without the literal is still found
+--- args
+name
+--- input
+<r>
+  <t>&#110;ame</t>
+</r>
+--- expected
+  <t>&#110;ame</t>

@@ -1,0 +1,413 @@
+//! Property tests of structured mode on random, damaged documents.
+//!
+//! - With `--strict`, the output, the error messages and the exit status
+//!   are the same as without a prefilter.
+//! - Without `--strict`, they are the same for valid input (the prefilter
+//!   is sound).
+//! - Each output byte comes from the input, in input order (an LF after a
+//!   member inside a line can be added).
+
+use super::*;
+use crate::sink::{Count, SinkOptions};
+
+/// A small deterministic generator (xorshift64*).
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+    fn chance(&mut self, percent: usize) -> bool {
+        self.below(100) < percent
+    }
+    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+        items[self.below(items.len())]
+    }
+}
+
+const JSON_KEYS: &[&str] = &[
+    "name",
+    "port",
+    "a",
+    "b",
+    "Name",
+    r"na\u006de",
+    r"x\ny",
+    "é",
+    r"p\/q",
+    "id",
+    "",
+    r"\ud83d",
+];
+const JSON_SCALARS: &[&str] = &[
+    "1",
+    "-2.5e3",
+    "true",
+    "false",
+    "null",
+    r#""name""#,
+    r#""a b""#,
+    r#""\u0041""#,
+    r#""é""#,
+    r#""line\nbreak""#,
+    "123456789012345678901234567890",
+    r#""""#,
+    r#""port 80""#,
+];
+
+fn json_value(rng: &mut Rng, depth: usize, pretty: bool, indent: usize, out: &mut String) {
+    let nl = |out: &mut String, indent: usize| {
+        if pretty {
+            out.push('\n');
+            out.push_str(&"  ".repeat(indent));
+        }
+    };
+    match rng.below(if depth > 3 { 1 } else { 4 }) {
+        0 => out.push_str(rng.pick(JSON_SCALARS)),
+        1 => {
+            out.push('[');
+            let n = rng.below(4);
+            for i in 0..n {
+                if i > 0 {
+                    out.push(',');
+                    if !pretty && rng.chance(50) {
+                        out.push(' ');
+                    }
+                }
+                nl(out, indent + 1);
+                let inner = pretty && rng.chance(80);
+                json_value(rng, depth + 1, inner, indent + 1, out);
+            }
+            if n > 0 {
+                nl(out, indent);
+            }
+            out.push(']');
+        }
+        _ => {
+            out.push('{');
+            let n = rng.below(4);
+            for i in 0..n {
+                if i > 0 {
+                    out.push(',');
+                    if !pretty && rng.chance(50) {
+                        out.push(' ');
+                    }
+                }
+                nl(out, indent + 1);
+                out.push('"');
+                out.push_str(rng.pick(JSON_KEYS));
+                out.push_str("\": ");
+                let inner = pretty && rng.chance(80);
+                json_value(rng, depth + 1, inner, indent + 1, out);
+            }
+            if n > 0 {
+                nl(out, indent);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn json_doc(rng: &mut Rng) -> String {
+    let mut out = String::new();
+    let pretty = rng.chance(60);
+    json_value(rng, 0, pretty, 0, &mut out);
+    out.push('\n');
+    out
+}
+
+fn jsonl_doc(rng: &mut Rng) -> String {
+    let mut out = String::new();
+    for _ in 0..rng.below(6) + 1 {
+        if rng.chance(10) {
+            out.push('\n');
+        }
+        json_value(rng, 0, false, 0, &mut out);
+        out.push_str(if rng.chance(20) { "\r\n" } else { "\n" });
+    }
+    out
+}
+
+fn toml_doc(rng: &mut Rng) -> String {
+    const KEYS: &[&str] = &[
+        "name",
+        "port",
+        "a",
+        "b",
+        "\"na\\u006de\"",
+        "x.y",
+        "id",
+        "'é'",
+    ];
+    const VALUES: &[&str] = &[
+        "1",
+        "\"name\"",
+        "'a b'",
+        "\"\\u0041\"",
+        "true",
+        "1979-05-27",
+        "[1, \"port\"]",
+        "{ name = 1, b = \"x\" }",
+        "\"\"\"\nname\r\nport\"\"\"",
+        "0x1F",
+        "\"é\"",
+    ];
+    let mut out = String::new();
+    for _ in 0..rng.below(8) + 1 {
+        match rng.below(6) {
+            0 => {
+                let table = rng.pick(&["a", "b", "a.name", "port"]);
+                out.push_str(&format!("[{table}]\n"));
+            }
+            1 => out.push_str("# a comment\n"),
+            2 => out.push('\n'),
+            _ => {
+                let key = rng.pick(KEYS);
+                let value = rng.pick(VALUES);
+                out.push_str(&format!("{key} = {value}\n"));
+            }
+        }
+    }
+    out
+}
+
+fn xml_element(rng: &mut Rng, depth: usize, out: &mut String) {
+    const NAMES: &[&str] = &["name", "port", "a", "b", "ns:id", "é"];
+    const TEXT: &[&str] = &[
+        "name",
+        "a&amp;b",
+        "&#110;ame",
+        "port 80",
+        "<![CDATA[x<name]]>",
+        "é",
+        " ",
+    ];
+    let name = rng.pick(NAMES);
+    out.push('<');
+    out.push_str(name);
+    if rng.chance(40) {
+        let key = rng.pick(&["k", "name"]);
+        let value = rng.pick(&["a", "name", "a\tb", "&lt;"]);
+        out.push_str(&format!(" {key}=\"{value}\""));
+    }
+    if rng.chance(20) {
+        out.push_str("/>");
+        return;
+    }
+    out.push('>');
+    let n = if depth > 3 { 0 } else { rng.below(4) };
+    for _ in 0..n {
+        if rng.chance(50) {
+            out.push_str("\n  ");
+        }
+        if rng.chance(60) {
+            xml_element(rng, depth + 1, out);
+        } else if rng.chance(20) {
+            out.push_str("<!-- c -->");
+        } else {
+            out.push_str(rng.pick(TEXT));
+        }
+    }
+    if rng.chance(50) {
+        out.push('\n');
+    }
+    out.push_str("</");
+    out.push_str(name);
+    out.push('>');
+}
+
+fn xml_doc(rng: &mut Rng) -> String {
+    let mut out = String::new();
+    if rng.chance(50) {
+        out.push_str("<?xml version=\"1.0\"?>\n");
+    }
+    xml_element(rng, 0, &mut out);
+    out.push('\n');
+    out
+}
+
+fn damage(rng: &mut Rng, doc: &mut Vec<u8>) {
+    if doc.is_empty() {
+        return;
+    }
+    match rng.below(3) {
+        0 => doc.truncate(rng.below(doc.len())),
+        1 => {
+            let at = rng.below(doc.len());
+            doc[at] = *[b'{', b'"', b'\\', b',', b'<', b'&', b']', b'=', 0xff, b'\n']
+                .get(rng.below(10))
+                .unwrap();
+        }
+        _ => {
+            let at = rng.below(doc.len());
+            doc.insert(at, b"\"\\<&,"[rng.below(5)]);
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Run {
+    out: Vec<u8>,
+    messages: Vec<String>,
+    failed: bool,
+    selected: bool,
+}
+
+fn run(cfg: &Config, numbers: bool, input: &[u8], prefilter: bool) -> Run {
+    let count = cfg.count.then_some(if cfg.invert {
+        Count::Lines
+    } else {
+        Count::Sections
+    });
+    let mut sink = Sink::new(
+        Vec::new(),
+        SinkOptions {
+            line_numbers: numbers,
+            count,
+            ..SinkOptions::default()
+        },
+    );
+    let mut st = Structured::new(cfg);
+    st.use_prefilter = prefilter;
+    sink.start_file(b"t");
+    let mut prefix = Vec::new();
+    match st.route(
+        None,
+        b"t",
+        input,
+        &mut prefix,
+        &mut sink,
+        &|_: &mut Vec<u8>, _| {},
+    ) {
+        Route::Done(result) => assert!(result.is_ok(), "{result:?}"),
+        Route::Text(_) => panic!("a structured format must not be text"),
+    }
+    let selected = sink.end_file().unwrap();
+    Run {
+        out: std::mem::take(sink.writer_mut()),
+        messages: std::mem::take(&mut st.messages),
+        failed: st.failed,
+        selected,
+    }
+}
+
+/// Each output byte comes from the input in order. An LF can be added
+/// where the input has no LF at that point (after a member inside a line),
+/// and blanks at the start of an output line (the column of a member).
+fn from_input(out: &[u8], input: &[u8], added_lf: bool) -> bool {
+    let mut j = 0;
+    let mut line_start = true;
+    for &b in out {
+        // Blanks at the start of a line can be added (a member inside a
+        // line keeps its column).
+        if line_start && added_lf && (b == b' ' || b == b'\t') {
+            continue;
+        }
+        line_start = b == b'\n';
+        if b == b'\n' && added_lf {
+            if input.get(j) == Some(&b'\n') {
+                j += 1;
+            }
+            continue;
+        }
+        match memchr::memchr(b, &input[j.min(input.len())..]) {
+            Some(k) => j += k + 1,
+            None => return false,
+        }
+    }
+    true
+}
+
+#[test]
+fn prefilter_and_strict_keep_the_results() {
+    const PATTERNS: &[&str] = &[
+        "name", "port", "^a$", "b", "na", "é", "x\ny", "NAME", "a|port", "1", "true", "id", "a b",
+        "\u{fffd}", "ame$", "^p", "/", "A", "80",
+    ];
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut checked = [0usize; 4];
+    let mut skipped_errors = 0;
+    for round in 0..6000 {
+        let kind = [Kind::Json, Kind::Jsonl, Kind::Toml, Kind::Xml][round % 4];
+        let mut doc = match kind {
+            Kind::Json => json_doc(&mut rng),
+            Kind::Jsonl => jsonl_doc(&mut rng),
+            Kind::Toml => toml_doc(&mut rng),
+            _ => xml_doc(&mut rng),
+        }
+        .into_bytes();
+        let damaged = rng.chance(40);
+        if damaged {
+            damage(&mut rng, &mut doc);
+        }
+        let mut patterns = vec![rng.pick(PATTERNS).to_string()];
+        if rng.chance(15) {
+            patterns.push(rng.pick(PATTERNS).to_string());
+        }
+        let mut cfg = Config {
+            patterns,
+            ignore_case: rng.chance(20),
+            fixed_strings: rng.chance(10),
+            invert: rng.chance(30),
+            count: rng.chance(10),
+            keys_only: rng.chance(15),
+            format: match kind {
+                Kind::Json => Format::Json,
+                Kind::Jsonl => Format::Jsonl,
+                Kind::Toml => Format::Toml,
+                _ => Format::Xml,
+            },
+            select: match rng.below(5) {
+                0 => Select::Parent(1),
+                1 => Select::Parent(2),
+                2 => Select::Top,
+                _ => Select::Own,
+            },
+            ..Config::default()
+        };
+        cfg.values_only = !cfg.keys_only && rng.chance(15);
+        let numbers = rng.chance(20);
+        let reference = run(&cfg, numbers, &doc, false);
+        let fast = run(&cfg, numbers, &doc, true);
+        cfg.strict = true;
+        let strict = run(&cfg, numbers, &doc, true);
+        let context = || {
+            format!(
+                "round {round}, {kind:?}, {:?}, invert {}, keys {}, values {}, scope {:?}, case {}, fixed {}\n--- input\n{}",
+                cfg.patterns,
+                cfg.invert,
+                cfg.keys_only,
+                cfg.values_only,
+                cfg.select,
+                cfg.ignore_case,
+                cfg.fixed_strings,
+                String::from_utf8_lossy(&doc)
+            )
+        };
+        assert_eq!(strict, reference, "--strict differs: {}", context());
+        if !reference.failed {
+            assert_eq!(fast, reference, "the prefilter differs: {}", context());
+        } else if fast != reference {
+            skipped_errors += 1;
+        }
+        if !numbers && !cfg.count {
+            assert!(
+                from_input(&reference.out, &doc, !cfg.invert),
+                "output bytes not from the input: {}\n--- output\n{}",
+                context(),
+                String::from_utf8_lossy(&reference.out)
+            );
+        }
+        checked[usize::from(damaged) * 2 + usize::from(reference.failed)] += 1;
+    }
+    // The generator covers valid and broken input, with and without errors.
+    // Without --strict the prefilter skips some broken documents.
+    assert!(checked[0] > 1000 && checked[3] > 500, "{checked:?}");
+    assert!(skipped_errors > 50, "{skipped_errors}");
+}

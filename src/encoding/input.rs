@@ -6,7 +6,7 @@ use encoding_rs::{CoderResult, Decoder, Encoding, UTF_8};
 use crate::sink::Sink;
 use crate::text::{Error, Text};
 
-use super::{InputEncoding, bom, is_utf16};
+use super::{InputEncoding, is_utf16};
 
 /// Keeps the decoder and read-ahead for one source. In particular, a second
 /// stdin operand after --until continues the same decoder.
@@ -31,21 +31,18 @@ impl Input {
             Some(encoding) => encoding,
             None => {
                 let buf = text.input_prefix();
-                let (read, marked) = probe(&mut source, buf).map_err(Error::Input)?;
-                let encoding = match (forced, marked) {
-                    (Some(forced), Some(marked)) if is_utf16(forced) && is_utf16(marked) => marked,
-                    (forced, marked) => forced.or(marked).unwrap_or(UTF_8),
+                let read = probe(&mut source, buf).map_err(Error::Input)?;
+                let info = InputEncoding::of(forced, &buf[..read]);
+                let prefix = if info.mark.is_some() {
+                    &[]
+                } else {
+                    &buf[..read]
                 };
-                let mark = marked
-                    .filter(|&m| m == encoding || (m == UTF_8 && !is_utf16(encoding)))
-                    .and_then(bom);
-                let prefix = if mark.is_some() { &[] } else { &buf[..read] };
-                if encoding == UTF_8 {
+                if info.encoding == UTF_8 {
                     prefetched = prefix.len();
                 } else {
-                    self.decoder = Some(Decode::new(encoding, prefix));
+                    self.decoder = Some(Decode::new(info.encoding, prefix));
                 }
-                let info = InputEncoding { encoding, mark };
                 self.encoding = Some(info);
                 info
             }
@@ -72,7 +69,7 @@ impl Input {
 
 /// Read only the possible BOM, directly into the text engine's read buffer.
 /// The byte path will read into the same allocation immediately after it.
-fn probe(source: &mut impl Read, buf: &mut [u8]) -> io::Result<(usize, Option<&'static Encoding>)> {
+fn probe(source: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     let mut read = 0;
     while matches!(&buf[..read], [] | [0xff | 0xfe | 0xef] | [0xef, 0xbb]) {
         if read_retry(source, &mut buf[read..read + 1])? == 0 {
@@ -80,7 +77,7 @@ fn probe(source: &mut impl Read, buf: &mut [u8]) -> io::Result<(usize, Option<&'
         }
         read += 1;
     }
-    Ok((read, Encoding::for_bom(&buf[..read]).map(|(e, _)| e)))
+    Ok(read)
 }
 
 fn read_retry(source: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {

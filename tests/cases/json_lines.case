@@ -1,0 +1,184 @@
+JSON Lines: each line is one document (spec 7, issue 09).
+=== a whole-record match prints the line
+--- args
+-f
+jsonl
+^ok$
+--- input
+"ok"
+"no"
+--- expected
+"ok"
+=== members of records
+--- args
+user
+--- input
+{"id":1,"user":"ann"}
+{"id":2}
+{"id":3,"user":"bob"}
+--- expected
+"user":"ann"
+"user":"bob"
+=== a parse error names the line and processing continues
+--- args
+-f
+jsonl
+user
+--- input
+{"user":1}
+{"user":
+{"user":3}
+--- expected
+"user":1
+"user":3
+--- status
+2
+=== line numbers are input line numbers
+--- args
+-n
+user
+--- input
+{"id":1}
+{"id":2}
+{"user":3}
+--- expected
+3:"user":3
+=== blank lines are skipped
+--- args
+-f
+jsonl
+-c
+a
+--- input
+{"a":1}
+
+{"a":2}
+--- expected
+2
+=== invert keeps the other records unchanged
+--- args
+-v
+secret
+--- input
+{"a":1}
+{"a":2,"secret":"x"}
+{"a":3}
+--- expected
+{"a":1}
+{"a":2}
+{"a":3}
+=== invert with line numbers
+--- args
+-v
+-n
+-f
+jsonl
+secret
+--- input
+{"a":1}
+{"secret":"x","a":2}
+{"a":3}
+--- expected
+1-{"a":1}
+2-{"a":2}
+3-{"a":3}
+=== an escaped literal is found
+--- args
+name
+--- input
+{"x":1}
+{"name":2}
+--- expected
+"name":2
+=== an escaped backslash is not an escape of the literal
+--- args
+-c
+-f
+jsonl
+name
+--- input
+{"x":"na\\u006de"}
+{"x":1}
+--- expected
+0
+--- status
+1
+=== a short escape in the pattern literal
+--- args
+a/b
+--- input
+{"x":1}
+{"p":"a\/b"}
+--- expected
+"p":"a\/b"
+=== case-insensitive match
+--- args
+-i
+NAME
+--- input
+{"Name":1}
+{"x":2}
+--- expected
+"Name":1
+=== a broken record without the literal is not found without strict
+--- args
+-f
+jsonl
+user
+--- input
+{"user":1}
+{broken
+--- expected
+"user":1
+=== strict reports a broken record without the literal
+--- args
+-f
+jsonl
+--strict
+user
+--- input
+{"user":1}
+{broken
+--- expected
+"user":1
+--- status
+2
+=== count with parent
+--- args
+-c
+-p
+b
+--- input
+{"a":{"b":1,"c":{"b":2}}}
+{"b":3}
+--- expected
+2
+=== top in a record
+--- args
+-t
+c
+--- input
+{"a":{"b":{"c":1}},"d":2}
+--- expected
+"a":{"b":{"c":1}}
+=== files with matches stops at the first record
+--- args
+-l
+x
+--- input
+{"x":1}
+{"x":2}
+--- expected
+(standard input)
+=== CRLF records
+--- args
+-f
+jsonl
+-v
+a
+--- input
+{"a":1,"b":2}
+{"c":3}
+--- expected
+{"b":2}
+{"c":3}
