@@ -34,10 +34,30 @@ const COLLECTION_KEY: &str =
 /// The tag prefix of the YAML core schema (`!!`).
 const CORE: &str = "tag:yaml.org,2002:";
 
-/// The pruned documents of the stream, in input order (documents without
-/// output are left out). `error`: the input ends at a syntax error that the
-/// engine found; the document that it ends gives no output.
-pub(super) fn prune<'a>(doc: &'a [u8], keep: Keep<'_>, error: bool) -> Result<Vec<Value<'a>>> {
+/// The converted documents of a stream, in input order (documents without
+/// output are left out), then the conversion error if there is one.
+pub(super) struct Stream<'a, 's> {
+    docs: std::vec::IntoIter<Value<'a>>,
+    error: Option<String>,
+    /// The input has more than one document.
+    pub(super) multiple: bool,
+    keep: std::marker::PhantomData<Keep<'s>>,
+}
+
+impl<'a> Iterator for Stream<'a, '_> {
+    type Item = Result<Value<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.docs.next() {
+            Some(doc) => Some(Ok(doc)),
+            None => self.error.take().map(Err),
+        }
+    }
+}
+
+/// Converts the documents of a stream. `error`: the input ends at a syntax
+/// error that the engine found; the document that it ends gives no output.
+pub(super) fn prune<'a, 's>(doc: &'a [u8], keep: Keep<'s>, error: bool) -> Stream<'a, 's> {
     // Only an alias in the output needs an anchored node that is not in the
     // output: find them first, if there is an alias at all.
     let needed = if memchr::memchr(b'*', doc).is_some() {
@@ -57,15 +77,58 @@ pub(super) fn prune<'a>(doc: &'a [u8], keep: Keep<'_>, error: bool) -> Result<Ve
         prefixes: Vec::new(),
         root: None,
         docs: Vec::new(),
+        documents: 0,
         copied: (0, 0),
         buf: Vec::new(),
         failed: None,
     };
     let (converter, _) = yaml::events(doc, converter);
-    match converter.failed {
-        Some(e) => Err(e),
-        None => Ok(converter.docs),
+    Stream {
+        docs: converter.docs.into_iter(),
+        error: converter.failed,
+        multiple: converter.documents > 1,
+        keep: std::marker::PhantomData,
     }
+}
+
+/// Find the next independent document after a parser error. The markers
+/// must start a source line and end before anything but YAML separation.
+pub(super) fn restart(input: &[u8], error: usize) -> Option<usize> {
+    let mut at = memchr::memrchr2(b'\r', b'\n', &input[..error]).map_or(0, |i| i + 1);
+    let mut directives = None;
+    while at < input.len() {
+        let end = memchr::memchr2(b'\r', b'\n', &input[at..]).map_or(input.len(), |i| at + i);
+        let next = if input.get(end..end + 2) == Some(b"\r\n") {
+            end + 2
+        } else {
+            (end + 1).min(input.len())
+        };
+        if at >= error && at != 0 {
+            let line = input[at..end]
+                .strip_prefix(b"\xef\xbb\xbf")
+                .unwrap_or(&input[at..end]);
+            if let Some(after) = line.strip_prefix(b"---")
+                && after.first().is_none_or(|b| matches!(b, b' ' | b'\t'))
+            {
+                return Some(directives.unwrap_or(at));
+            }
+            if let Some(after) = line.strip_prefix(b"...") {
+                let rest = after.trim_ascii_start();
+                if rest.is_empty() || (rest.starts_with(b"#") && rest.len() != after.len()) {
+                    return (next < input.len()).then_some(next);
+                }
+            }
+            if line.starts_with(b"%YAML ") || line.starts_with(b"%TAG ") {
+                directives.get_or_insert(at);
+            } else if !line.trim_ascii_start().is_empty()
+                && !line.trim_ascii_start().starts_with(b"#")
+            {
+                directives = None;
+            }
+        }
+        at = next;
+    }
+    None
 }
 
 /// Is the innermost open member kept? The first member of a document is its
@@ -267,6 +330,8 @@ struct Converter<'a, 'k> {
     prefixes: Vec<(&'a [u8], &'a [u8])>,
     root: Option<Value<'a>>,
     docs: Vec<Value<'a>>,
+    /// The documents of the input.
+    documents: usize,
     /// The nodes and the bytes that aliases copied in this document.
     copied: (usize, usize),
     buf: Vec<u8>,
@@ -383,10 +448,10 @@ impl<'a> Converter<'a, '_> {
             return;
         }
         if !frame.map {
-            if let Some(v) = out {
-                if let Acc::Seq(items) = frame.out.get_or_insert_with(|| Acc::new(false)) {
-                    items.push(v);
-                }
+            if let Some(v) = out
+                && let Acc::Seq(items) = frame.out.get_or_insert_with(|| Acc::new(false))
+            {
+                items.push(v);
             }
             if let (Some(v), Some(Acc::Seq(items))) = (rec, frame.rec.as_mut()) {
                 items.push(v);
@@ -504,6 +569,7 @@ impl<'a> Converter<'a, '_> {
 
 impl<'a> Events<'a> for Converter<'a, '_> {
     fn document_start(&mut self) {
+        self.documents += 1;
         self.names.clear();
         self.store.clear();
         self.prefixes.clear();
@@ -873,5 +939,250 @@ mod tests {
         assert_eq!(tagged("x", "int"), "\"x\"");
         let quoted = typed(Cow::Borrowed("12"), false, None);
         assert_eq!(text(quoted), "\"12\"");
+    }
+
+    use crate::format::{Query, Scope, Selection};
+
+    /// A compact text of a value, for the tests.
+    fn dump(v: &Value<'_>) -> String {
+        match v {
+            Value::Object(fields) => {
+                let f: Vec<String> = fields.iter().map(|(k, v)| format!("{k:?}:{}", dump(v))).collect();
+                format!("{{{}}}", f.join(","))
+            }
+            Value::Array(items) => {
+                format!("[{}]", items.iter().map(dump).collect::<Vec<_>>().join(","))
+            }
+            Value::String(s) => format!("{s:?}"),
+            Value::Number(Number::Yaml(t)) => t.to_string(),
+            Value::Number(Number::TomlFloat(t) | Number::Json(t)) => t.to_string(),
+            Value::Number(Number::TomlInt(t, _)) => t.to_string(),
+            Value::Bool(b) => b.to_string(),
+            Value::Null => "null".into(),
+            Value::Date(d) => d.to_string(),
+        }
+    }
+
+    fn select(input: &[u8], is_match: &dyn Fn(&[u8]) -> bool, keys: bool) -> Selection {
+        let q = Query {
+            is_match,
+            keys,
+            values: true,
+            scope: Scope::Own,
+        };
+        crate::yaml::select(input, &q)
+    }
+
+    /// The conversion as `convert` calls it: the prefix before the error.
+    fn convert(input: &[u8], selection: &Selection, invert: bool) -> Result<Vec<String>> {
+        let keep = Keep {
+            members: &selection.members,
+            invert,
+        };
+        let end = selection.error.as_ref().map_or(input.len(), |e| e.offset);
+        prune(&input[..end], keep, selection.error.is_some())
+            .map(|doc| doc.map(|v| dump(&v)))
+            .collect()
+    }
+
+    /// Converts the members whose key or value is `pattern` (exactly).
+    fn run(input: &str, pattern: &str) -> Result<Vec<String>> {
+        let is_match = |b: &[u8]| b == pattern.as_bytes();
+        let selection = select(input.as_bytes(), &is_match, true);
+        convert(input.as_bytes(), &selection, false)
+    }
+
+    fn ok(input: &str, pattern: &str) -> Vec<String> {
+        run(input, pattern).unwrap_or_else(|e| panic!("{input:?}: {e}"))
+    }
+
+    #[test]
+    fn review_reproductions() {
+        // A NEL is content: the converted value is the text the pattern sees.
+        assert_eq!(ok("v: \"a\u{85}b\"\n", "a\u{85}b"), ["{\"v\":\"a\\u{85}b\"}"]);
+        // An anchor is bound at its node: the inner `&x` is the latest one.
+        assert_eq!(ok("a: &x [ &x inner ]\nb: *x\n", "b"), ["{\"b\":\"inner\"}"]);
+        assert_eq!(ok("a: &x [1, 2]\nb: *x\n", "b"), ["{\"b\":[1,2]}"]);
+        // A selection inside a complex key needs that key: a clear error.
+        let e = run("? [a, b]\n: val\n", "a").unwrap_err();
+        assert!(e.contains("key that is a collection"), "{e}");
+        assert!(run("? [a, b]\n: val\nc: d\n", "d").is_ok());
+        // A document with a syntax error gives no document.
+        assert_eq!(ok("ok: yes\nbad: [@", "ok"), Vec::<String>::new());
+        assert_eq!(ok("ok: 1\n---\nok: 2\nbad: [@", "ok"), ["{\"ok\":1}"]);
+        assert_eq!(ok("ok: 1\n...\n\u{1}", "ok"), ["{\"ok\":1}"]);
+        assert_eq!(ok("ok: 1\n\u{1}", "ok"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn aliases_merge_keys_and_tags() {
+        assert_eq!(
+            ok("a: &a {x: 1}\nb:\n  <<: *a\n  y: 2\n", "b"),
+            ["{\"b\":{\"<<\":{\"x\":1},\"y\":2}}"]
+        );
+        // An alias as a key: the text of the anchored scalar.
+        assert_eq!(ok("&k 012: a\n*k : b\n", "b"), ["{\"012\":\"b\"}"]);
+        // Nested aliases inside an omitted anchored node.
+        assert_eq!(
+            ok("x: &p [1, &q {r: 2}]\ny: &s [*p, *q]\nz: *s\n", "z"),
+            ["{\"z\":[[1,{\"r\":2}],{\"r\":2}]}"]
+        );
+        // An alias inside its own anchored node.
+        let e = run("a: &a [b, *a]\n", "a").unwrap_err();
+        assert!(e.contains("own anchored node"), "{e}");
+        // Core schema and tags, %TAG, the non-specific tag.
+        assert_eq!(
+            ok("t: [!!str 12, !!int \"7\", ! 12, 0x1F, ~, !!str , !!float 1]\n", "t"),
+            ["{\"t\":[\"12\",7,\"12\",31,null,\"\",1.0]}"]
+        );
+        assert_eq!(
+            ok("%TAG !e! tag:yaml.org,2002:\n---\nt: !e!int \"5\"\n", "t"),
+            ["{\"t\":5}"]
+        );
+        // A root scalar.
+        assert_eq!(ok("--- &a !!int 3\n", "3"), ["3"]);
+    }
+
+    #[test]
+    fn nested_aliases_fail_fast() {
+        let mut laughs = String::from("a: &a [x, x, x, x, x, x, x, x, x, x]\n");
+        for i in 1..12u8 {
+            let (name, prev) = (char::from(b'a' + i), char::from(b'a' + i - 1));
+            let items = vec![format!("*{prev}"); 10].join(", ");
+            laughs.push_str(&format!("{name}: &{name} [{items}]\n"));
+        }
+        laughs.push_str("hit: *l\n");
+        let t = std::time::Instant::now();
+        let e = run(&laughs, "hit").unwrap_err();
+        assert!(e.contains("too large"), "{e}");
+        assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
+        // Not selected: no expansion at all.
+        assert_eq!(ok(&format!("{laughs}zz: v\n"), "zz"), ["{\"zz\":\"v\"}"]);
+    }
+
+    #[test]
+    fn invert_and_omitted_nodes() {
+        let invert = |input: &str, pattern: &str| {
+            let is_match = |b: &[u8]| b == pattern.as_bytes();
+            let selection = select(input.as_bytes(), &is_match, true);
+            convert(input.as_bytes(), &selection, true).unwrap()
+        };
+        assert_eq!(invert("a: 1\nb: [2, 3]\n", "2"), ["{\"a\":1,\"b\":[3]}"]);
+        assert_eq!(invert("a: 1\n", "a"), ["{}"]);
+        // Deep omitted nesting is not built.
+        let deep = format!("a: 1\nb: {}x{}\n", "[".repeat(5000), "]".repeat(5000));
+        assert_eq!(ok(&deep, "a"), ["{\"a\":1}"]);
+        assert!(run(&deep, "x").unwrap_err().contains("deeply"));
+    }
+
+    fn suite() -> Vec<(String, bool, Vec<u8>)> {
+        let data = include_bytes!("../../tests/data/yaml-test-suite.txt");
+        // No input has a CR: undo a CRLF conversion of the checkout.
+        let text = String::from_utf8_lossy(data).replace("\r\n", "\n");
+        let mut rest = text.as_str();
+        let mut cases = Vec::new();
+        while let Some((line, after)) = rest.split_once('\n') {
+            rest = after;
+            let Some(head) = line.strip_prefix("=== ") else {
+                continue;
+            };
+            let words: Vec<&str> = head.split(' ').collect();
+            let len: usize = words[2].parse().unwrap();
+            cases.push((words[0].to_string(), words[1] == "error", rest[..len].as_bytes().to_vec()));
+            rest = &rest[len + 1..];
+        }
+        cases
+    }
+
+    /// The string values (and keys) of a converted value.
+    fn strings<'v>(v: &'v Value<'_>, out: &mut Vec<&'v str>) {
+        match v {
+            Value::Object(fields) => {
+                for (k, v) in fields {
+                    out.push(k);
+                    strings(v, out);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|v| strings(v, out)),
+            Value::String(s) => out.push(s),
+            _ => {}
+        }
+    }
+
+    /// Each valid case of the YAML test suite converts (only a selected
+    /// collection key is an error), with and without -v, and each converted
+    /// string is a text that the pattern sees. Invalid cases do not panic.
+    #[test]
+    fn yaml_test_suite_converts() {
+        let all = |_: &[u8]| true;
+        let mut errors = Vec::new();
+        for (id, invalid, input) in suite() {
+            let selection = select(&input, &all, true);
+            for invert in [false, true] {
+                let keep = Keep {
+                    members: &selection.members,
+                    invert,
+                };
+                let end = selection.error.as_ref().map_or(input.len(), |e| e.offset);
+                let docs: Result<Vec<Value<'_>>> =
+                    prune(&input[..end], keep, selection.error.is_some()).collect();
+                match docs {
+                    Err(e) if invalid || e == COLLECTION_KEY => {}
+                    Err(e) => errors.push(format!("{id}: {e}")),
+                    Ok(docs) if invalid => assert!(docs.is_empty() || selection.error.is_some()),
+                    Ok(docs) => {
+                        let mut seen = Vec::new();
+                        docs.iter().for_each(|d| strings(d, &mut seen));
+                        for text in seen {
+                            let exact = |b: &[u8]| b == text.as_bytes();
+                            if select(&input, &exact, true).hits.is_empty() {
+                                errors.push(format!("{id}: {text:?} is not a text the pattern sees"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// Damaged suite inputs: no panic, and no document after the error.
+    #[test]
+    fn damaged_inputs_do_not_panic() {
+        let cases = suite();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        const BYTES: &[u8] = b":-?[]{},#&*!|>'\"%@ \n\t\xc2\x85\xffx";
+        let rounds = std::env::var("SECT_YAML_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4000);
+        for _ in 0..rounds {
+            let (_, _, base) = &cases[next() as usize % cases.len()];
+            let mut input = base.clone();
+            for _ in 0..1 + next() % 3 {
+                let at = next() as usize % (input.len() + 1);
+                let byte = BYTES[next() as usize % BYTES.len()];
+                match next() % 4 {
+                    0 => input.truncate(at),
+                    1 if at < input.len() => input[at] = byte,
+                    2 => input.insert(at, byte),
+                    _ if at < input.len() => {
+                        input.remove(at);
+                    }
+                    _ => {}
+                }
+            }
+            let pattern = |b: &[u8]| b.len() % 2 == 0;
+            let selection = select(&input, &pattern, true);
+            for invert in [false, true] {
+                let _ = convert(&input, &selection, invert);
+            }
+        }
     }
 }

@@ -1,0 +1,126 @@
+=== one selected record in a YAML stream is still compact JSON
+--- args
+-f
+yaml
+-o
+json
+--pretty
+^hit$
+--- input
+drop: 0
+---
+hit:
+  abc: 1
+--- expected
+{"hit":{"abc":1}}
+=== YAML stream drops a document with a syntax error and retains earlier documents
+--- args
+-f
+yaml
+-o
+json
+^hit$
+--- input
+hit: 1
+---
+hit: 2
+bad: [@]
+---
+hit: 3
+--- expected
+{"hit":1}
+{"hit":3}
+--- status
+2
+=== a nested anchor shadows the collection anchor
+--- args
+-f
+yaml
+-o
+json
+-k
+^hit$
+--- input
+omitted: &x [ &x inner ]
+hit: *x
+--- expected
+{"hit":"inner"}
+=== selecting inside a complex YAML key reports that it cannot be converted
+--- args
+-f
+yaml
+-o
+json
+^a$
+--- input
+? [a, b]
+: val
+--- expected
+--- status
+2
+=== explicit YAML end allows an implicit next document
+--- args
+-f
+yaml
+-o
+json
+--pretty
+^hit$
+--- input
+hit: 1
+...
+hit: 2
+--- expected
+{"hit":1}
+{"hit":2}
+=== YAML stream rejects a second TOML document
+--- args
+-f
+yaml
+-o
+toml
+^hit$
+--- input
+hit: 1
+---
+hit: null
+--- expected
+hit = 1
+--- status
+2
+=== YAML stream frames converted documents and resolves aliases in each
+--- args
+-f
+yaml
+-o
+yaml
+-k
+^hit$
+--- input
+definition: &x [1, 2]
+hit: *x
+---
+definition: &x [3, 4]
+hit: *x
+--- expected
+---
+hit:
+- 1
+- 2
+---
+hit:
+- 3
+- 4
+=== omit a deep YAML sibling without charging its depth
+--- args
+-f
+yaml
+-o
+json
+-k
+^hit$
+--- input
+skip: [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[0]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]
+hit: 1
+--- expected
+{"hit":1}

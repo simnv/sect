@@ -1,181 +1,246 @@
-//! TOML headers and dotted pairs contribute paths that are not necessarily
-//! contiguous in source. Follow the parser events, including unselected
-//! headers, to track each table's order and the active array-of-tables item.
+//! Replay TOML from a streaming lexer. Keep semantic key identities even
+//! for omitted values, but retire array-of-tables entries as soon as the
+//! next entry replaces them. Only retained values are decoded.
 
-use std::borrow::Cow;
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap, iter::Peekable};
 
 use toml_parser::decoder::{Encoding, ScalarKind};
-use toml_parser::parser::{Event, EventKind::*, RecursionGuard, parse_document};
-use toml_parser::{ParseError, Source};
+use toml_parser::lexer::{Lexer, Token, TokenKind::*};
+use toml_parser::parser::{Event, EventKind};
+use toml_parser::{Source, Span};
 
-use super::{Fields, Keep, MAX_DEPTH, Number, Result, TOO_DEEP, Value};
+use super::{Keep, MAX_DEPTH, Number, TOO_DEEP, Value};
 use crate::toml::NormalizeLines;
 
-pub(super) fn prune<'a>(doc: &'a [u8], keep: Keep<'_>, partial: bool) -> Result<Option<Value<'a>>> {
-    let text = std::str::from_utf8(doc).map_err(|e| e.to_string())?;
-    let source = Source::new(text);
-    let mut events = Vec::new();
-    let mut error: Option<ParseError> = None;
-    parse_document(
-        &source.lex().into_vec(),
-        &mut RecursionGuard::new(
-            &mut |event: Event| {
-                if matches!(
-                    event.kind(),
-                    StdTableOpen
-                        | StdTableClose
-                        | ArrayTableOpen
-                        | ArrayTableClose
-                        | InlineTableOpen
-                        | InlineTableClose
-                        | ArrayOpen
-                        | ArrayClose
-                        | SimpleKey
-                        | KeyValSep
-                        | Scalar
-                ) && event.span().start() != event.span().end()
-                {
-                    events.push(event);
-                }
-            },
-            MAX_DEPTH as u32,
-        ),
-        &mut error,
-    );
-    if let Some(error) = error
-        && (!partial || error.description().contains("max recursion depth"))
-    {
-        return Err(format!(
-            "cannot convert TOML input: {}",
-            error.description()
-        ));
-    }
-
-    let mut reader = Replay {
-        source,
-        events: events.into_iter().peekable(),
-        keep,
-    };
-    let mut root = Table::default();
-    let mut section = Vec::new();
-    let mut depth = 0;
-    let mut table = &mut root;
-    while let Some(event) = reader.events.peek().copied() {
-        match event.kind() {
-            SimpleKey => {
-                if let Some((path, value)) = reader.pair(depth)? {
-                    table.assign(path, value)?;
-                } else {
-                    break;
-                }
-            }
-            StdTableOpen | ArrayTableOpen => {
-                reader.events.next();
-                let array = event.kind() == ArrayTableOpen;
-                section.clear();
-                reader.key(&mut section);
-                if section.is_empty()
-                    || !reader.take_if(if array {
-                        ArrayTableClose
-                    } else {
-                        StdTableClose
-                    })
-                {
-                    break;
-                }
-                (table, depth) = root.section(&section, array, 0)?;
-                table.explicit |= keep.at(event.span().start());
-            }
-            _ => break,
-        }
-    }
-    let fields = root.finish();
-    Ok((!fields.is_empty() || keep.invert).then_some(Value::Object(fields)))
+pub(super) struct Error {
+    pub offset: usize,
+    pub message: String,
 }
 
-use toml_parser::parser::EventKind;
+type Result<T> = std::result::Result<T, Error>;
+
+fn error(offset: usize, message: impl Into<String>) -> Error {
+    Error {
+        offset,
+        message: message.into(),
+    }
+}
+
+pub(super) fn prune<'a>(doc: &'a [u8], keep: Keep<'_>) -> Result<Option<Value<'a>>> {
+    let source = Source::new(
+        std::str::from_utf8(doc)
+            .map_err(|e| error(e.valid_up_to(), "invalid UTF-8 in TOML input"))?,
+    );
+    let mut replay = Replay {
+        source,
+        tokens: source.lex().peekable(),
+        keep,
+    };
+    let mut tree = Tables::default();
+    let root = tree.allocate(TableKind::Explicit, keep.invert, 0);
+    let mut section = root;
+    let mut path = Vec::new();
+
+    loop {
+        replay.trivia();
+        let token = replay.peek();
+        let start = token.span().start();
+        match token.kind() {
+            Eof => break,
+            LeftSquareBracket => {
+                replay.take();
+                let array = replay.eat(LeftSquareBracket);
+                replay.key(&mut path);
+                replay.take(); // first closing bracket
+                if array {
+                    replay.take();
+                }
+                section = tree.header(root, &mut path, array, keep.at(start), start)?;
+            }
+            _ => {
+                replay.key(&mut path);
+                replay.take(); // equals
+                replay.trivia();
+                let value = replay.value(start)?;
+                tree.assign(section, &mut path, value)?;
+            }
+        }
+    }
+
+    Ok(tree.finish(root)?.map(|projection| projection.value))
+}
+
+type Key<'a> = (Cow<'a, str>, usize);
+type Path<'a> = Vec<Key<'a>>;
 
 struct Replay<'a, 's> {
     source: Source<'a>,
-    events: std::iter::Peekable<std::vec::IntoIter<Event>>,
+    tokens: Peekable<Lexer<'a>>,
     keep: Keep<'s>,
 }
 
+enum Container<'a> {
+    Array(Vec<Projection<'a>>),
+    Inline {
+        tree: Tables<'a>,
+        root: usize,
+        path: Path<'a>,
+    },
+}
+
+struct Open<'a> {
+    container: Container<'a>,
+    keep: bool,
+    start: usize,
+}
+
 impl<'a> Replay<'a, '_> {
-    fn at(&mut self, kind: EventKind) -> bool {
-        self.events.peek().is_some_and(|event| event.kind() == kind)
+    fn peek(&mut self) -> Token {
+        *self.tokens.peek().expect("lexer provides EOF")
     }
 
-    fn take_if(&mut self, kind: EventKind) -> bool {
-        self.at(kind) && self.events.next().is_some()
+    fn take(&mut self) -> Token {
+        let token = self.peek();
+        if token.kind() != Eof {
+            self.tokens.next();
+        }
+        token
     }
 
-    fn key(&mut self, path: &mut Vec<String>) {
-        while self.at(SimpleKey) {
-            let event = self.events.next().expect("peeked key");
-            let raw = self.source.get(event).expect("key in source");
-            let mut key = String::new();
+    fn eat(&mut self, kind: toml_parser::lexer::TokenKind) -> bool {
+        if self.peek().kind() == kind {
+            self.take();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn trivia(&mut self) {
+        while matches!(self.peek().kind(), Whitespace | Comment | Newline) {
+            self.take();
+        }
+    }
+
+    fn key(&mut self, path: &mut Path<'a>) {
+        path.clear();
+        loop {
+            self.eat(Whitespace);
+            let token = self.take();
+            let raw = self.source.get(token).expect("key in source");
+            let mut key = Cow::Borrowed("");
             raw.decode_key(&mut key, &mut ());
-            path.push(key);
+            path.push((key, token.span().start()));
+            self.eat(Whitespace);
+            if !self.eat(Dot) {
+                break;
+            }
         }
     }
 
-    fn pair(&mut self, depth: usize) -> Result<Option<(Vec<String>, Option<Value<'a>>)>> {
-        let start = self.events.peek().expect("peeked key").span().start();
-        let mut path = Vec::new();
-        self.key(&mut path);
-        if !self.take_if(KeyValSep) {
-            return Ok(None);
-        }
-        let value = self.value(start, depth + path.len())?;
-        Ok(Some((path, value)))
-    }
+    /// The engine validated punctuation and collection balance. Walk the
+    /// value iteratively. Omitted arrays have no item buffer and omitted
+    /// inline tables retain only the keys needed for semantic validation.
+    fn value(&mut self, mut start: usize) -> Result<Option<Projection<'a>>> {
+        let mut stack: Vec<Open<'a>> = Vec::new();
+        loop {
+            let token = self.peek();
+            let mut completed = match token.kind() {
+                LeftSquareBracket | LeftCurlyBracket => {
+                    self.take();
+                    let keep = self.keep.at(start);
+                    let container = if token.kind() == LeftSquareBracket {
+                        Container::Array(Vec::new())
+                    } else {
+                        let mut tree = Tables::default();
+                        let root = tree.allocate(TableKind::Explicit, keep, start);
+                        Container::Inline {
+                            tree,
+                            root,
+                            path: Vec::new(),
+                        }
+                    };
+                    stack.push(Open {
+                        container,
+                        keep,
+                        start,
+                    });
+                    None
+                }
+                _ => Some(self.scalar(self.keep.at(start))),
+            };
 
-    fn value(&mut self, member_start: usize, depth: usize) -> Result<Option<Value<'a>>> {
-        if depth > MAX_DEPTH {
-            return Err(TOO_DEEP.into());
-        }
-        let Some(event) = self
-            .events
-            .next_if(|e| matches!(e.kind(), Scalar | ArrayOpen | InlineTableOpen))
-        else {
-            return Ok(None);
-        };
-        let keep = self.keep.at(member_start);
-        match event.kind() {
-            Scalar if keep => Ok(Some(self.scalar(event))),
-            Scalar => Ok(None),
-            ArrayOpen => {
-                let mut values = Vec::new();
-                while let Some(item) = self.events.peek()
-                    && matches!(item.kind(), Scalar | ArrayOpen | InlineTableOpen)
-                {
-                    let start = item.span().start();
-                    if let Some(value) = self.value(start, depth + 1)? {
-                        values.push(value);
+            loop {
+                if let Some(value) = completed.take() {
+                    let Some(parent) = stack.last_mut() else {
+                        return Ok(value);
+                    };
+                    match &mut parent.container {
+                        Container::Array(items) => items.extend(value),
+                        Container::Inline { tree, root, path } => {
+                            tree.assign(*root, path, value)?
+                        }
                     }
                 }
-                let closed = self.take_if(ArrayClose);
-                Ok((!values.is_empty() || keep && closed).then_some(Value::Array(values)))
-            }
-            InlineTableOpen => {
-                let mut table = Table::default();
-                while self.at(SimpleKey) {
-                    let Some((path, value)) = self.pair(depth)? else {
-                        break;
-                    };
-                    table.assign(path, value)?;
+                self.trivia();
+                if self.eat(Comma) {
+                    self.trivia();
                 }
-                let closed = self.take_if(InlineTableClose);
-                let fields = table.finish();
-                Ok((!fields.is_empty() || keep && closed).then_some(Value::Object(fields)))
+                let parent = stack.last_mut().expect("open collection");
+                let peek = self.peek();
+                if matches!(peek.kind(), RightSquareBracket | RightCurlyBracket) {
+                    self.take();
+                    let Open {
+                        container,
+                        keep,
+                        start,
+                    } = stack.pop().expect("open collection");
+                    completed = Some(match container {
+                        Container::Array(items) if keep || !items.is_empty() => {
+                            Some(Projection::array(items, start)?)
+                        }
+                        Container::Array(_) => None,
+                        Container::Inline { mut tree, root, .. } => tree.finish(root)?,
+                    });
+                    continue;
+                }
+
+                start = peek.span().start();
+                if let Container::Inline { path, .. } = &mut parent.container {
+                    self.key(path);
+                    self.take(); // equals
+                    self.trivia();
+                }
+                break;
             }
-            _ => unreachable!("peeked value"),
         }
     }
 
-    fn scalar(&self, event: Event) -> Value<'a> {
+    fn scalar(&mut self, keep: bool) -> Option<Projection<'a>> {
+        let first = self.take();
+        let mut end = first.span().end();
+        if matches!(first.kind(), Atom | Dot) {
+            loop {
+                match self.peek().kind() {
+                    Atom | Dot => end = self.take().span().end(),
+                    Whitespace => {
+                        self.take();
+                        if self.peek().kind() != Atom {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+        if !keep {
+            return None;
+        }
+        let event = Event::new_unchecked(
+            EventKind::Scalar,
+            first.kind().encoding(),
+            Span::new_unchecked(first.span().start(), end),
+        );
         let raw = self.source.get(event).expect("scalar in source");
         let mut text = Cow::Borrowed("");
         let kind = if matches!(
@@ -187,122 +252,296 @@ impl<'a> Replay<'a, '_> {
         } else {
             raw.decode_scalar(&mut text, &mut ())
         };
-        match kind {
+        let value = match kind {
             ScalarKind::String => Value::String(text),
             ScalarKind::Boolean(value) => Value::Bool(value),
             ScalarKind::DateTime => Value::Date(raw.as_str()),
             ScalarKind::Float => Value::Number(Number::TomlFloat(raw.as_str())),
             ScalarKind::Integer(radix) => Value::Number(Number::TomlInt(raw.as_str(), radix)),
-        }
+        };
+        Some(Projection { value, height: 0 })
     }
 }
 
+/// A flat arena avoids recursive walks or drop on an omitted deep table
+/// path. Indices of retired arrays-of-tables entries are free to reuse.
 #[derive(Default)]
+struct Tables<'a> {
+    nodes: Vec<Option<Table<'a>>>,
+    free: Vec<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TableKind {
+    Implicit,
+    Explicit,
+    Dotted,
+}
+
 struct Table<'a> {
-    explicit: bool,
-    fields: Vec<(String, Slot<'a>)>,
-    index: HashMap<String, usize>,
+    kind: TableKind,
+    keep: bool,
+    start: usize,
+    fields: Vec<(Cow<'a, str>, Slot<'a>)>,
+    index: HashMap<Cow<'a, str>, usize>,
 }
 
 enum Slot<'a> {
-    Missing,
-    Leaf(Option<Value<'a>>),
-    Table(Box<Table<'a>>),
-    ArrayTables(Vec<Table<'a>>),
+    Vacant,
+    Value(Option<Projection<'a>>),
+    Table(usize),
+    Array {
+        active: usize,
+        kept: Vec<Projection<'a>>,
+    },
 }
 
-impl<'a> Table<'a> {
-    fn slot(&mut self, key: &str) -> &mut Slot<'a> {
-        let index = if let Some(&index) = self.index.get(key) {
+struct Projection<'a> {
+    value: Value<'a>,
+    height: usize,
+}
+
+impl<'a> Projection<'a> {
+    fn array(items: Vec<Self>, start: usize) -> Result<Self> {
+        let height = 1 + items.iter().map(|item| item.height).max().unwrap_or(0);
+        if height > MAX_DEPTH {
+            return Err(error(start, TOO_DEEP));
+        }
+        Ok(Self {
+            value: Value::Array(items.into_iter().map(|item| item.value).collect()),
+            height,
+        })
+    }
+}
+
+impl<'a> Tables<'a> {
+    fn allocate(&mut self, kind: TableKind, keep: bool, start: usize) -> usize {
+        let table = Table {
+            kind,
+            keep,
+            start,
+            fields: Vec::new(),
+            index: HashMap::new(),
+        };
+        if let Some(index) = self.free.pop() {
+            self.nodes[index] = Some(table);
             index
         } else {
-            let index = self.fields.len();
-            self.fields.push((key.into(), Slot::Missing));
-            self.index.insert(key.into(), index);
+            let index = self.nodes.len();
+            self.nodes.push(Some(table));
             index
-        };
-        &mut self.fields[index].1
+        }
     }
 
-    fn section(
+    fn table(&mut self, id: usize) -> &mut Table<'a> {
+        self.nodes[id].as_mut().expect("active table")
+    }
+
+    fn index(&mut self, id: usize, key: Cow<'a, str>) -> usize {
+        let table = self.table(id);
+        if let Some(&index) = table.index.get(key.as_ref()) {
+            return index;
+        }
+        let index = table.fields.len();
+        table.index.insert(key.clone(), index);
+        table.fields.push((key, Slot::Vacant));
+        index
+    }
+
+    fn header(
         &mut self,
-        path: &[String],
+        root: usize,
+        path: &mut Path<'a>,
         array: bool,
-        depth: usize,
-    ) -> Result<(&mut Self, usize)> {
-        let Some((key, rest)) = path.split_first() else {
-            return Ok((self, depth));
-        };
-        if depth >= MAX_DEPTH {
-            return Err(TOO_DEEP.into());
+        keep: bool,
+        start: usize,
+    ) -> Result<usize> {
+        let (last, _) = path.pop().expect("header has a path");
+        let mut id = root;
+        for (key, offset) in path.drain(..) {
+            id = self.parent(id, key, offset, false)?;
         }
-        let slot = self.slot(key);
-        if array && rest.is_empty() {
-            if matches!(slot, Slot::Missing) {
-                *slot = Slot::ArrayTables(Vec::new());
-            }
-            let Slot::ArrayTables(items) = slot else {
-                return Err(conflict(key));
+        let index = self.index(id, last);
+        if array {
+            let slot = &mut self.table(id).fields[index].1;
+            let kept = match std::mem::replace(slot, Slot::Vacant) {
+                Slot::Vacant => Vec::new(),
+                Slot::Array { active, mut kept } => {
+                    kept.extend(self.finish(active)?);
+                    kept
+                }
+                _ => return Err(self.conflict(id, index, start)),
             };
-            if depth + 2 > MAX_DEPTH {
-                return Err(TOO_DEEP.into());
+            let active = self.allocate(TableKind::Explicit, keep, start);
+            self.table(id).fields[index].1 = Slot::Array { active, kept };
+            return Ok(active);
+        }
+        match self.table(id).fields[index].1 {
+            Slot::Vacant => {
+                let child = self.allocate(TableKind::Explicit, keep, start);
+                self.table(id).fields[index].1 = Slot::Table(child);
+                Ok(child)
             }
-            items.push(Table::default());
-            return Ok((items.last_mut().expect("pushed item"), depth + 2));
-        }
-        if matches!(slot, Slot::Missing) {
-            *slot = Slot::Table(Box::default());
-        }
-        match slot {
-            Slot::Table(table) => table.section(rest, array, depth + 1),
-            Slot::ArrayTables(items) if !rest.is_empty() && depth + 2 <= MAX_DEPTH => items
-                .last_mut()
-                .expect("nonempty array of tables")
-                .section(rest, array, depth + 2),
-            _ => Err(conflict(key)),
+            Slot::Table(child) => {
+                let table = self.table(child);
+                if table.kind != TableKind::Implicit {
+                    return Err(self.conflict(id, index, start));
+                }
+                table.kind = TableKind::Explicit;
+                table.keep |= keep;
+                Ok(child)
+            }
+            _ => Err(self.conflict(id, index, start)),
         }
     }
 
-    fn assign(&mut self, mut path: Vec<String>, value: Option<Value<'a>>) -> Result<()> {
-        let key = path.pop().expect("pair has a key");
-        let (table, _) = self.section(&path, false, 0)?;
-        let slot = table.slot(&key);
-        if !matches!(slot, Slot::Missing) {
-            return Err(conflict(&key));
+    fn parent(
+        &mut self,
+        id: usize,
+        key: Cow<'a, str>,
+        offset: usize,
+        dotted: bool,
+    ) -> Result<usize> {
+        let index = self.index(id, key);
+        match self.table(id).fields[index].1 {
+            Slot::Vacant => {
+                let kind = if dotted {
+                    TableKind::Dotted
+                } else {
+                    TableKind::Implicit
+                };
+                let child = self.allocate(kind, false, offset);
+                self.table(id).fields[index].1 = Slot::Table(child);
+                Ok(child)
+            }
+            Slot::Table(child) => {
+                let table = self.table(child);
+                if dotted {
+                    if table.kind == TableKind::Explicit {
+                        return Err(self.conflict(id, index, offset));
+                    }
+                    table.kind = TableKind::Dotted;
+                }
+                Ok(child)
+            }
+            Slot::Array { active, .. } if !dotted => Ok(active),
+            _ => Err(self.conflict(id, index, offset)),
         }
-        *slot = Slot::Leaf(value);
+    }
+
+    fn assign(
+        &mut self,
+        mut id: usize,
+        path: &mut Path<'a>,
+        value: Option<Projection<'a>>,
+    ) -> Result<()> {
+        let (last, offset) = path.pop().expect("pair has a key");
+        for (key, offset) in path.drain(..) {
+            id = self.parent(id, key, offset, true)?;
+        }
+        let index = self.index(id, last);
+        let slot = &mut self.table(id).fields[index].1;
+        if !matches!(slot, Slot::Vacant) {
+            return Err(self.conflict(id, index, offset));
+        }
+        *slot = Slot::Value(value);
         Ok(())
     }
 
-    fn finish(self) -> Fields<'a> {
-        self.fields
-            .into_iter()
-            .filter_map(|(key, slot)| {
-                let value = match slot {
-                    Slot::Missing => return None,
-                    Slot::Leaf(value) => value?,
-                    Slot::Table(table) => table.into_value()?,
-                    Slot::ArrayTables(items) => {
-                        let array: Vec<_> =
-                            items.into_iter().filter_map(Table::into_value).collect();
-                        if array.is_empty() {
-                            return None;
-                        }
-                        Value::Array(array)
-                    }
-                };
-                Some((key, value))
-            })
-            .collect()
+    fn conflict(&mut self, id: usize, index: usize, offset: usize) -> Error {
+        let key = &self.table(id).fields[index].0;
+        error(
+            offset,
+            format!("invalid TOML: duplicate or conflicting definition of {key:?}"),
+        )
     }
 
-    fn into_value(self) -> Option<Value<'a>> {
-        let explicit = self.explicit;
-        let fields = self.finish();
-        (explicit || !fields.is_empty()).then_some(Value::Object(fields))
+    /// Iterative postorder over semantic tables. Only construct a Value
+    /// when a table or one of its descendants survives the projection.
+    fn finish(&mut self, root: usize) -> Result<Option<Projection<'a>>> {
+        let table = self.table(root);
+        if !table.keep
+            && table
+                .fields
+                .iter()
+                .all(|(_, slot)| matches!(slot, Slot::Value(None)))
+        {
+            self.nodes[root] = None;
+            self.free.push(root);
+            return Ok(None);
+        }
+        let mut stack = vec![self.take(root, None)];
+        loop {
+            let frame = stack.last_mut().expect("open table");
+            if let Some((key, slot)) = frame.fields.next() {
+                match slot {
+                    Slot::Vacant => unreachable!("initialized table slot"),
+                    Slot::Value(value) => frame.push(key, value),
+                    Slot::Table(child) => stack.push(self.take(child, Some((key, None)))),
+                    Slot::Array { active, kept } => {
+                        stack.push(self.take(active, Some((key, Some(kept)))))
+                    }
+                }
+                continue;
+            }
+
+            let frame = stack.pop().expect("open table");
+            let mut result = if frame.keep || !frame.result.is_empty() {
+                if frame.height >= MAX_DEPTH {
+                    return Err(error(frame.start, TOO_DEEP));
+                }
+                Some(Projection {
+                    value: Value::Object(frame.result),
+                    height: frame.height + 1,
+                })
+            } else {
+                None
+            };
+            let Some((key, array)) = frame.attach else {
+                return Ok(result);
+            };
+            if let Some(mut array) = array {
+                array.extend(result);
+                result = if array.is_empty() {
+                    None
+                } else {
+                    Some(Projection::array(array, frame.start)?)
+                };
+            }
+            stack.last_mut().expect("parent table").push(key, result);
+        }
+    }
+
+    fn take(&mut self, id: usize, attach: Option<Attach<'a>>) -> Build<'a> {
+        let table = self.nodes[id].take().expect("active table");
+        self.free.push(id);
+        Build {
+            attach,
+            start: table.start,
+            keep: table.keep,
+            fields: table.fields.into_iter(),
+            result: Vec::new(),
+            height: 0,
+        }
     }
 }
 
-fn conflict(key: &str) -> String {
-    format!("cannot convert TOML input: conflicting key {key:?}")
+type Attach<'a> = (Cow<'a, str>, Option<Vec<Projection<'a>>>);
+
+struct Build<'a> {
+    attach: Option<Attach<'a>>,
+    start: usize,
+    keep: bool,
+    fields: std::vec::IntoIter<(Cow<'a, str>, Slot<'a>)>,
+    result: super::Fields<'a>,
+    height: usize,
+}
+
+impl<'a> Build<'a> {
+    fn push(&mut self, key: Cow<'a, str>, value: Option<Projection<'a>>) {
+        if let Some(value) = value {
+            self.height = self.height.max(value.height);
+            self.result.push((key.into_owned(), value.value));
+        }
+    }
 }
