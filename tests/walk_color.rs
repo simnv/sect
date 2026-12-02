@@ -231,6 +231,35 @@ fn recursive_globs_include_and_exclude() {
 }
 
 #[test]
+fn globs_do_not_bring_back_hidden_or_ignored_files() {
+    // Final review M8: a positive glob was a walker override, which wins
+    // over the hidden and ignore rules.
+    let t = Tree::new("glob-hidden");
+    t.file(".gitignore", b"ignored.yml\n");
+    t.file("a.yml", b"v: Hit\n");
+    t.file(".hidden.yml", b"v: Hit\n");
+    t.file("ignored.yml", b"v: Hit\n");
+    t.file(".dir/b.yml", b"v: Hit\n");
+    for format in [None, Some("text"), Some("yaml")] {
+        let mut args = vec!["-r", "-l", "-g", "*.yml"];
+        if let Some(f) = format {
+            args.extend(["-f", f]);
+        }
+        args.push("Hit");
+        let out = run_sect(&args, Some(t.path()), &[("NO_COLOR", Some("1"))]);
+        check(&out, b"a.yml\n", 0);
+    }
+    // An exclude glob still prunes a directory.
+    t.file("sub/c.yml", b"v: Hit\n");
+    let out = run_sect(
+        &["-r", "-l", "-g", "*.yml", "-g", "!sub/", "Hit"],
+        Some(t.path()),
+        &[("NO_COLOR", Some("1"))],
+    );
+    check(&out, b"a.yml\n", 0);
+}
+
+#[test]
 fn recursive_single_file_dir_still_prints_headers_unless_no_filename() {
     let t = Tree::new("single-dir-file");
     t.file("only.cfg", b"router bgp 1\n neighbor 1.1.1.1\n");
