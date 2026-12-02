@@ -130,11 +130,41 @@ pub(crate) fn escape_controls(text: &[u8], keep_lf: bool) -> Cow<'_, [u8]> {
     }
 }
 
-pub(crate) fn escape_diagnostic_value(value: &str) -> Cow<'_, str> {
-    match escape_controls(value.as_bytes(), false) {
-        Cow::Borrowed(_) => Cow::Borrowed(value),
-        Cow::Owned(bytes) => Cow::Owned(String::from_utf8(bytes).expect("escaped UTF-8")),
+/// The most bytes of a user value that a diagnostic shows (audit I-1).
+const DIAGNOSTIC_VALUE_MAX: usize = 128;
+
+/// A user value for a diagnostic line. See [escape_diagnostic_bytes].
+pub(crate) fn escape_diagnostic_value(value: &str) -> String {
+    escape_diagnostic_bytes(value.as_bytes())
+}
+
+/// A user value for a diagnostic line (spec 9.1). Control characters, LF
+/// included, show as escapes as in [escape_controls]. A byte that is not
+/// part of a UTF-8 character shows as `\xff`. If the result is longer than
+/// 128 bytes, it stops at the last full character or escape that fits in
+/// 128 bytes and gets `...`.
+pub(crate) fn escape_diagnostic_bytes(value: &[u8]) -> String {
+    let mut out = String::new();
+    let mut piece = String::new();
+    for chunk in value.utf8_chunks() {
+        let valid = chunk.valid().chars().map(|ch| (Some(ch), 0));
+        let invalid = chunk.invalid().iter().map(|&b| (None, b));
+        for (ch, byte) in valid.chain(invalid) {
+            piece.clear();
+            match ch {
+                Some(ch) if !ch.is_control() => piece.push(ch),
+                Some(ch) if ch.is_ascii() => piece.push_str(&format!("\\x{:02x}", ch as u32)),
+                Some(ch) => piece.push_str(&format!("\\u{{{:x}}}", ch as u32)),
+                None => piece.push_str(&format!("\\x{byte:02x}")),
+            }
+            if out.len() + piece.len() > DIAGNOSTIC_VALUE_MAX {
+                out.push_str("...");
+                return out;
+            }
+            out.push_str(&piece);
+        }
     }
+    out
 }
 
 /// Runs the filter. Returns the exit code.
@@ -198,7 +228,7 @@ fn execute(cfg: &Config) -> u8 {
         && !matches!(cfg.output_encoding, Some(cli::OutputEncoding::Named(e)) if !e.is_ascii_compatible());
     let use_syntax = allows_color && cfg.highlight.enabled(cfg.color, interactive);
     let use_color = allows_color && (use_syntax || color::enabled(cfg.color, interactive));
-    let theme = || highlight::theme_for_run(cfg.theme.as_deref(), cfg.color_depth, interactive);
+    let theme = || highlight::theme_for_run(cfg.theme.as_deref(), cfg.color_depth);
     let (highlight, highlight_skip_blank) = if use_color {
         if !cfg.invert && section.is_some() {
             (section.clone(), true)

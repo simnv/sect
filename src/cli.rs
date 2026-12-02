@@ -198,8 +198,9 @@ Options:
       --syntax NAME      Set the syntax for colors only
       --list-syntaxes    Print syntax names, families and aliases
       --theme NAME       Theme of syntax colors (also SECT_THEME). A family
-                         name (sect, solarized, gruvbox) selects its dark or
-                         light variant from the terminal background
+                         name (sect, solarized, gruvbox) selects its light
+                         variant if COLORFGBG names a light background, else
+                         its dark variant
       --list-themes      Print theme names, families and backgrounds
       --color-depth N    Colors of the terminal: 24 (bit), 256 or 16
                          (default from COLORTERM and TERM)
