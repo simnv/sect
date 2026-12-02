@@ -1,9 +1,9 @@
 # 08: Output conversion (`-o`)
 
-Status: needs-triage
+Status: ready-for-agent
 Milestone: M4
 Blocked by: 05, 06, 07
-Owner: Opus high
+Owner: Codex sol high fast
 
 ## Goal
 
