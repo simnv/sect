@@ -88,6 +88,9 @@ fn no_control(bytes: &[u8]) {
     );
 }
 
+// Windows does not permit control characters in file names, so the input
+// files of this test cannot exist there.
+#[cfg(unix)]
 #[test]
 fn file_names_show_controls_as_escapes() {
     // Reports 14 (astra M4, neon M-2 item 2): a file name reaches headers,
