@@ -138,9 +138,9 @@ impl Marker {
 }
 
 macro_rules! registry {
-    ($($family:ident),+ $(,)?) => {
+    ($($family:ident),+; $($extra:path),+ $(,)?) => {
         $(mod $family;)+
-        const FAMILIES: &[&Family] = &[$(&$family::FAMILY),+];
+        const FAMILIES: &[&Family] = &[$(&$family::FAMILY),+, $(&$extra),+];
     };
 }
 
@@ -155,7 +155,9 @@ registry! {
     sros,
     markdown,
     text,
-    structured,
+    structured;
+    structured::YAML,
+    structured::TOML,
 }
 
 /// Print one row for each canonical syntax name.

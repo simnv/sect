@@ -31,7 +31,7 @@ use crate::highlight::{self, Syntax as ColorSyntax};
 use memchr::memrchr;
 
 use crate::cli::{Config, Format, OutputFormat};
-use crate::detect::{self, Kind, SNIFF_LEN, Sniff};
+use crate::detect::{self, Kind, SNIFF_LEN, Sniff, Sniffer};
 use crate::emit::{Emitter, LineCursor, Syntax};
 use crate::format::{FormatError, Query, Scope, Selection};
 use crate::lines::{content, line_end};
@@ -253,6 +253,10 @@ impl<'c> Structured<'c> {
         source: &mut Fused<R>,
         prefix: &mut Vec<u8>,
     ) -> io::Result<Option<Kind>> {
+        let mut sniff = Sniffer::default();
+        let mut decoder = None;
+        let mut decoded_raw = 0;
+        let mut chunk = [0; SNIFF_LEN];
         loop {
             let full = prefix.len() >= SNIFF_LEN;
             if !(bom_open(prefix) && !source.eof && !full) {
@@ -260,12 +264,22 @@ impl<'c> Structured<'c> {
                 let window: &[u8] = match encoding {
                     None => &prefix[skip..],
                     Some(e) => {
-                        let mut decoder = e.new_decoder_without_bom_handling();
-                        decode_into(&mut decoder, &prefix[skip..], &mut self.window, source.eof);
+                        let decoder = decoder.get_or_insert_with(|| {
+                            decoded_raw = skip;
+                            self.window.clear();
+                            e.new_decoder_without_bom_handling()
+                        });
+                        decode_append(
+                            decoder,
+                            &prefix[decoded_raw..],
+                            &mut self.window,
+                            source.eof,
+                        );
+                        decoded_raw = prefix.len();
                         self.window.as_bytes()
                     }
                 };
-                match detect::sniff(window, source.eof, full) {
+                match sniff.sniff(window, source.eof, full) {
                     // -w: one JSON value on one line is a JSON Lines stream
                     // of one record, and an empty input is a stream of no
                     // record (spec section 7).
@@ -287,7 +301,13 @@ impl<'c> Structured<'c> {
                     Sniff::More => {}
                 }
             }
-            read_some(source, prefix, SNIFF_LEN)?;
+            let got = loop {
+                match source.read(&mut chunk[..SNIFF_LEN - prefix.len()]) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    other => break other?,
+                }
+            };
+            prefix.extend_from_slice(&chunk[..got]);
         }
     }
 
@@ -1158,6 +1178,10 @@ fn xml_declared(doc: &[u8]) -> Result<Option<&'static Encoding>, String> {
 /// Decodes `src` into `out` (cleared first).
 fn decode_into(decoder: &mut Decoder, src: &[u8], out: &mut String, last: bool) {
     out.clear();
+    decode_append(decoder, src, out, last);
+}
+
+fn decode_append(decoder: &mut Decoder, src: &[u8], out: &mut String, last: bool) {
     let need = decoder
         .max_utf8_buffer_length(src.len())
         .unwrap_or(src.len() * 3 + 16);

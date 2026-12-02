@@ -61,8 +61,14 @@ For each input, in this order:
 1. `--syntax NAME`.
 2. Structured mode: the syntax of the detected or given format.
 3. The extension: `.md`, `.markdown` give Markdown. Other extensions go to step 4.
-4. A score over the first 64 KiB: count the markers of each family. The family with the highest score above a threshold wins, and the variant markers then select the variant (else the family default: `ios`, `vrp`). Examples of markers: IOS-like `!` lines, `hostname`, `interface GigabitEthernet`, a `Router#` prompt; NX-OS `feature `; IOS-XR `RP/0/`; EOS `! device:`; VRP `#` lines, `sysname`, `undo `; Junos `{`/`}` blocks or `set ` lines; RouterOS `/ip `; FortiOS `config `/`edit `/`next`/`end`; SR OS `configure`, `exit all`. A Markdown score (ATX headings, fences, list markers) competes in the same step.
+4. Score the first 64 KiB. Count each marker at most twice. The sample must have at least two non-blank lines. The highest family score wins if it has at least four points and no other family has that score. Variant markers then select a variant. If none wins, use the family default (for example `ios` or `vrp`).
 5. Else plain text.
+
+Markdown, YAML, and TOML compete with the network syntaxes in step 4:
+
+- Markdown gives four points each for an ATX heading with text, a code fence, or a line with an inline link or emphasis. List marks alone give no points.
+- YAML gives two points for a mapping line, including a key after a sequence mark. Exclude lines with two spaces or a tab immediately after the colon. Add two points for a sequence mapping line and two for an empty, comment-only, or block-scalar value.
+- TOML gives one point for a `[table]` or `[[array]]` header with a bare key path. An array header adds one point. A bare key assignment gives three points if the key is dotted or the value starts with a quote or `[`. Plain INI assignments give no points. INI with TOML-like syntax can get TOML colors. Syntax detection does not select TOML mode.
 
 - Detection never waits for more input only to pick a syntax. It uses the bytes that are already read when the first line must be printed (a stdin stream does not stall).
 - Detection runs only when highlighting is on.

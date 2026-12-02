@@ -152,7 +152,21 @@ Default mode and `-v` in default mode use constant memory (plus pending blank li
 
 ## 6. Format detection
 
-Order: `-f`, then file extension (`.json`, `.jsonl`/`.ndjson`, `.yaml`/`.yml`, `.toml`, `.xml`), then a sniff of up to 16 KiB of the input. Only strong evidence selects a structured format (complete JSON value, XML declaration or root tag, a YAML document mark with mapping lines). In all other cases the format is `text`. `--begin` or `--until` with `-f auto` selects `text`; with an explicit structured format they are a usage error.
+Try `-f` first, then the file extension, then the content. The supported extensions are `.json`, `.jsonl`/`.ndjson`, `.yaml`/`.yml`, `.toml`, and `.xml`. The extensions `.md`, `.markdown`, `.mdx`, `.txt`, and `.log` select text without a content sniff. With `-f auto`, `--begin` and `--until` select text. With an explicit structured format, these options are a usage error.
+
+The sniff reads at most 16 KiB. It examines at most 16 KiB after input decoding. It uses these rules:
+
+- JSON and JSON Lines need complete JSON values as described in section 7.
+- XML needs a complete declaration or a plausible root start tag. Before the root tag, skip white space, complete XML comments, and complete processing instructions. A declaration gives evidence only before any comment or processing instruction. A comment or instruction alone gives no evidence. An HTML fragment that also meets the XML rules can select XML. If parsing fails, the usual text fallback applies.
+- For YAML, skip leading blank lines and lines that start with `#` after indentation. A `---` line can follow these lines or an initial `%YAML` directive. The next line that is not blank or a comment must be a mapping line, which can follow a sequence mark. The stream check in section 7 also applies. Markdown front matter followed by a heading or prose fails that check. Without a known text extension, it is ambiguous if the body itself looks like another YAML document.
+- For YAML without `---`, the first line with content must start in column zero and look like a mapping key, optionally after a sequence mark. Examine only LF or CRLF lines. A final line without a line break counts only at EOF. The YAML engine must report one document with one of these shapes:
+
+  - A block mapping with at least three scalar keys in column zero.
+  - A block sequence with at least one directly contained block mapping that has at least three scalar keys.
+
+  At least one value in the mapping or in a directly contained mapping item must contain a block mapping or block sequence. Reject indentation that contains a tab. Also reject two or more of the counted key lines if the colon and its value have two or more spaces or a tab between them. At the end of a cut window, an error at the end of the last complete line or an open quoted scalar does not disprove the prefix. This exception does not apply at EOF.
+
+Otherwise, use text. The sniff never selects TOML, because TOML and INI can have the same form.
 
 A format that is not implemented yet in the current milestone is processed as `text` in `auto` mode, and is a clear error with an explicit `-f`.
 

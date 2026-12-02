@@ -19,20 +19,29 @@ pub(super) const FAMILY: Family = Family {
     name: "Markdown",
     variants: &[Variant::new("markdown", &["md"])],
     markers: &[
-        Marker::new(|line| {
-            let count = line.iter().take_while(|&&b| b == b'#').count();
-            (1..=6).contains(&count) && matches!(line.get(count), Some(b' ' | b'\t'))
-        }, 3),
-        Marker::new(|line| line.starts_with(b"```") || line.starts_with(b"~~~"), 3),
-        Marker::new(|line| {
-            let digits = line.iter().take_while(|b| b.is_ascii_digit()).count();
-            line.starts_with(b"- ") || line.starts_with(b"* ") || line.starts_with(b"+ ")
-                || (1..=9).contains(&digits)
-                    && line.get(digits..).is_some_and(|tail| tail.starts_with(b". ") || tail.starts_with(b") "))
-        }, 2),
+        Marker::new(|line| atx(line, 0).is_some_and(|end| end < line.len()), 4),
+        Marker::new(|line| fence_open(line, 0).is_some(), 4),
+        Marker::new(inline_evidence, 4),
     ],
     make: |_| Box::new(Markdown::new(0)),
 };
+
+fn inline_evidence(line: &[u8]) -> bool {
+    let link = line.contains(&b'[') && memmem::find(line, b"](").is_some();
+    let has_pair = |byte| memchr(byte, line).is_some_and(|i| line[i + 1..].contains(&byte));
+    let emphasis = has_pair(b'*') || has_pair(b'_');
+    if !link && !emphasis {
+        return false;
+    }
+    let mut paint = vec![None; line.len()];
+    inline::Inline::default().scan(
+        line,
+        0,
+        inline::Options { emphasis, pipes: false },
+        &mut paint,
+    );
+    paint.iter().any(|class| matches!(class, Some(Class::Link | Class::Strong | Class::Emphasis)))
+}
 
 /// The maximum depth of Markdown fences inside Markdown fences. A deeper
 /// fence gets the `code` class, so that the work for each line has a limit.
