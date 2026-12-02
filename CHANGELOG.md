@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## 0.2.1 (2026-12-03)
 
 - Detect YAML from pipes without a `---` mark when the input has enough block structure. This includes `kubectl get -o yaml` output.
 - Accept leading comments before a YAML document mark and leading XML comments or processing instructions before an XML root tag.
