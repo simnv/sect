@@ -1,0 +1,152 @@
+Rulings after the YAML integration reviews (spec 7): item marks, -v after a mark, the sniff after each ---.
+=== a one-line member after a dash gets spaces up to its column
+--- args
+-f
+yaml
+cloud
+--- input
+- name: Include cloud provisioning playbook
+  import_playbook: cloud.yml
+- name: Configure
+  hosts: all
+--- expected
+  name: Include cloud provisioning playbook
+  import_playbook: cloud.yml
+=== with -n the spaces come after the number
+--- args
+-f
+yaml
+-n
+cloud
+--- input
+- name: Include cloud provisioning playbook
+  import_playbook: cloud.yml
+- name: Configure
+  hosts: all
+--- expected
+1:  name: Include cloud provisioning playbook
+2:  import_playbook: cloud.yml
+=== a member after a question mark
+--- args
+-f
+yaml
+^a$
+--- input
+? a: 1
+: v
+--- expected
+  a: 1
+=== two dashes on one line
+--- args
+-f
+yaml
+^a$
+--- input
+- - a: 1
+    b: 2
+--- expected
+    a: 1
+=== a flow item after a dash has no padding
+--- args
+-f
+yaml
+^y$
+--- input
+- [x, y]
+--- expected
+y
+=== -v after a dash removes the blanks, the mark stays
+--- args
+-f
+yaml
+-v
+containerPort
+--- input
+ports:
+- containerPort: 53
+  name: dns
+--- expected
+ports:
+-
+  name: dns
+=== -v of the only key of an item leaves the mark
+--- args
+-f
+yaml
+-v
+^a$
+--- input
+- a: 1
+- b: 2
+--- expected
+-
+- b: 2
+=== -v keeps the blank before a comment
+--- args
+-f
+yaml
+-v
+^k$
+--- input
+- k: 1 # c
+  j: 2
+--- expected
+-  # c
+  j: 2
+=== -v of a multi-line member after a dash
+--- args
+-f
+yaml
+-v
+^a$
+--- input
+- a:
+    x: 1
+  b: 2
+--- expected
+-
+  b: 2
+=== Markdown front matter is text: the body after the second marker
+--- args
+Heading
+--- input
+---
+title: My post
+---
+# Heading
+
+Some paragraph text here.
+--- expected
+# Heading
+=== a stream with evidence after each marker is YAML
+--- args
+-c
+^b$
+--- input
+---
+a: 1
+---
+- b: 2
+--- # third
+c: 3
+--- expected
+1
+=== a marker with content after it is not evidence
+--- args
+-e
+---
+--- input
+--- {
+a: v
+}
+--- expected
+--- {
+=== a doubled quote in a key is evidence
+--- args
+-k
+t$
+--- input
+---
+'don''t': yes
+--- expected
+'don''t': yes

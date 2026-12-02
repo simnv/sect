@@ -115,6 +115,25 @@ fn reference(input: &str) -> Result<Vec<Scalar>, usize> {
     Ok(out)
 }
 
+/// The engine and the reference agree. Spec 7: a block scalar whose last
+/// line has no line break has no final LF in the text; saphyr-parser adds
+/// one (as libyaml does), so that LF of the last scalar is not compared.
+fn same(input: &str, a: &[Scalar], b: &[Scalar]) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Some((la, ra)), Some((lb, rb))) = (a.split_last(), b.split_last()) else {
+        return false;
+    };
+    ra == rb
+        && !input.ends_with(['\n', '\r'])
+        && la.key == lb.key
+        && la.start == lb.start
+        && la.start != EMPTY
+        && matches!(input.as_bytes().get(la.start), Some(b'|' | b'>'))
+        && lb.text.strip_suffix('\n') == Some(la.text.as_str())
+}
+
 /// The reference spans of a node start at its anchor or tag; the engine
 /// reports the span of the scalar token.
 fn skip_properties(s: &[u8], mut i: usize) -> usize {
@@ -141,7 +160,7 @@ fn skip_properties(s: &[u8], mut i: usize) -> usize {
 /// difference.
 fn compare(input: &str) -> Option<String> {
     match (engine(input), reference(input)) {
-        (Ok(a), Ok(b)) if a == b => None,
+        (Ok(a), Ok(b)) if same(input, &a, &b) => None,
         (Ok(a), Ok(b)) => {
             let i = a
                 .iter()
@@ -945,7 +964,7 @@ fn damaged_documents() {
             match (engine(text), reference(text)) {
                 (Ok(a), Ok(b)) => {
                     both_ok += 1;
-                    if a != b {
+                    if !same(text, &a, &b) {
                         disagree.push(format!("round {round}: {:?}", text));
                     }
                 }

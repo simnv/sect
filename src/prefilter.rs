@@ -30,8 +30,9 @@
 //!   the same order, with nothing between two characters that the text has
 //!   side by side. So if each run of white space becomes one space and each
 //!   run of `'` one `'`, in the literals and in the document, a literal of
-//!   a scalar is in the changed document. The raw search covers literals
-//!   without white space and `'`.
+//!   a scalar is in the changed document. The end of input counts as
+//!   white space. The raw search covers literals without white space and
+//!   `'`.
 //!
 //! When the check cannot prove that no key or value can match, it says
 //! "may match" and the engine runs.
@@ -201,7 +202,10 @@ impl Prefilter {
             }
             out.drain(..out.len() - keep.min(out.len()));
         }
-        false
+        // The end of input is white space (spec 7): a text can end with a
+        // line break that the input does not have.
+        fold_yaml(b" ", out, &mut run);
+        found(out)
     }
 
     /// True if the lexical decoding of `doc` holds a literal. `doc` has no
@@ -564,6 +568,12 @@ mod tests {
         assert!(p.may_match(Kind::Yaml, b"k: \"\\x41\"\n", &mut s));
         assert!(p.may_match(Kind::Yaml, "k: x\u{85}y\n".as_bytes(), &mut s));
         assert!(!p.may_match(Kind::Yaml, b"k: b\n", &mut s));
+        // The end of input is white space (review: a block scalar at the
+        // end of input with no line break).
+        let p = plain(&["a\n"]).unwrap();
+        assert!(p.may_match(Kind::Yaml, b"k: |\n  a", &mut s));
+        assert!(p.may_match(Kind::Yaml, b"k: >+\n  a", &mut s));
+        assert!(!p.may_match(Kind::Yaml, b"k: |\n  b", &mut s));
         // A run across a piece boundary.
         let p = plain(&["x y"]).unwrap();
         let mut doc = b"k: ".to_vec();

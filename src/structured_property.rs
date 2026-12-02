@@ -314,6 +314,11 @@ fn yaml_doc(rng: &mut Rng) -> String {
     if rng.chance(20) {
         out = out.replace('\n', "\r\n");
     }
+    // Input with no line break at the end (review: a block scalar there).
+    if rng.chance(25) {
+        let trimmed = out.trim_end_matches(['\r', '\n']).len();
+        out.truncate(trimmed);
+    }
     out
 }
 
@@ -428,7 +433,7 @@ fn from_input(out: &[u8], input: &[u8], added_lf: bool) -> bool {
 fn prefilter_and_strict_keep_the_results() {
     const PATTERNS: &[&str] = &[
         "name", "port", "^a$", "b", "na", "é", "x\ny", "NAME", "a|port", "1", "true", "id", "a b",
-        "\u{fffd}", "ame$", "^p", "/", "A", "80",
+        "\u{fffd}", "ame$", "^p", "/", "A", "80", "port\n", "b\n",
     ];
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let mut checked = [0usize; 4];
@@ -660,9 +665,8 @@ fn yaml_spelled(rng: &mut Rng, text: &str, key: bool, escapes: bool) -> String {
             // A block scalar with an indentation indicator (so leading
             // spaces stay) and no final line break.
             if rng.chance(50) {
-                format!("|2-\n  {text}\n")
-                    .trim_end_matches('\n')
-                    .to_string()
+                let chomp = if rng.chance(50) { "-" } else { "" };
+                format!("|2{chomp}\n  {text}")
             } else {
                 let mut out = String::from(">2-\n  ");
                 for (i, &c) in chars.iter().enumerate() {
@@ -725,6 +729,10 @@ fn prefilter_matches_the_engine_on_spellings() {
                 }
                 if rng.chance(20) {
                     d = d.replace('\n', "\r\n");
+                }
+                if rng.chance(25) {
+                    let trimmed = d.trim_end_matches(['\r', '\n']).len();
+                    d.truncate(trimmed);
                 }
                 d
             }
@@ -836,4 +844,41 @@ fn prefilter_matches_the_engine_on_spellings() {
         let strict = run(&cfg, numbers, doc.as_bytes(), true);
         assert_eq!(strict, reference, "--strict, {}", context());
     }
+}
+
+/// Review: a block scalar at the end of input with no line break. For each
+/// style, chomping, indentation indicator and ending, the default run and
+/// the --strict run equal a run with no prefilter at all.
+#[test]
+fn block_scalars_at_the_end_of_input() {
+    let mut checked = 0;
+    for style in ["|", ">"] {
+        for chomp in ["", "-", "+"] {
+            for indicator in ["", "2"] {
+                for body in ["  a", "  a\n  b", "  b\n\n  a", "  a\n   c"] {
+                    for ending in ["", "\n", "\r\n", "\n\n"] {
+                        for prefix in ["k: ", "- ", "--- "] {
+                            let doc = format!("{prefix}{style}{indicator}{chomp}\n{body}{ending}");
+                            for pattern in ["a\n", "a\n\n", "^a$", "b\na", "b a", "a\n  c"] {
+                                let mut cfg = Config {
+                                    patterns: vec![pattern.to_string()],
+                                    format: Format::Yaml,
+                                    ..Config::default()
+                                };
+                                let reference = run(&cfg, false, doc.as_bytes(), false);
+                                assert!(!reference.failed, "{doc:?}: {:?}", reference.messages);
+                                let fast = run(&cfg, false, doc.as_bytes(), true);
+                                assert_eq!(fast, reference, "{doc:?} {pattern:?}");
+                                cfg.strict = true;
+                                let strict = run(&cfg, false, doc.as_bytes(), true);
+                                assert_eq!(strict, reference, "--strict {doc:?} {pattern:?}");
+                                checked += usize::from(reference.selected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked > 100, "{checked}");
 }
