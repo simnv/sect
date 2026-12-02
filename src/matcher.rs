@@ -64,6 +64,8 @@ enum Scan {
     /// before CR) and a test of each candidate line. `None` if the pattern
     /// has no `$`: then `re` is exact on all buffers.
     Lines(Option<Box<meta::Regex>>),
+    /// Also admits a byte prefix test for column-zero text sections.
+    Prefix(Box<[u8]>),
     /// No scan (values): test each line.
     Never,
 }
@@ -147,7 +149,9 @@ impl Matcher {
             Hir::alternation(alternatives.collect())
         };
         let hir = lines(false);
-        let scan = if hir.properties().look_set().contains(Look::EndLF) {
+        let scan = if let Some(prefix) = column_zero_prefix(&hir) {
+            Scan::Prefix(prefix.into())
+        } else if hir.properties().look_set().contains(Look::EndLF) {
             Scan::Lines(Some(Box::new(build(&lines(true))?)))
         } else {
             Scan::Lines(None)
@@ -165,6 +169,13 @@ impl Matcher {
         self.re.is_match(content)
     }
 
+    pub(crate) fn column_zero_prefix(&self) -> Option<&[u8]> {
+        match &self.scan {
+            Scan::Prefix(prefix) => Some(prefix),
+            _ => None,
+        }
+    }
+
     /// A search for matching lines in `hay`, which starts at a line start and
     /// ends at a line end (or at the end of the input). With `skip_blank`,
     /// blank lines never match (spec 4.2: section patterns).
@@ -172,7 +183,7 @@ impl Matcher {
         let (scan, confirm) = match &self.scan {
             Scan::Never => (None, false),
             Scan::Lines(Some(cr)) if memchr(b'\r', hay).is_some() => (Some(&**cr), true),
-            Scan::Lines(_) => (Some(&self.re), false),
+            Scan::Lines(_) | Scan::Prefix(_) => (Some(&self.re), false),
         };
         LineSearch {
             matcher: self,
@@ -189,6 +200,27 @@ impl Matcher {
     /// byte offsets.
     pub fn find_iter<'a>(&'a self, content: &'a [u8]) -> impl Iterator<Item = (usize, usize)> + 'a {
         self.re.find_iter(content).map(|m| (m.start(), m.end()))
+    }
+}
+
+/// On a line, this HIR is exactly a byte prefix test. A non-whitespace
+/// first byte proves column zero. Reject CR and LF so the test can use the
+/// raw line without mistaking any bytes of the line ending for content.
+fn column_zero_prefix(hir: &Hir) -> Option<&[u8]> {
+    let HirKind::Concat(parts) = hir.kind() else {
+        return None;
+    };
+    let [start, tail] = parts.as_slice() else {
+        return None;
+    };
+    match (start.kind(), tail.kind()) {
+        (HirKind::Look(Look::StartLF), HirKind::Literal(lit))
+            if !matches!(lit.0[0], b' ' | b'\t')
+                && memchr::memchr2(b'\r', b'\n', &lit.0).is_none() =>
+        {
+            Some(&lit.0)
+        }
+        _ => None,
     }
 }
 
@@ -259,7 +291,9 @@ impl LineSearch<'_> {
                 // An empty match after the last LF: that is not a line.
                 return None;
             }
-            let end = line_end(hay, m.start());
+            // Text regexes cannot consume LF. The match end is still on
+            // this line (at its LF if the match reaches the line ending).
+            let end = line_end(hay, m.end());
             let c = content(&hay[start..end]);
             let blank_ok = !(self.skip_blank && is_blank(c));
             // A match inside the content is a line match. A match that
@@ -349,6 +383,48 @@ mod tests {
         assert_eq!(starts(&m(r"\Ab"), hay, true), [3, 6]);
         assert_eq!(starts(&m(r"b\z"), hay, true), [0, 3, 6, 8]);
         assert_eq!(starts(&m(r"(?-m)^b$"), hay, true), [3, 6]);
+    }
+
+    #[test]
+    fn column_zero_prefix_agrees_with_bytes_regex() {
+        let positives = ["^interface", r"\Afoo", r"(?m)^λ", r"(?-u)^\xff", "^123"];
+        let negatives = [
+            "interface",
+            "^interface$",
+            "^interface.*",
+            "(?i)^interface",
+            "(?mR)^interface",
+            "^interface|end",
+            "^ interface",
+            r"^a\r",
+            r"^a\n",
+        ];
+        let hay: &[&[u8]] = &[
+            b"",
+            b"interface\r\n",
+            b" interface\n",
+            b"INTERFACE",
+            b"a\rinterface",
+            b"foobar",
+            "λ!".as_bytes(),
+            b"\xffsuffix\n",
+            b"123\xff\r",
+        ];
+        for p in positives {
+            let matcher = m(p);
+            let prefix = matcher.column_zero_prefix().expect(p);
+            let re = regex::bytes::Regex::new(p).unwrap();
+            for line in hay {
+                assert_eq!(
+                    line.starts_with(prefix),
+                    re.is_match(content(line)),
+                    "{p} {line:?}"
+                );
+            }
+        }
+        for p in negatives {
+            assert!(m(p).column_zero_prefix().is_none(), "{p}");
+        }
     }
 
     #[test]
