@@ -25,6 +25,7 @@ pub mod text;
 pub mod toml;
 pub mod walk;
 pub mod xml;
+pub mod yaml;
 
 use std::borrow::Cow;
 use std::ffi::OsStr;
