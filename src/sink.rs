@@ -150,6 +150,14 @@ impl<W: Write> Sink<W> {
         self.count != Some(Count::Sections)
     }
 
+    pub(crate) fn interactive(&self) -> bool {
+        self.flush_chunks
+    }
+
+    pub(crate) fn started_file_output(&self) -> bool {
+        !self.out.fresh
+    }
+
     /// True if `-c` counts output lines.
     #[inline]
     pub fn counts_lines(&self) -> bool {

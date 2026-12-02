@@ -26,6 +26,33 @@ pub fn select(input: &[u8], query: &Query<'_>) -> Selection {
     walker.selection
 }
 
+/// Reads one string for conversion, with the same surrogate policy as selection.
+pub(crate) fn conversion_string(
+    input: &[u8],
+    start: usize,
+    decode: bool,
+) -> Option<(usize, std::borrow::Cow<'_, str>)> {
+    use std::borrow::Cow;
+
+    let query = Query {
+        is_match: &|_| false,
+        keys: false,
+        values: false,
+        scope: Scope::Own,
+    };
+    let mut walker = Walker::new(input, &query);
+    walker.pos = start;
+    walker.string(decode).ok()?;
+    let value = if !decode {
+        Cow::Borrowed("")
+    } else if walker.decoded.is_empty() {
+        Cow::Borrowed(std::str::from_utf8(&input[start + 1..walker.pos - 1]).ok()?)
+    } else {
+        Cow::Owned(String::from_utf8(walker.decoded).ok()?)
+    };
+    Some((walker.pos, value))
+}
+
 #[derive(Debug)]
 struct SyntaxError {
     offset: usize,

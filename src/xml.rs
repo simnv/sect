@@ -209,7 +209,14 @@ impl Engine<'_, '_> {
             }
             self.validate_chars(value.as_bytes(), value_start)?;
             let decoded = if let Some(first) = memchr::memchr(b'&', value.as_bytes()) {
-                Cow::Owned(self.decode_references(value, first, value_start, true)?)
+                Cow::Owned(decode_references(
+                    value,
+                    first,
+                    value_start,
+                    true,
+                    self.version,
+                    self.doctype_seen,
+                )?)
             } else {
                 attribute
                     .normalized_value(self.version)
@@ -280,7 +287,14 @@ impl Engine<'_, '_> {
             .filter(|&at| raw.as_bytes()[at] == b'&')
             .or_else(|| memchr::memchr(b'&', raw.as_bytes()));
         let decoded = match ampersand {
-            Some(first) => Cow::Owned(self.decode_references(raw, first, start, false)?),
+            Some(first) => Cow::Owned(decode_references(
+                raw,
+                first,
+                start,
+                false,
+                self.version,
+                self.doctype_seen,
+            )?),
             None => BytesText::from_escaped(raw).xml_content(self.version),
         };
         if self.query.values {
@@ -308,69 +322,6 @@ impl Engine<'_, '_> {
         Ok(())
     }
 
-    fn decode_references(
-        &self,
-        raw: &str,
-        first: usize,
-        start: usize,
-        attribute: bool,
-    ) -> Result<String, FormatError> {
-        let mut output = String::with_capacity(raw.len());
-        let mut rest = raw;
-        let mut ampersand = Some(first);
-        while let Some(at) = ampersand {
-            self.append_literal(&mut output, &rest[..at], attribute);
-            let offset = start + (raw.len() - rest.len()) + at;
-            let reference = &rest[at..];
-            let Some(end) = memchr::memchr2(b'&', b';', &reference.as_bytes()[1..])
-                .map(|end| end + 1)
-                .filter(|&end| reference.as_bytes()[end] == b';')
-            else {
-                return Err(error_at(offset, "unclosed XML reference"));
-            };
-            let name = &reference[1..end];
-            if name.starts_with('#') {
-                let ch = BytesRef::new(name)
-                    .resolve_char_ref()
-                    .ok()
-                    .flatten()
-                    .filter(|&ch| {
-                        !matches!(ch, '\0' | '\u{fffe}' | '\u{ffff}')
-                            && (self.version == XmlVersion::Explicit1_1
-                                || ch >= ' '
-                                || matches!(ch, '\t' | '\n' | '\r'))
-                    })
-                    .ok_or_else(|| error_at(offset, "invalid XML character reference"))?;
-                output.push(ch);
-            } else if let Some(value) = resolve_xml_entity(name) {
-                output.push_str(value);
-            } else if !is_name(name) {
-                return Err(error_at(offset, "invalid XML entity name"));
-            } else if self.doctype_seen {
-                output.push_str(&reference[..=end]);
-            } else {
-                return Err(error_at(offset, "unknown XML entity"));
-            }
-            rest = &reference[end + 1..];
-            ampersand = memchr::memchr(b'&', rest.as_bytes());
-        }
-        self.append_literal(&mut output, rest, attribute);
-        Ok(output)
-    }
-
-    fn append_literal(&self, output: &mut String, text: &str, attribute: bool) {
-        let normalized = BytesText::from_escaped(text).xml_content(self.version);
-        if attribute {
-            output.extend(
-                normalized
-                    .chars()
-                    .map(|ch| if matches!(ch, '\t' | '\n') { ' ' } else { ch }),
-            );
-        } else {
-            output.push_str(&normalized);
-        }
-    }
-
     fn test(&mut self, span: Range<usize>, text: &[u8]) {
         if (self.query.is_match)(text) {
             let depth = self.stack.len() - 1;
@@ -382,6 +333,86 @@ impl Engine<'_, '_> {
             self.stack[target].selected = true;
             self.result.hits.push(span);
         }
+    }
+}
+
+/// Converts validated XML character data with the same entity policy as select.
+pub(crate) fn conversion_scalar(
+    raw: &str,
+    attribute: bool,
+    version: XmlVersion,
+) -> Result<String, FormatError> {
+    if let Some(first) = memchr::memchr(b'&', raw.as_bytes()) {
+        // Selection already rejects undeclared entities without a DOCTYPE.
+        decode_references(raw, first, 0, attribute, version, true)
+    } else {
+        let mut output = String::new();
+        append_literal(&mut output, raw, attribute, version);
+        Ok(output)
+    }
+}
+
+fn decode_references(
+    raw: &str,
+    first: usize,
+    start: usize,
+    attribute: bool,
+    version: XmlVersion,
+    doctype_seen: bool,
+) -> Result<String, FormatError> {
+    let mut output = String::with_capacity(raw.len());
+    let mut rest = raw;
+    let mut ampersand = Some(first);
+    while let Some(at) = ampersand {
+        append_literal(&mut output, &rest[..at], attribute, version);
+        let offset = start + (raw.len() - rest.len()) + at;
+        let reference = &rest[at..];
+        let Some(end) = memchr::memchr2(b'&', b';', &reference.as_bytes()[1..])
+            .map(|end| end + 1)
+            .filter(|&end| reference.as_bytes()[end] == b';')
+        else {
+            return Err(error_at(offset, "unclosed XML reference"));
+        };
+        let name = &reference[1..end];
+        if name.starts_with('#') {
+            let ch = BytesRef::new(name)
+                .resolve_char_ref()
+                .ok()
+                .flatten()
+                .filter(|&ch| {
+                    !matches!(ch, '\0' | '\u{fffe}' | '\u{ffff}')
+                        && (version == XmlVersion::Explicit1_1
+                            || ch >= ' '
+                            || matches!(ch, '\t' | '\n' | '\r'))
+                })
+                .ok_or_else(|| error_at(offset, "invalid XML character reference"))?;
+            output.push(ch);
+        } else if let Some(value) = resolve_xml_entity(name) {
+            output.push_str(value);
+        } else if !is_name(name) {
+            return Err(error_at(offset, "invalid XML entity name"));
+        } else if doctype_seen {
+            output.push_str(&reference[..=end]);
+        } else {
+            return Err(error_at(offset, "unknown XML entity"));
+        }
+        rest = &reference[end + 1..];
+        ampersand = memchr::memchr(b'&', rest.as_bytes());
+    }
+    append_literal(&mut output, rest, attribute, version);
+    Ok(output)
+}
+
+fn append_literal(output: &mut String, text: &str, attribute: bool, version: XmlVersion) {
+    let normalized = BytesText::from_escaped(text).xml_content(version);
+    if attribute {
+        output.extend(
+            normalized
+                .chars()
+                .map(|ch| if matches!(ch, '\t' | '\n') { ' ' } else { ch }),
+        );
+    } else {
+        output.push_str(&normalized);
     }
 }
 
