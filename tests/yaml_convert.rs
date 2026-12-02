@@ -335,3 +335,58 @@ fn damaged_inputs_through_conversion() {
         );
     }
 }
+
+/// Astra M3: many errors in one stream. After a syntax error the rest of
+/// the stream is not checked again from its start, and the line of each
+/// error is counted on from the error before it. The time for 4 times the
+/// documents is about 4 times the time (quadratic work gives 16).
+#[test]
+fn many_errors_in_one_stream_are_linear() {
+    let syntax = |n: usize| "---\nok: 1\nbad: [@\n".repeat(n);
+    let conversion = |n: usize| "--- !!int x\n".repeat(n);
+    let time = |args: &[&str], input: &str| {
+        (0..3)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                sect(args, input.as_bytes());
+                start.elapsed()
+            })
+            .min()
+            .unwrap()
+            .as_secs_f64()
+    };
+    for (args, input, last) in [
+        (
+            &["-f", "yaml", "-o", "json", "nothere"],
+            &syntax as &dyn Fn(usize) -> String,
+            "3:7: invalid YAML",
+        ),
+        (
+            &["-f", "yaml", "-o", "json", "x"],
+            &conversion,
+            "1:5: cannot convert",
+        ),
+    ] {
+        let n = 8000;
+        let out = sect(args, input(n).as_bytes());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(err.lines().count(), n);
+        let lines = input(1).matches('\n').count() * (n - 1);
+        let expected = format!(
+            "(standard input):{}:{}",
+            lines + last[..1].parse::<usize>().unwrap(),
+            &last[2..]
+        );
+        assert!(
+            err.lines().last().unwrap().contains(&expected),
+            "{expected}: {}",
+            err.lines().last().unwrap()
+        );
+        let ratio = time(args, &input(4 * n)) / time(args, &input(n));
+        assert!(
+            ratio < 8.0,
+            "{args:?}: time ratio {ratio:.1} for 4 times the input"
+        );
+    }
+}

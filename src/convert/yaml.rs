@@ -28,12 +28,28 @@ const MAX_COPIED_NODES: usize = 1_000_000;
 const MAX_COPIED_BYTES: usize = 64 << 20;
 
 const TOO_LARGE: &str = "cannot convert YAML input: the aliases make a document that is too large";
+/// The most digits of a `0x` or `0o` integer (the conversion to decimal
+/// is quadratic in the digits).
+const MAX_RADIX_DIGITS: usize = 1024;
+const TOO_MANY_DIGITS: &str = "cannot convert YAML input: an integer with more than 1024 digits";
 const OWN_NODE: &str = "cannot convert YAML input: an alias inside its own anchored node";
 const COLLECTION_KEY: &str =
     "cannot convert YAML input: a selected node needs a key that is a collection";
 
 /// The tag prefix of the YAML core schema (`!!`).
 const CORE: &str = "tag:yaml.org,2002:";
+/// The tags of the core schema (after the prefix).
+const CORE_NAMES: [&str; 7] = ["str", "null", "bool", "int", "float", "map", "seq"];
+
+/// The resolved tag of a node.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Resolved {
+    Untagged,
+    /// A tag of the core schema: its name after the prefix.
+    Core(&'static str),
+    /// Another tag, or the non-specific tag `!`.
+    Other,
+}
 
 /// The converted documents of a stream, in input order (documents without
 /// output are left out), each one or its conversion error. The parse runs
@@ -103,10 +119,11 @@ pub(super) fn prune<'a, 's>(doc: &'a [u8], keep: Keep<'s>, error: bool) -> Strea
         names: HashMap::new(),
         next_anchor: 0,
         store: HashMap::new(),
-        prefixes: Vec::new(),
+        prefixes: HashMap::new(),
         root: None,
         ready: VecDeque::new(),
         copied: (0, 0),
+        budget: (MAX_COPIED_NODES, MAX_COPIED_BYTES),
         at: 0,
         buf: Vec::new(),
         failed: None,
@@ -392,14 +409,16 @@ struct Converter<'a, 'k> {
     names: HashMap<&'a [u8], usize>,
     next_anchor: usize,
     store: HashMap<usize, Stored<'a>>,
-    /// The `%TAG` directives of the document.
-    prefixes: Vec<(&'a [u8], &'a [u8])>,
+    /// The `%TAG` directives of the document: the prefix of each handle.
+    prefixes: HashMap<&'a [u8], &'a [u8]>,
     root: Option<Value<'a>>,
     /// The converted documents (or their errors) that the caller has not
     /// taken yet; the parse pauses while there is one.
     ready: VecDeque<std::result::Result<Value<'a>, Failure>>,
     /// The nodes and the bytes that aliases copied in this document.
     copied: (usize, usize),
+    /// The most nodes and bytes that aliases copy in one document.
+    budget: (usize, usize),
     /// The position of the node or alias that is converted (for errors).
     at: usize,
     buf: Vec<u8>,
@@ -433,18 +452,46 @@ impl<'a> Converter<'a, '_> {
     }
 
     /// The typed value of a scalar, or a failure if its core tag does not
-    /// fit.
+    /// fit or it is an integer with too many digits. `at`: the start of
+    /// the scalar.
     fn typed(
         &mut self,
         text: Cow<'a, str>,
         plain: bool,
         tag: Option<&'a [u8]>,
+        at: usize,
     ) -> Option<Value<'a>> {
-        let value = typed(text, plain, self.tag(tag));
+        let resolved = self.tag(tag);
+        let int = match resolved {
+            Resolved::Untagged => plain,
+            r => r == Resolved::Core("int"),
+        };
+        if int && long_radix(&text) {
+            self.fail(Some(at), TOO_MANY_DIGITS);
+            return None;
+        }
+        let value = typed(text, plain, resolved);
         if value.is_none() {
             self.misfit(tag);
         }
         value
+    }
+
+    /// Charges a copy to the alias budget of the document, before the
+    /// copy. A copy past the budget is an error at the current node.
+    fn charge(&mut self, nodes: usize, bytes: usize) -> bool {
+        let (n, b) = self.copied;
+        match (n.checked_add(nodes), b.checked_add(bytes)) {
+            (Some(n), Some(b)) if n <= self.budget.0 && b <= self.budget.1 => {
+                self.copied = (n, b);
+                true
+            }
+            _ => {
+                let at = self.at;
+                self.fail(Some(at), TOO_LARGE);
+                false
+            }
+        }
     }
 
     /// Binds an anchor (all of them, so the numbers agree with pass 1).
@@ -475,26 +522,41 @@ impl<'a> Converter<'a, '_> {
         }
     }
 
-    /// The resolved tag of a node: `None` without a tag, `Some("")` for
-    /// the non-specific tag `!`.
-    fn tag(&self, tag: Option<&[u8]>) -> Option<String> {
-        let tag = tag?;
-        let text = String::from_utf8_lossy(tag);
-        if text == "!" {
-            return Some(String::new());
-        }
-        if let Some(uri) = text.strip_prefix("!<").and_then(|t| t.strip_suffix('>')) {
-            return Some(uri.to_string());
-        }
-        let split = text[1..].find('!').map_or(1, |i| i + 2);
-        let (handle, suffix) = text.split_at(split);
-        let prefix = self
-            .prefixes
+    /// The resolved tag of a node. The tag text (the prefix of its handle
+    /// and its suffix) is compared with the core tags in place: it is not
+    /// built.
+    fn tag(&self, tag: Option<&[u8]>) -> Resolved {
+        let Some(tag) = tag else {
+            return Resolved::Untagged;
+        };
+        let (prefix, suffix): (&[u8], &[u8]) = if tag == b"!" {
+            return Resolved::Other;
+        } else if let Some(uri) = tag.strip_prefix(b"!<").and_then(|t| t.strip_suffix(b">")) {
+            (b"", uri)
+        } else {
+            let split = tag[1..]
+                .iter()
+                .position(|&b| b == b'!')
+                .map_or(1, |i| i + 2);
+            let (handle, suffix) = tag.split_at(split);
+            let prefix = match self.prefixes.get(handle) {
+                Some(prefix) => prefix,
+                None if handle == b"!!" => CORE.as_bytes(),
+                None => b"!",
+            };
+            (prefix, suffix)
+        };
+        let len = prefix.len() + suffix.len();
+        CORE_NAMES
             .iter()
-            .find(|(h, _)| *h == handle.as_bytes())
-            .map(|(_, p)| String::from_utf8_lossy(p).into_owned())
-            .unwrap_or_else(|| if handle == "!!" { CORE } else { "!" }.to_string());
-        Some(format!("{prefix}{suffix}"))
+            .find(|name| {
+                len == CORE.len() + name.len()
+                    && prefix
+                        .iter()
+                        .chain(suffix)
+                        .eq(CORE.as_bytes().iter().chain(name.as_bytes()))
+            })
+            .map_or(Resolved::Other, |name| Resolved::Core(name))
     }
 
     /// Checks the depth of a value that is given to the open collection.
@@ -515,13 +577,14 @@ impl<'a> Converter<'a, '_> {
                 let text = self.text(s);
                 if tag.is_some() {
                     self.at = s.span().start;
-                    self.typed(text.clone(), s.plain(), tag)?;
+                    self.typed(text.clone(), s.plain(), tag, s.span().start)?;
                 }
                 text.into_owned()
             }
             Key::Empty(tag) => {
                 if tag.is_some() {
-                    self.typed(Cow::Borrowed(""), true, tag)?;
+                    let at = self.at;
+                    self.typed(Cow::Borrowed(""), true, tag, at)?;
                 }
                 String::new()
             }
@@ -529,7 +592,14 @@ impl<'a> Converter<'a, '_> {
             Key::Alias(id, at) => match id.and_then(|id| self.store.get(&id)) {
                 Some(Stored {
                     text: Some(text), ..
-                }) => text.to_string(),
+                }) => {
+                    let text = text.clone();
+                    self.at = at;
+                    if !self.charge(0, text.len()) {
+                        return None;
+                    }
+                    text.into_owned()
+                }
                 Some(_) => {
                     self.fail(Some(at), COLLECTION_KEY);
                     return None;
@@ -648,17 +718,24 @@ impl<'a> Converter<'a, '_> {
             self.fail(Some(at), TOO_DEEP);
             return None;
         }
-        self.copied.0 += 1;
-        if self.copied.0 > MAX_COPIED_NODES || self.copied.1 > MAX_COPIED_BYTES {
-            let at = self.at;
-            self.fail(Some(at), TOO_LARGE);
+        let bytes = match value {
+            Value::String(s) => s.len(),
+            Value::Number(Number::Yaml(t)) => t.len(),
+            Value::Number(Number::Json(t) | Number::TomlFloat(t) | Number::TomlInt(t, _)) => {
+                t.len()
+            }
+            _ => 0,
+        };
+        if !self.charge(1, bytes) {
             return None;
         }
         Some(match value {
             Value::Object(fields) => {
                 let mut out = Vec::with_capacity(fields.len());
                 for (k, v) in fields {
-                    self.copied.1 += k.len();
+                    if !self.charge(0, k.len()) {
+                        return None;
+                    }
                     out.push((k.clone(), self.copy(v, depth + 1)?));
                 }
                 Value::Object(out)
@@ -670,10 +747,7 @@ impl<'a> Converter<'a, '_> {
                 }
                 Value::Array(out)
             }
-            Value::String(s) => {
-                self.copied.1 += s.len();
-                Value::String(s.clone())
-            }
+            Value::String(s) => Value::String(s.clone()),
             Value::Number(n) => Value::Number(match n {
                 Number::Json(t) => Number::Json(t),
                 Number::Yaml(t) => Number::Yaml(t.clone()),
@@ -703,7 +777,7 @@ impl<'a> Events<'a> for Converter<'a, '_> {
     }
 
     fn tag_directive(&mut self, handle: &'a [u8], prefix: &'a [u8]) {
-        self.prefixes.push((handle, prefix));
+        self.prefixes.insert(handle, prefix);
     }
 
     fn document_end(&mut self, marked: bool) {
@@ -738,8 +812,7 @@ impl<'a> Events<'a> for Converter<'a, '_> {
     fn collection_start(&mut self, role: Role, map: bool, props: Props<'a>, start: usize) {
         let anchor = self.bind(props);
         // A core tag must fit the collection; another tag is dropped.
-        if let Some(tag) = self.tag(props.tag)
-            && let Some(core) = tag.strip_prefix(CORE)
+        if let Resolved::Core(core) = self.tag(props.tag)
             && (matches!(core, "str" | "null" | "bool" | "int" | "float")
                 || (core == "map" && !map)
                 || (core == "seq" && map))
@@ -812,7 +885,8 @@ impl<'a> Events<'a> for Converter<'a, '_> {
         if role == Role::Key {
             if let Some(id) = anchor {
                 let text = self.text(scalar);
-                let Some(value) = self.typed(text.clone(), scalar.plain(), props.tag) else {
+                let at = scalar.span().start;
+                let Some(value) = self.typed(text.clone(), scalar.plain(), props.tag, at) else {
                     return;
                 };
                 self.store.insert(
@@ -832,7 +906,8 @@ impl<'a> Events<'a> for Converter<'a, '_> {
         }
         self.at = scalar.span().start;
         let text = self.text(scalar);
-        if let Some(value) = self.typed(text.clone(), scalar.plain(), props.tag) {
+        let at = self.at;
+        if let Some(value) = self.typed(text.clone(), scalar.plain(), props.tag, at) {
             self.leaf(role, kept, anchor, value, text);
         }
     }
@@ -847,7 +922,7 @@ impl<'a> Events<'a> for Converter<'a, '_> {
             Role::Root => {}
             Role::Key => {
                 if let Some(id) = anchor
-                    && let Some(value) = self.typed(Cow::Borrowed(""), true, props.tag)
+                    && let Some(value) = self.typed(Cow::Borrowed(""), true, props.tag, at)
                 {
                     let text = Some(Cow::Borrowed(""));
                     self.store.insert(id, Stored { value, text });
@@ -858,7 +933,7 @@ impl<'a> Events<'a> for Converter<'a, '_> {
                 self.at = at;
                 let kept = self.kept(role, at, false);
                 if (kept || self.recording() || anchor.is_some())
-                    && let Some(value) = self.typed(Cow::Borrowed(""), true, props.tag)
+                    && let Some(value) = self.typed(Cow::Borrowed(""), true, props.tag, at)
                 {
                     self.leaf(role, kept, anchor, value, Cow::Borrowed(""));
                 }
@@ -904,17 +979,15 @@ impl<'a> Events<'a> for Converter<'a, '_> {
 }
 
 /// The typed value of a scalar (YAML 1.2 core schema), or `None` if its
-/// core tag does not fit the content. `tag`: the resolved tag (`""` for the
-/// non-specific tag `!`). A tag outside the core schema is dropped: the
-/// value is a string.
-fn typed<'a>(text: Cow<'a, str>, plain: bool, tag: Option<String>) -> Option<Value<'a>> {
-    let core = tag.as_deref().and_then(|t| t.strip_prefix(CORE));
-    let resolved = match core {
-        Some("str") => None,
-        Some("null") => return core_null(&text),
-        Some("bool") => return core_bool(&text),
-        Some("int") => return core_int(&text),
-        Some("float") => {
+/// core tag does not fit the content. A tag outside the core schema is
+/// dropped: the value is a string.
+fn typed<'a>(text: Cow<'a, str>, plain: bool, tag: Resolved) -> Option<Value<'a>> {
+    let resolved = match tag {
+        Resolved::Core("str") => None,
+        Resolved::Core("null") => return core_null(&text),
+        Resolved::Core("bool") => return core_bool(&text),
+        Resolved::Core("int") => return core_int(&text),
+        Resolved::Core("float") => {
             return core_float(&text).or_else(|| {
                 // The core float pattern allows digits only: `1` is 1.0.
                 let digits = text.strip_prefix(['-', '+']).unwrap_or(&text);
@@ -929,8 +1002,8 @@ fn typed<'a>(text: Cow<'a, str>, plain: bool, tag: Option<String>) -> Option<Val
                 }
             });
         }
-        Some("map" | "seq") => return None,
-        _ if tag.is_none() && plain => core_null(&text)
+        Resolved::Core("map" | "seq") => return None,
+        Resolved::Untagged if plain => core_null(&text)
             .or_else(|| core_bool(&text))
             .or_else(|| core_int(&text))
             .or_else(|| core_float(&text)),
@@ -988,7 +1061,20 @@ fn core_int<'a>(text: &str) -> Option<Value<'a>> {
     )))))
 }
 
-/// A hexadecimal or octal integer as decimal text (any size).
+/// A `0x` or `0o` integer with more than `MAX_RADIX_DIGITS` digits.
+fn long_radix(text: &str) -> bool {
+    let (digits, valid): (&str, fn(&u8) -> bool) = if let Some(hex) = text.strip_prefix("0x") {
+        (hex, u8::is_ascii_hexdigit)
+    } else if let Some(oct) = text.strip_prefix("0o") {
+        (oct, |b| (b'0'..=b'7').contains(b))
+    } else {
+        return false;
+    };
+    digits.len() > MAX_RADIX_DIGITS && digits.as_bytes().iter().all(valid)
+}
+
+/// A hexadecimal or octal integer as decimal text (at most
+/// `MAX_RADIX_DIGITS` digits: the work is quadratic).
 fn radix(digits: &str, base: u32) -> Option<String> {
     // Decimal digits, least significant first.
     let mut out: Vec<u8> = vec![0];
@@ -1101,7 +1187,7 @@ mod tests {
             Value::String(s) => format!("{s:?}"),
             _ => "?".into(),
         };
-        let plain = |t: &str| text(typed(Cow::Owned(t.into()), true, None).unwrap());
+        let plain = |t: &str| text(typed(Cow::Owned(t.into()), true, Resolved::Untagged).unwrap());
         assert_eq!(plain("012"), "12");
         assert_eq!(plain("-0"), "-0");
         assert_eq!(plain("+5"), "5");
@@ -1123,8 +1209,11 @@ mod tests {
         assert_eq!(plain("."), "\".\"");
         assert_eq!(plain("1e"), "\"1e\"");
         let tagged = |t: &str, tag: &str| {
-            typed(Cow::Owned(t.into()), false, Some(format!("{CORE}{tag}")))
-                .map_or("error".to_string(), text)
+            let tag = CORE_NAMES
+                .iter()
+                .find(|n| **n == tag)
+                .map_or(Resolved::Other, |n| Resolved::Core(n));
+            typed(Cow::Owned(t.into()), false, tag).map_or("error".to_string(), text)
         };
         assert_eq!(tagged("12", "int"), "12");
         assert_eq!(tagged("12", "str"), "\"12\"");
@@ -1136,11 +1225,12 @@ mod tests {
         assert_eq!(tagged("0x1", "float"), "error");
         assert_eq!(tagged("x", "seq"), "error");
         assert_eq!(tagged("x", "timestamp"), "\"x\"");
-        let quoted = typed(Cow::Borrowed("12"), false, None).unwrap();
+        let quoted = typed(Cow::Borrowed("12"), false, Resolved::Untagged).unwrap();
         assert_eq!(text(quoted), "\"12\"");
     }
 
     use crate::format::{Query, Scope, Selection};
+    use crate::yaml::tests::suite;
 
     type Result<T> = std::result::Result<T, String>;
 
@@ -1226,13 +1316,20 @@ mod tests {
 
     /// Each document separately: the error of one document, or its value.
     fn each(input: &str, pattern: &str) -> Vec<String> {
+        budgeted(input, pattern, (MAX_COPIED_NODES, MAX_COPIED_BYTES))
+    }
+
+    /// As `each`, with a different alias copy budget (nodes, bytes).
+    fn budgeted(input: &str, pattern: &str, budget: (usize, usize)) -> Vec<String> {
         let is_match = |b: &[u8]| b == pattern.as_bytes() || pattern == ".";
         let selection = select(input.as_bytes(), &is_match, true);
         let keep = Keep {
             members: &selection.members,
             invert: false,
         };
-        prune(input.as_bytes(), keep, false)
+        let mut stream = prune(input.as_bytes(), keep, false);
+        stream.parser.events().budget = budget;
+        stream
             .map(|doc| match doc {
                 Ok(v) => dump(&v),
                 Err(f) => format!("error at {:?}: {}", f.offset, f.message),
@@ -1346,6 +1443,144 @@ mod tests {
         assert_eq!(ok(&format!("{laughs}zz: v\n"), "zz"), ["{\"zz\":\"v\"}"]);
     }
 
+    /// Neon H-1, astra M1: each alias copy (a key, a string, a number) is
+    /// charged to the budget before the copy. A copy past the budget is an
+    /// error at the alias.
+    #[test]
+    fn alias_copies_are_charged_before_the_copy() {
+        // 2 000 copies of a 50 000 digit number, or of a 50 000 byte key,
+        // are 100 MB, more than the 64 MiB of the budget.
+        let digits = "9".repeat(50_000);
+        let items = vec!["*a"; 2000].join(", ");
+        let input = format!("a: &a +{digits}\nhit: [{items}]\n");
+        let out = each(&input, "hit");
+        assert_eq!(out.len(), 1);
+        assert!(
+            out[0].contains("too large"),
+            "{}",
+            &out[0][..100.min(out[0].len())]
+        );
+        let key = "k".repeat(50_000);
+        let items = vec!["{*a : 1}"; 2000].join(", ");
+        let input = format!("a: &a {key}\nhit: [{items}]\n");
+        let out = each(&input, "hit");
+        assert_eq!(out.len(), 1);
+        assert!(
+            out[0].contains("too large"),
+            "{}",
+            &out[0][..100.min(out[0].len())]
+        );
+
+        // The exact budget: a copy that fills it is converted, the next
+        // copy is an error at its alias.
+        let at = |input: &str, n: usize| {
+            let first = input.find("*a").unwrap();
+            input[first..].match_indices("*a").nth(n).unwrap().0 + first
+        };
+        for (anchored, alias) in [("abcde", "*a"), ("+12345", "*a"), ("abcde", "{*a : 1}")] {
+            let two = format!("a: &a {anchored}\nhit: [{alias}, {alias}]\n");
+            let three = format!("a: &a {anchored}\nhit: [{alias}, {alias}, {alias}]\n");
+            let out = budgeted(&two, "hit", (100, 10));
+            assert!(!out[0].starts_with("error"), "{two:?}: {out:?}");
+            assert_eq!(
+                budgeted(&three, "hit", (100, 10)),
+                [format!("error at Some({}): {TOO_LARGE}", at(&three, 2))],
+                "{three:?}"
+            );
+        }
+        // The node budget.
+        let three = "a: &a x\nhit: [*a, *a, *a]\n";
+        assert_eq!(budgeted(three, "hit", (2, 100)).len(), 1);
+        assert!(budgeted(three, "hit", (2, 100))[0].contains("too large"));
+        assert!(!budgeted(three, "hit", (3, 100))[0].contains("too large"));
+        // Checked arithmetic: a budget at the end of the range.
+        assert!(!budgeted(three, "hit", (usize::MAX, usize::MAX))[0].contains("too large"));
+    }
+
+    /// Neon H-3, astra M2: a `0x` or `0o` integer with more than 1 024
+    /// digits is an error at the scalar (the conversion is quadratic).
+    #[test]
+    fn long_radix_integers_are_errors() {
+        let ok_hex = format!("a: 0x{}\n", "f".repeat(1024));
+        let out = each(&ok_hex, "a");
+        // 16^1024 - 1 has 1 234 decimal digits.
+        assert!(out[0].starts_with("{\"a\":1044388881"), "{}", &out[0][..40]);
+        assert_eq!(out[0].len(), "{\"a\":}".len() + 1234);
+        for input in [
+            format!("a: 0x{}\n", "f".repeat(1025)),
+            format!("a: 0o{}\n", "7".repeat(1025)),
+            format!("a: !!int 0x{}\n", "f".repeat(1025)),
+            format!("a: 0x{}\n", "f".repeat(1_000_000)),
+        ] {
+            let start = format!("error at Some({}): ", input.find("0").unwrap());
+            let out = each(&input, "a");
+            assert_eq!(out.len(), 1);
+            assert!(
+                out[0].contains("more than 1024 digits"),
+                "{}",
+                &out[0][..60]
+            );
+            assert!(out[0].starts_with(&start), "{}", &out[0][..60]);
+        }
+        // Not an integer: strings, as before.
+        assert_eq!(each("a: '0x1'\n", "a"), ["{\"a\":\"0x1\"}"]);
+        let quoted = format!("a: \"0x{}\"\n", "f".repeat(1025));
+        assert!(each(&quoted, "a")[0].starts_with("{\"a\":\"0xfff"));
+    }
+
+    /// The time for `large` divided by the time for `small` (the fastest of
+    /// 3 runs each). Linear work gives about 4 for 4 times the input.
+    fn ratio(small: &str, large: &str, f: impl Fn(&str)) -> f64 {
+        let time = |input: &str| {
+            (0..3)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    f(input);
+                    start.elapsed()
+                })
+                .min()
+                .expect("3 runs")
+        };
+        time(large).as_secs_f64() / time(small).as_secs_f64().max(1e-6)
+    }
+
+    /// Astra L2: many `%TAG` handles, and a tagged value for each. A tag is
+    /// resolved with a map, and the core tags are found without the whole
+    /// tag text.
+    #[test]
+    fn many_tag_handles_convert_in_linear_time() {
+        let input = |n: usize| {
+            let mut s = String::new();
+            for i in 0..n {
+                s.push_str(&format!("%TAG !h{i}! tag:yaml.org,2002:\n"));
+            }
+            s.push_str("---\n");
+            for i in 0..n {
+                s.push_str(&format!("- !h{i}!int {i}\n"));
+            }
+            s
+        };
+        let (small, large) = (input(4000), input(16000));
+        let out = each(&large, ".");
+        assert_eq!(out.len(), 1);
+        assert!(out[0].starts_with("[0,1,2,"), "{}", &out[0][..40]);
+        let r = ratio(&small, &large, |i| {
+            each(i, ".");
+        });
+        assert!(r < 8.0, "time ratio {r:.1} for 4 times the input");
+        // A prefix that holds a part of the core name.
+        assert_eq!(
+            each("%TAG !e! tag:yaml.org,2002:in\n---\na: !e!t \"5\"\n", "a"),
+            ["{\"a\":5}"]
+        );
+        assert_eq!(
+            each("a: !<tag:yaml.org,2002:int> \"5\"\n", "a"),
+            ["{\"a\":5}"]
+        );
+        assert_eq!(each("a: !e \"5\"\n", "a"), ["{\"a\":\"5\"}"]);
+        assert_eq!(each("a: ! 5\n", "a"), ["{\"a\":\"5\"}"]);
+    }
+
     #[test]
     fn invert_and_omitted_nodes() {
         let invert = |input: &str, pattern: &str| {
@@ -1359,38 +1594,6 @@ mod tests {
         let deep = format!("a: 1\nb: {}x{}\n", "[".repeat(5000), "]".repeat(5000));
         assert_eq!(ok(&deep, "a"), ["{\"a\":1}"]);
         assert!(run(&deep, "x").unwrap_err().contains("deeply"));
-    }
-
-    /// The cases of the YAML test suite. The corpus is in the repository,
-    /// not in the published crate: without it, the cases are none.
-    fn suite() -> Vec<(String, bool, Vec<u8>)> {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/data/yaml-test-suite.txt"
-        );
-        let Ok(data) = std::fs::read(path) else {
-            eprintln!("{path} is not here: the suite cases are skipped");
-            return Vec::new();
-        };
-        // No input has a CR: undo a CRLF conversion of the checkout.
-        let text = String::from_utf8_lossy(&data).replace("\r\n", "\n");
-        let mut rest = text.as_str();
-        let mut cases = Vec::new();
-        while let Some((line, after)) = rest.split_once('\n') {
-            rest = after;
-            let Some(head) = line.strip_prefix("=== ") else {
-                continue;
-            };
-            let words: Vec<&str> = head.split(' ').collect();
-            let len: usize = words[2].parse().unwrap();
-            cases.push((
-                words[0].to_string(),
-                words[1] == "error",
-                rest.as_bytes()[..len].to_vec(),
-            ));
-            rest = &rest[len + 1..];
-        }
-        cases
     }
 
     /// The string values (and keys) of a converted value.

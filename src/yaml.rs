@@ -25,7 +25,9 @@
 //! before the engine). One `str::from_utf8` pass finds the first invalid
 //! byte and one more pass the first character that YAML does not allow;
 //! the parser takes no token past the first of them and reports an error
-//! there.
+//! there. A caller that parses the rest of a stream again after an error
+//! gives the result of the first check ([`Validity`]), so the rest is not
+//! checked again.
 //!
 //! Memory in addition to the input: the open collections and members
 //! (proportional to the nesting depth), the token queue (it holds the tokens
@@ -77,7 +79,7 @@ use scanner::{Kind, NONE, Scanner, Token};
 
 /// Selects the members of a YAML stream that match the query.
 pub fn select(input: &[u8], query: &Query<'_>) -> Selection {
-    run(input, query, NoEvents).0
+    run(input, query, NoEvents, None).0
 }
 
 /// Parses a YAML stream and gives its events to `events`: the same scanner,
@@ -111,7 +113,7 @@ impl<'a, E: Events<'a>> EventParser<'a, E> {
             scope: Scope::Own,
         };
         EventParser {
-            parser: parser(input, query, events),
+            parser: parser(input, query, events, None),
             done: false,
             error: None,
         }
@@ -239,14 +241,19 @@ struct NoEvents;
 
 impl Events<'_> for NoEvents {}
 
-fn run<'a, E: Events<'a>>(input: &'a [u8], query: &Query<'_>, ev: E) -> (Selection, E) {
+fn run<'a, E: Events<'a>>(
+    input: &'a [u8],
+    query: &Query<'_>,
+    ev: E,
+    validity: Option<Validity>,
+) -> (Selection, E) {
     let query = Query {
         is_match: query.is_match,
         keys: query.keys,
         values: query.values,
         scope: query.scope,
     };
-    let mut parser = parser(input, query, ev);
+    let mut parser = parser(input, query, ev, validity);
     let error = parser.run().err().map(|e| parser.cause(e));
     let Selector {
         mut members,
@@ -275,16 +282,54 @@ fn run<'a, E: Events<'a>>(input: &'a [u8], query: &Query<'_>, ev: E) -> (Selecti
     (selection, ev)
 }
 
-fn parser<'a, 'q, E: Events<'a>>(input: &'a [u8], query: Query<'q>, ev: E) -> Parser<'a, 'q, E> {
+/// The first byte of an input that YAML does not accept (invalid UTF-8,
+/// or a character that YAML does not allow), and its error message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Validity {
+    /// The length of the valid prefix (`usize::MAX` if all is valid).
+    valid: usize,
+    bad: &'static str,
+}
+
+impl Validity {
+    /// Checks the whole input.
+    pub(crate) fn of(input: &[u8]) -> Self {
+        let (mut valid, mut bad) = match std::str::from_utf8(input) {
+            Ok(_) => (usize::MAX, "invalid UTF-8"),
+            Err(e) => (e.valid_up_to(), "invalid UTF-8"),
+        };
+        if let Some(i) = first_prohibited(&input[..valid.min(input.len())]) {
+            (valid, bad) = (i, "a character that YAML does not allow");
+        }
+        Validity { valid, bad }
+    }
+
+    /// The validity of the input after its first `start` bytes.
+    pub(crate) fn after(self, start: usize) -> Self {
+        Validity {
+            valid: match self.valid {
+                usize::MAX => usize::MAX,
+                valid => valid.saturating_sub(start),
+            },
+            bad: self.bad,
+        }
+    }
+}
+
+/// [`select`] with the validity of `input` from an earlier check.
+pub(crate) fn select_valid(input: &[u8], query: &Query<'_>, validity: Validity) -> Selection {
+    run(input, query, NoEvents, Some(validity)).0
+}
+
+fn parser<'a, 'q, E: Events<'a>>(
+    input: &'a [u8],
+    query: Query<'q>,
+    ev: E,
+    validity: Option<Validity>,
+) -> Parser<'a, 'q, E> {
     // YAML is Unicode text. The parser stops at the first byte that is not
     // UTF-8, so the members before it are still found.
-    let (mut valid, mut bad) = match std::str::from_utf8(input) {
-        Ok(_) => (usize::MAX, "invalid UTF-8"),
-        Err(e) => (e.valid_up_to(), "invalid UTF-8"),
-    };
-    if let Some(i) = first_prohibited(&input[..valid.min(input.len())]) {
-        (valid, bad) = (i, "a character that YAML does not allow");
-    }
+    let Validity { valid, bad } = validity.unwrap_or_else(|| Validity::of(input));
     Parser {
         sc: Scanner::new(input),
         input,
@@ -292,7 +337,7 @@ fn parser<'a, 'q, E: Events<'a>>(input: &'a [u8], query: Query<'q>, ev: E) -> Pa
         bad,
         state: State::ImplicitDocumentStart,
         states: Vec::new(),
-        handles: Vec::new(),
+        handles: HashSet::new(),
         anchors: HashSet::new(),
         sel: Selector {
             query,
@@ -498,7 +543,7 @@ struct Parser<'a, 'q, E> {
     states: Vec<State>,
     sel: Selector<'a, 'q, E>,
     /// The tag handles of the `%TAG` directives of this document.
-    handles: Vec<&'a [u8]>,
+    handles: HashSet<&'a [u8]>,
     /// The anchor names of this document, for the check of aliases.
     anchors: HashSet<&'a [u8]>,
 }
@@ -641,10 +686,9 @@ impl<'a, E: Events<'a>> Parser<'a, '_, E> {
             } else if words.next() == Some(b"%TAG")
                 && let Some(handle) = words.next()
             {
-                if self.handles.contains(&handle) {
+                if !self.handles.insert(handle) {
                     return err(t.start, "a second %TAG directive for one handle");
                 }
-                self.handles.push(handle);
                 self.sel
                     .ev
                     .tag_directive(handle, words.next().unwrap_or_default());
@@ -782,7 +826,7 @@ impl<'a, E: Events<'a>> Parser<'a, '_, E> {
             if let Some(i) = text[1..].iter().position(|&b| b == b'!')
                 && i > 0
                 && !text.starts_with(b"!<")
-                && !self.handles.contains(&&text[..i + 2])
+                && !self.handles.contains(&text[..i + 2])
             {
                 return err(t.start, "a tag handle without a %TAG directive");
             }
@@ -1140,8 +1184,41 @@ fn decode<'b>(input: &'b [u8], t: Token, buf: &'b mut Vec<u8>) -> &'b [u8] {
 
 #[cfg(test)]
 #[allow(clippy::single_range_in_vec_init)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// The cases of the YAML test suite: id, "is an error", input. The
+    /// corpus is in the repository, not in the published crate: without
+    /// it, the cases are none.
+    pub(crate) fn suite() -> Vec<(String, bool, Vec<u8>)> {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/yaml-test-suite.txt"
+        );
+        let Ok(data) = std::fs::read(path) else {
+            eprintln!("{path} is not here: the suite cases are skipped");
+            return Vec::new();
+        };
+        // No input has a CR: undo a CRLF conversion of the checkout.
+        let text = String::from_utf8_lossy(&data).replace("\r\n", "\n");
+        let mut rest = text.as_str();
+        let mut cases = Vec::new();
+        while let Some((line, after)) = rest.split_once('\n') {
+            rest = after;
+            let Some(head) = line.strip_prefix("=== ") else {
+                continue;
+            };
+            let words: Vec<&str> = head.split(' ').collect();
+            let len: usize = words[2].parse().unwrap();
+            cases.push((
+                words[0].to_string(),
+                words[1] == "error",
+                rest.as_bytes()[..len].to_vec(),
+            ));
+            rest = &rest[len + 1..];
+        }
+        cases
+    }
 
     fn run(input: &str, pattern: &str, keys: bool, values: bool, scope: Scope) -> Selection {
         let is_match = |b: &[u8]| b == pattern.as_bytes();
@@ -1284,5 +1361,35 @@ mod tests {
         assert!(s.members.is_empty() && s.hits.is_empty() && s.error.is_some());
         let s = run("a: 1\n  b: 2\n", "a", true, true, Scope::Own);
         assert!(s.error.is_some());
+    }
+
+    /// Astra M3: a parse of the rest of a stream after an error takes the
+    /// validity of the first check (it does not check the rest again).
+    #[test]
+    fn the_rest_of_a_stream_is_not_checked_again() {
+        let query = Query {
+            is_match: &never,
+            keys: true,
+            values: true,
+            scope: Scope::Own,
+        };
+        let input = b"a: 1\n---\nb: \x01\n";
+        let validity = Validity::of(input);
+        assert_eq!(select(input, &query).error.unwrap().offset, 12);
+        let rest = &input[5..];
+        let s = select_valid(rest, &query, validity.after(5));
+        assert_eq!(s.error.unwrap().offset, 7);
+        // The given validity is used: a byte that it calls invalid is an
+        // error, also where the bytes are valid.
+        let fake = Validity::of(b"ab\xff").after(0);
+        let s = select_valid(b"abc: 1\n", &query, fake);
+        assert_eq!(
+            s.error.unwrap(),
+            FormatError {
+                offset: 2,
+                message: "invalid UTF-8".into()
+            }
+        );
+        assert_eq!(Validity::of(b"ok").after(1000), Validity::of(b"ok"));
     }
 }
