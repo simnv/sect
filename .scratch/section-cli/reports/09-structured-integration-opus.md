@@ -77,7 +77,7 @@ Start-up 3.27 ms (base 3.29). Streaming RSS 3.53 MiB (base 3.39; the 16 KiB snif
 8. `-v` with a parse error prints the lines before the error line; for a broken JSON Lines record nothing of that record.
 9. `-c` with a parse error prints the count of the members before the error (a parse error is not a read error, which gets no count).
 10. Error text: `FILE:LINE:COL: invalid FORMAT: MESSAGE (use -f text to read it as text)`; LINE and COL are 1-based, COL counts characters.
-11. `-v` of a member that fills complete lines removes only its lines (the issue's rule); the `,` of the member before it stays, so pretty JSON can get a trailing comma.
+11. Replaced by the ruling after the reviews: in JSON, `-v` of the last member of a container also removes the `,` before it, also on an earlier line. The `,` rules never apply to XML.
 12. XML declaration: an unknown encoding name is an error for that input (exit 2); a UTF-16 name is ignored (the declaration was readable as ASCII). After the conversion the declaration still names the old encoding.
 13. Extensions are matched without ASCII case (`a.JSON`). An extension wins over the sniff.
 14. No memory map: a plain read to the end.
@@ -90,3 +90,53 @@ Start-up 3.27 ms (base 3.29). Streaming RSS 3.53 MiB (base 3.39; the 16 KiB snif
 - New spec rule (section 7), in the emitter: a member that does not expand to complete lines and has more than one line is printed with blanks up to the column of its start before its first line: one space for each character before it, a tab for a tab (so alignment with tabs stays). `-n` and hit colors follow the padding. Unit tests in `emit.rs`, three conformance cases in `json_output.case`; the property test allows added blanks at the start of an output line.
 - Checks after the merge: `cargo test` 182 passed, 0 failed, 6 ignored; clippy with `-D warnings`, `fmt --check` and the MSVC target check clean.
 - Text-mode A/B against main 3d1c411 (`scripts/ab.py`, interleaved, low power mode, GB/s main / merged): `router bgp 65042` 8.97 / 9.07 (1.01x); `^router bgp 65042$` 7.92 / 7.96 (1.00x); `^interface` 1.39 / 1.36 (0.98x); `^interface` all-match 1.26 / 1.26 (1.00x); `-i` 4.83 / 4.82 (1.00x); `-p activate` 5.28 / 5.26 (1.00x); CRLF 8.70 / 8.81 (1.01x); cross-line 0.98 / 0.99 (1.00x); `-t` 500 MB block 0.83 / 0.82 (0.99x).
+
+## Addendum: fixes after the reviews of astra and Fable
+
+Both reviews (`09-review-astra.md`: 1 blocker, 8 major, 1 minor; `09-review-fable.md`: 1 blocker, 1 major, 7 minor, 8 spec gaps) are in this one section. The rulings are in spec section 7, "Rulings after the issue 09 reviews". Each fix has a test that failed before the fix.
+
+| Review item | Fix | Test |
+|---|---|---|
+| astra blocker, Fable 1: the prefilter skips a valid XML document with a long reference (`&#x0000000000041;`) | The decoder of the prefilter is sound by construction: a reference is decoded with quick-xml's own functions (`resolve_char_ref`, `resolve_xml_entity`), with no length limit; a JSON escape that is not valid, or an XML reference that the engine does not decode, gives "do not skip". | `prefilter::tests::long_references_do_not_skip`; the oracle property test `prefilter_matches_the_engine_on_spellings` (below) |
+| astra major (detect.rs:192), Fable 2: a wrong sniff loses lines and gives exit 2 | Detection needs complete evidence: an incomplete value at the window limit is text; XML needs a complete start tag with quoted attributes, or a complete `<?xml` declaration. If the sniff selected JSON or XML and the engine reports a syntax error, nothing is written and the whole input goes to text mode from its first byte. JSON Lines from the sniff stays JSON Lines. With `-f` or an extension an error stays an error. | `a_wrong_sniff_loses_nothing`, `detect::tests::*` |
+| astra major (detect.rs:114): `<note to self: needle` is XML | The same complete start tag rule. | `a_wrong_sniff_loses_nothing` |
+| astra major (structured.rs:571), Fable gap 7: `--strict -l` stops the check | `-l` stops at the first selection; with `--strict` the records after it are still parsed, also in later chunks. Line filters alone with an explicit format and `--strict` run the engine with a query that matches nothing. | `strict_checks_every_record` |
+| astra major (structured.rs:620): `<?xml-stylesheet encoding=...?>` is read as the declaration | The target must be exactly `xml` followed by a blank; only the declaration's own pseudo-attributes are read. | `processing_instruction_is_not_the_declaration` |
+| astra major (emit.rs:216), Fable 3: `,` rules applied to XML | `Syntax::of(kind)` per format: `,` separators for JSON, JSON Lines, TOML (and YAML later); none for XML. | `tests/cases/xml_mode.case` |
+| astra major (emit.rs:34): many members on one line are quadratic | A `Columns` cache keeps the line start, the padding and the line end across the ordered members. 1 000 000 members on one line: linear (200 000 ones: 1.37 s before, 0.01 s after). | `many_members_on_one_line_take_linear_time` |
+| astra major (emit.rs:155): a member is copied to add LF | The sink takes borrowed parts (`line_parts`, `bulk_parts`): padding, the member bytes, and a separate line end. A 250 MB member: peak RSS 503 MB before, 253 MB after. | `many_members_on_one_line_take_linear_time`, unit tests in `sink.rs` and `color.rs` |
+| astra major (structured.rs:255): `--line-buffered` waits on the BOM probe | The probe reads only while the bytes so far can still be a byte-order mark. | `line_buffered_records_do_not_wait_for_more_input` |
+| astra minor: a complete scalar document (`"\u00e9"`) is text | A complete JSON value at the end of input is JSON, a scalar too. | `detect::tests::json_and_json_lines` |
+| Fable 4, astra choice 11: `-v` of the last JSON member leaves a trailing `,` | The `,` before the last member of a container is removed, also when it is on an earlier line, and also for a member inside a line. The line layout stays. | three cases in `json_output.case` |
+| Fable 5: white space before `<?xml` | The engine rejects it; the sniff falls back to text with no error. | `white_space_before_the_xml_declaration_is_text` |
+| Fable 6: 3.8 times the memory with a legacy `--encoding` | The whole document is decoded in two passes through a 16 KiB buffer: the first counts the UTF-8 length, the second fills an exact reserve. 250 MB JSON with `--encoding cp1251`: 957 MiB before, 480 MiB after. | `encodings_of_structured_input`, `one_output_encoding_for_each_run` |
+| Fable 7: a member inside a line gets LF in a CRLF file | The member gets the line ending of its source line (CR LF in a CRLF file); when its line ends right after it, the source line end is printed in place; at the end of input with no line end, LF. | `inline_member_gets_the_line_ending_of_its_line` |
+| Fable 8: the sniff waits on `[` with no line end | A start that is already not a prefix of a JSON value is text at once, also before the first line end. Each prefix of a valid line still waits. | `detect::tests::a_prefix_of_json_waits_and_an_invalid_start_does_not` |
+| Fable 9, astra validation: the property test misses spellings | The new oracle compares the default and `--strict` runs with a run that has no prefilter, on valid documents of all four formats with random spellings: XML references with up to 22 leading zeros, hex digits in both cases, predefined entities; JSON `\u` escapes, surrogate pairs, short escapes; TOML `\u` and `\U`. Options at random: `-F` or a regular expression, `-i`, `-v`, `-c`, `-n`, `-l`, `-p`, `-pp`, `-t`, `--cisco`, `-k`, `-V`. 6000 rounds. It found the old 12-byte limit. The first property test (6000 rounds, damaged input) now also has `-l` and `--cisco`; with `-l` the `--strict` reference is a `--strict` run with no prefilter. | `structured::property::*` |
+| Fable gap 3: a `.json` file that holds JSON Lines | A `.json` file (extension only) with a complete value on its first line and more than white space after that line is processed as JSON Lines; an error then names its line. | `json_file_with_json_lines_content`, `detect::tests::json_lines_in_a_json_file` |
+| Proposed `--strict` text | The help text is the review's text. | none (help text) |
+
+Items not fixed, with the reason:
+
+- Fable 6, in part: peak memory with a legacy encoding is two times the input (the raw bytes and the UTF-8 text), not one time. The raw bytes must stay, because a wrong sniff goes back to text from the first byte and a `.json` file with JSON Lines is read again as records.
+- Fable 8, in part: the sniff now decides at once, but text mode prints a line only when its line end comes, so `( printf '[needle no newline'; sleep 2; printf '\n' )` still shows the line after 2 s. This is the text-mode rule for all input.
+- Known limit that the ruling permits: a sniffed JSON Lines input with a bad record after two good records reports the error (`{}\n{}\nneedle text`); it does not go back to text.
+
+Merge of main (issue 08, output conversion, 94a9bdc): one conflict in `src/structured.rs`. The conversion path (`converting`, `output_converted`, `report_parse_error`, `convert_records`, `select(.., strict)`) is put into the reworked route: a wrong sniff with `-o` gives "--output (-o) requires structured input", and a `.json` file with JSON Lines is converted record by record.
+
+Checks at the final commit: `cargo test --release` 199 passed, 0 failed, 6 ignored; `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check` and `cargo check --target x86_64-pc-windows-msvc --all-targets` clean.
+
+Text-mode A/B against main 94a9bdc (`scripts/ab.py`, interleaved, low power mode; GB/s main, then this branch, then the ratio):
+
+| Pattern | Input | main | i09 | Ratio |
+|---|---|---:|---:|---:|
+| `router bgp 65042` | cisco_1gb.cfg | 10.27 | 10.30 | 1.00x |
+| `^router bgp 65042$` | cisco_1gb.cfg | 9.06 | 9.07 | 1.00x |
+| `^interface` | cisco_1gb.cfg | 1.38 | 1.38 | 1.00x |
+| `^interface` | all_match.cfg | 1.25 | 1.25 | 1.00x |
+| `-i ROUTER BGP 65042` | cisco_1gb.cfg | 4.88 | 4.88 | 1.00x |
+| `-p activate` | cisco_1gb.cfg | 5.35 | 5.36 | 1.00x |
+| `^router bgp 65042$` | cisco_250mb_crlf.cfg | 9.34 | 9.42 | 1.01x |
+| `interface[^Z]*65042` | cross_line_5mb.cfg | 0.96 | 0.96 | 1.01x |
+| `-t NEEDLE_AT_END` | huge_block_500mb.cfg | 0.84 | 0.83 | 1.00x |
+

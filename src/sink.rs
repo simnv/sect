@@ -55,6 +55,8 @@ pub struct Sink<W: Write> {
     highlight: Option<Matcher>,
     highlight_skip_blank: bool,
     flush_chunks: bool,
+    /// The parts of one line, joined for a line filter.
+    joined: Vec<u8>,
     out: Output<W>,
 }
 
@@ -99,6 +101,7 @@ impl<W: Write> Sink<W> {
             highlight,
             highlight_skip_blank: opts.highlight_skip_blank,
             flush_chunks: opts.flush_chunks,
+            joined: Vec::new(),
             out: Output {
                 w,
                 line_buffered: opts.line_buffered,
@@ -325,17 +328,55 @@ impl<W: Write> Sink<W> {
         self.out.color
     }
 
-    /// Outputs exactly one complete line as [`Sink::line`] does, with the
-    /// byte ranges `hits` (relative to the line) in color.
-    pub fn line_hits(
+    /// Outputs exactly one complete line that is the concatenation of
+    /// `parts` (borrowed pieces, for example padding, the bytes of a member
+    /// and an added LF), as [`Sink::line`] does. With `hits` (relative to
+    /// the concatenation), those ranges get color; without, the highlight
+    /// pattern does. The parts are joined only when a line filter or the
+    /// highlight pattern must see the whole line.
+    pub fn line_parts(
         &mut self,
-        line: &[u8],
+        parts: &[&[u8]],
         number: u64,
         matched: bool,
-        hits: &[Range<usize>],
+        hits: Option<&[Range<usize>]>,
     ) -> io::Result<()> {
-        if self.out.stop || !self.keeps(content(line)) {
+        if self.out.stop {
             return Ok(());
+        }
+        let mut joined = std::mem::take(&mut self.joined);
+        joined.clear();
+        let result = self.line_parts_with(parts, number, matched, hits, &mut joined);
+        self.joined = joined;
+        result
+    }
+
+    fn line_parts_with(
+        &mut self,
+        parts: &[&[u8]],
+        number: u64,
+        matched: bool,
+        hits: Option<&[Range<usize>]>,
+        joined: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        let join = |joined: &mut Vec<u8>| {
+            if joined.is_empty() {
+                for part in parts {
+                    joined.extend_from_slice(part);
+                }
+            }
+        };
+        if self.include.is_some() || self.exclude.is_some() {
+            let keep = match content_of(parts) {
+                Some(c) => self.keeps(c),
+                None => {
+                    join(joined);
+                    self.keeps(content(joined))
+                }
+            };
+            if !keep {
+                return Ok(());
+            }
         }
         if self.files_with_matches {
             return self.out.mark_file_matched();
@@ -348,9 +389,53 @@ impl<W: Write> Sink<W> {
             }
             None => {
                 let numbers = self.numbers.then_some((number, matched));
-                self.out.line_spans(line, numbers, hits)
+                match (hits, &self.highlight) {
+                    (None, Some(m)) => {
+                        join(joined);
+                        self.out
+                            .line(joined, numbers, Some(m), self.highlight_skip_blank)
+                    }
+                    _ => self.out.line_spans(parts, numbers, hits.unwrap_or(&[])),
+                }
             }
         }
+    }
+
+    /// Outputs complete lines that are the concatenation of `parts`, with
+    /// no line filters, line numbers or color (the caller checks
+    /// [`Sink::plain`]).
+    pub fn bulk_parts(&mut self, parts: &[&[u8]]) -> io::Result<()> {
+        if self.out.stop || self.count == Some(Count::Sections) {
+            return Ok(());
+        }
+        let Some(last) = parts.iter().rev().find(|p| !p.is_empty()) else {
+            return Ok(());
+        };
+        if self.files_with_matches {
+            return self.out.mark_file_matched();
+        }
+        if self.count.is_some() {
+            let lf: u64 = parts.iter().map(|p| count_lf(p)).sum();
+            self.out.n += lf + u64::from(last.last() != Some(&b'\n'));
+            return Ok(());
+        }
+        self.out.begin()?;
+        for part in parts {
+            self.out.w.write_all(part)?;
+        }
+        self.out.ends_lf = last.last() == Some(&b'\n');
+        self.out.n += 1;
+        if self.out.line_buffered {
+            self.out.w.flush()?;
+        }
+        Ok(())
+    }
+
+    /// True if lines can go to [`Sink::bulk_parts`]: no line filters, line
+    /// numbers or color.
+    #[inline]
+    pub fn plain(&self) -> bool {
+        !self.has_filters() && !self.line_numbers() && !self.out.color
     }
 
     /// Called after each input chunk.
@@ -431,7 +516,7 @@ impl<W: Write> Output<W> {
 
     fn line_spans(
         &mut self,
-        line: &[u8],
+        parts: &[&[u8]],
         number: Option<(u64, bool)>,
         hits: &[Range<usize>],
     ) -> io::Result<()> {
@@ -442,8 +527,9 @@ impl<W: Write> Output<W> {
             buf[20] = if matched { b':' } else { b'-' };
             self.w.write_all(&buf[20 - digits..])?;
         }
-        crate::color::write_spans_line(&mut self.w, line, hits)?;
-        self.ends_lf = line.last() == Some(&b'\n');
+        crate::color::write_spans_parts(&mut self.w, parts, hits)?;
+        let last = parts.iter().rev().find(|p| !p.is_empty());
+        self.ends_lf = last.is_some_and(|p| p.last() == Some(&b'\n'));
         self.n += 1;
         if self.line_buffered {
             self.w.flush()?;
@@ -476,6 +562,19 @@ impl<W: Write> Output<W> {
             self.w.flush()?;
         }
         Ok(())
+    }
+}
+
+/// The content (without the line ending) of the line that is the
+/// concatenation of `parts`, if it is one borrowed slice: one non-empty
+/// part, or a part and a separate LF.
+fn content_of<'a>(parts: &[&'a [u8]]) -> Option<&'a [u8]> {
+    let mut nonempty = parts.iter().copied().filter(|p| !p.is_empty());
+    let first = nonempty.next().unwrap_or(b"");
+    match (nonempty.next(), nonempty.next()) {
+        (None, _) => Some(content(first)),
+        (Some(b"\n"), None) if first.last() != Some(&b'\r') => Some(first),
+        _ => None,
     }
 }
 

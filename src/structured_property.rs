@@ -251,7 +251,7 @@ fn damage(rng: &mut Rng, doc: &mut Vec<u8>) {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Run {
     out: Vec<u8>,
     messages: Vec<String>,
@@ -270,6 +270,7 @@ fn run(cfg: &Config, numbers: bool, input: &[u8], prefilter: bool) -> Run {
         SinkOptions {
             line_numbers: numbers,
             count,
+            files_with_matches: cfg.files_with_matches,
             ..SinkOptions::default()
         },
     );
@@ -297,19 +298,31 @@ fn run(cfg: &Config, numbers: bool, input: &[u8], prefilter: bool) -> Run {
     }
 }
 
-/// Each output byte comes from the input in order. An LF can be added
-/// where the input has no LF at that point (after a member inside a line),
-/// and blanks at the start of an output line (the column of a member).
+/// Each output byte comes from the input in order. A line end (LF, or
+/// CR LF as in its source line) can be added where the input has none at
+/// that point (after a member inside a line), and blanks at the start of
+/// an output line (the column of a member).
 fn from_input(out: &[u8], input: &[u8], added_lf: bool) -> bool {
     let mut j = 0;
     let mut line_start = true;
-    for &b in out {
+    let mut i = 0;
+    while i < out.len() {
+        let b = out[i];
+        i += 1;
         // Blanks at the start of a line can be added (a member inside a
         // line keeps its column).
         if line_start && added_lf && (b == b' ' || b == b'\t') {
             continue;
         }
         line_start = b == b'\n';
+        if added_lf && b == b'\r' && out.get(i) == Some(&b'\n') {
+            if input[j.min(input.len())..].starts_with(b"\r\n") {
+                j += 2;
+            }
+            i += 1;
+            line_start = true;
+            continue;
+        }
         if b == b'\n' && added_lf {
             if input.get(j) == Some(&b'\n') {
                 j += 1;
@@ -356,6 +369,7 @@ fn prefilter_and_strict_keep_the_results() {
             fixed_strings: rng.chance(10),
             invert: rng.chance(30),
             count: rng.chance(10),
+            files_with_matches: rng.chance(10),
             keys_only: rng.chance(15),
             format: match kind {
                 Kind::Json => Format::Json,
@@ -372,16 +386,26 @@ fn prefilter_and_strict_keep_the_results() {
             ..Config::default()
         };
         cfg.values_only = !cfg.keys_only && rng.chance(15);
+        // --cisco with -F is a usage error.
+        cfg.cisco = !cfg.fixed_strings && rng.chance(10);
         let numbers = rng.chance(20);
         let reference = run(&cfg, numbers, &doc, false);
         let fast = run(&cfg, numbers, &doc, true);
         cfg.strict = true;
         let strict = run(&cfg, numbers, &doc, true);
+        // -l stops at the first selection; with --strict the check goes on.
+        let strict_reference = if cfg.files_with_matches {
+            run(&cfg, numbers, &doc, false)
+        } else {
+            reference.clone()
+        };
         let context = || {
             format!(
-                "round {round}, {kind:?}, {:?}, invert {}, keys {}, values {}, scope {:?}, case {}, fixed {}\n--- input\n{}",
+                "round {round}, {kind:?}, {:?}, invert {}, -l {}, cisco {}, keys {}, values {}, scope {:?}, case {}, fixed {}\n--- input\n{}",
                 cfg.patterns,
                 cfg.invert,
+                cfg.files_with_matches,
+                cfg.cisco,
                 cfg.keys_only,
                 cfg.values_only,
                 cfg.select,
@@ -390,13 +414,18 @@ fn prefilter_and_strict_keep_the_results() {
                 String::from_utf8_lossy(&doc)
             )
         };
-        assert_eq!(strict, reference, "--strict differs: {}", context());
+        assert!(
+            !(reference.failed && reference.messages.is_empty()),
+            "the options were not accepted: {}",
+            context()
+        );
+        assert_eq!(strict, strict_reference, "--strict differs: {}", context());
         if !reference.failed {
             assert_eq!(fast, reference, "the prefilter differs: {}", context());
         } else if fast != reference {
             skipped_errors += 1;
         }
-        if !numbers && !cfg.count {
+        if !numbers && !cfg.count && !cfg.files_with_matches {
             assert!(
                 from_input(&reference.out, &doc, !cfg.invert),
                 "output bytes not from the input: {}\n--- output\n{}",
@@ -410,4 +439,192 @@ fn prefilter_and_strict_keep_the_results() {
     // Without --strict the prefilter skips some broken documents.
     assert!(checked[0] > 1000 && checked[3] > 500, "{checked:?}");
     assert!(skipped_errors > 50, "{skipped_errors}");
+}
+
+/// Characters of the spelled texts: ASCII, two-byte, four-byte, and the
+/// characters that need an escape or a reference in some format.
+const CHARS: &[char] = &[
+    'a', 'b', 'A', 'x', 'é', '😀', '/', '&', '<', '>', '"', '\'', '\\', ' ', '1',
+];
+
+fn hex(rng: &mut Rng, value: u32, width: usize) -> String {
+    let text = format!("{value:0width$x}");
+    if rng.chance(50) {
+        text.to_uppercase()
+    } else {
+        text
+    }
+}
+
+fn json_spelling(rng: &mut Rng, c: char) -> String {
+    let must = matches!(c, '"' | '\\');
+    match rng.below(4) {
+        0 if !must => c.to_string(),
+        1 if matches!(c, '"' | '\\' | '/') => format!("\\{c}"),
+        _ => {
+            let mut units = [0u16; 2];
+            c.encode_utf16(&mut units)
+                .iter()
+                .map(|&u| format!("\\u{}", hex(rng, u32::from(u), 4)))
+                .collect()
+        }
+    }
+}
+
+fn xml_spelling(rng: &mut Rng, c: char, attribute: bool) -> String {
+    let must = matches!(c, '&' | '<') || (attribute && c == '"');
+    let zeros = "0".repeat(rng.below(3) * rng.below(12));
+    match rng.below(4) {
+        0 if !must => c.to_string(),
+        1 => match c {
+            '&' => "&amp;".into(),
+            '<' => "&lt;".into(),
+            '>' => "&gt;".into(),
+            '"' => "&quot;".into(),
+            '\'' => "&apos;".into(),
+            _ => format!("&#{zeros}{};", u32::from(c)),
+        },
+        2 => format!("&#{zeros}{};", u32::from(c)),
+        _ => format!("&#x{zeros}{};", hex(rng, u32::from(c), 1)),
+    }
+}
+
+fn toml_spelling(rng: &mut Rng, c: char) -> String {
+    let must = matches!(c, '"' | '\\');
+    match rng.below(4) {
+        0 if !must => c.to_string(),
+        1 if must => format!("\\{c}"),
+        2 if u32::from(c) <= 0xffff => format!("\\u{}", hex(rng, u32::from(c), 4)),
+        _ => format!("\\U{}", hex(rng, u32::from(c), 8)),
+    }
+}
+
+fn spelled(rng: &mut Rng, text: &str, spell: &mut dyn FnMut(&mut Rng, char) -> String) -> String {
+    text.chars().map(|c| spell(rng, c)).collect()
+}
+
+/// The prefilter decides exactly as the engine: for valid documents with
+/// random spellings of the same text (raw characters, escapes, references
+/// with leading zeros, hex and decimal, hex digits in both cases), the
+/// default output and status equal a run without prefilter.
+#[test]
+fn prefilter_matches_the_engine_on_spellings() {
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    for round in 0..6000 {
+        let texts: Vec<String> = (0..4)
+            .map(|_| {
+                (0..rng.below(5) + 1)
+                    .map(|_| CHARS[rng.below(CHARS.len())])
+                    .collect()
+            })
+            .collect();
+        let kind = [Kind::Json, Kind::Jsonl, Kind::Toml, Kind::Xml][round % 4];
+        let doc = match kind {
+            Kind::Json => {
+                let mut d = String::from("{");
+                for (i, t) in texts.iter().enumerate() {
+                    let key = spelled(&mut rng, t, &mut json_spelling);
+                    let value = spelled(&mut rng, &texts[(i + 1) % 4], &mut json_spelling);
+                    d.push_str(&format!(
+                        "{}\"{key}\": [\"{value}\"]",
+                        if i > 0 { ",\n " } else { "\n " }
+                    ));
+                }
+                d + "\n}\n"
+            }
+            Kind::Jsonl => texts
+                .iter()
+                .map(|t| {
+                    let v = spelled(&mut rng, t, &mut json_spelling);
+                    format!("{{\"k\":\"{v}\"}}\n")
+                })
+                .collect(),
+            Kind::Toml => texts
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    let v = spelled(&mut rng, t, &mut toml_spelling);
+                    format!("k{i} = \"{v}\"\n")
+                })
+                .collect(),
+            _ => {
+                let mut d = String::from("<r>\n");
+                for t in &texts {
+                    let a = spelled(&mut rng, t, &mut |r, c| xml_spelling(r, c, true));
+                    let v = spelled(&mut rng, t.trim(), &mut |r, c| xml_spelling(r, c, false));
+                    d.push_str(&format!("  <e a=\"{a}\">{v}</e>\n"));
+                }
+                d + "</r>\n"
+            }
+        };
+        let source = &texts[rng.below(4)];
+        let chars: Vec<char> = source.chars().collect();
+        let from = rng.below(chars.len());
+        let to = from + 1 + rng.below(chars.len() - from);
+        let literal: String = chars[from..to].iter().collect();
+        let fixed = rng.chance(50);
+        let literal = if fixed {
+            literal
+        } else {
+            // The same literal as a regular expression, with an optional
+            // part that has no required literal.
+            let escaped = regex_syntax::escape(&literal);
+            match rng.below(4) {
+                0 => format!("{escaped}(x)?"),
+                1 => format!("(?:{escaped}|zz)"),
+                _ => escaped,
+            }
+        };
+        let numbers = rng.chance(20);
+        let mut cfg = Config {
+            patterns: vec![if rng.chance(10) { "zz".into() } else { literal }],
+            fixed_strings: fixed,
+            ignore_case: rng.chance(20),
+            invert: rng.chance(30),
+            count: rng.chance(15),
+            files_with_matches: rng.chance(15),
+            cisco: !fixed && rng.chance(15),
+            select: match rng.below(5) {
+                0 => Select::Parent(1),
+                1 => Select::Parent(2),
+                2 => Select::Top,
+                _ => Select::Own,
+            },
+            keys_only: rng.chance(15),
+            format: match kind {
+                Kind::Json => Format::Json,
+                Kind::Jsonl => Format::Jsonl,
+                Kind::Toml => Format::Toml,
+                _ => Format::Xml,
+            },
+            ..Config::default()
+        };
+        cfg.values_only = !cfg.keys_only && rng.chance(15);
+        let reference = run(&cfg, numbers, doc.as_bytes(), false);
+        assert!(
+            !reference.failed,
+            "invalid generated document {:?}: {doc}",
+            reference.messages
+        );
+        let context = || {
+            format!(
+                "round {round}, {kind:?}, {:?}, fixed {}, case {}, invert {}, count {}, -l {}, cisco {}, scope {:?}, keys {}, values {}, numbers {numbers}\n{doc}",
+                cfg.patterns,
+                cfg.fixed_strings,
+                cfg.ignore_case,
+                cfg.invert,
+                cfg.count,
+                cfg.files_with_matches,
+                cfg.cisco,
+                cfg.select,
+                cfg.keys_only,
+                cfg.values_only,
+            )
+        };
+        let fast = run(&cfg, numbers, doc.as_bytes(), true);
+        assert_eq!(fast, reference, "{}", context());
+        cfg.strict = true;
+        let strict = run(&cfg, numbers, doc.as_bytes(), true);
+        assert_eq!(strict, reference, "--strict, {}", context());
+    }
 }

@@ -29,7 +29,7 @@ use memchr::memrchr;
 
 use crate::cli::{Config, Format, OutputFormat};
 use crate::detect::{self, Kind, SNIFF_LEN, Sniff};
-use crate::emit::{Emitter, LineCursor};
+use crate::emit::{Emitter, LineCursor, Syntax};
 use crate::format::{FormatError, Query, Scope, Selection};
 use crate::lines::{content, line_end};
 use crate::matcher::{MatchOptions, Matcher, Target};
@@ -76,6 +76,17 @@ pub(crate) enum Route<'p, R> {
     Done(Result<(), text::Error>),
 }
 
+/// Where the format of an input comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// `-f` (or text mode).
+    Option,
+    /// The file name extension.
+    Extension,
+    /// The sniff of the first bytes.
+    Sniff,
+}
+
 #[derive(Clone, Copy)]
 enum Mode {
     Text,
@@ -99,8 +110,7 @@ pub(crate) struct Structured<'c> {
     #[cfg(test)]
     messages: Vec<String>,
     emitter: Emitter,
-    doc: Vec<u8>,
-    decoded: String,
+    decoded: Vec<u8>,
     chunk: Vec<u8>,
     scratch: Vec<u8>,
     window: String,
@@ -109,19 +119,21 @@ pub(crate) struct Structured<'c> {
 impl<'c> Structured<'c> {
     pub(crate) fn new(cfg: &'c Config) -> Structured<'c> {
         let range = cfg.begin.is_some() || cfg.until.is_some();
-        let mode = if cfg.patterns.is_empty() {
-            // No section pattern: all lines pass, as in text mode.
-            Mode::Text
-        } else {
-            match cfg.format {
-                Format::Text => Mode::Text,
-                Format::Auto if range => Mode::Text,
-                Format::Auto => Mode::Auto,
-                Format::Json => Mode::Fixed(Kind::Json),
-                Format::Jsonl => Mode::Fixed(Kind::Jsonl),
-                Format::Toml => Mode::Fixed(Kind::Toml),
-                Format::Xml => Mode::Fixed(Kind::Xml),
-            }
+        let fixed = match cfg.format {
+            Format::Text | Format::Auto => None,
+            Format::Json => Some(Kind::Json),
+            Format::Jsonl => Some(Kind::Jsonl),
+            Format::Toml => Some(Kind::Toml),
+            Format::Xml => Some(Kind::Xml),
+        };
+        let mode = match (fixed, cfg.patterns.is_empty()) {
+            // No section pattern: all lines pass, as in text mode. With an
+            // explicit format and --strict, the input is also parsed.
+            (Some(kind), true) if cfg.strict => Mode::Fixed(kind),
+            (_, true) => Mode::Text,
+            (Some(kind), false) => Mode::Fixed(kind),
+            (None, false) if cfg.format == Format::Text || range => Mode::Text,
+            (None, false) => Mode::Auto,
         };
         Structured {
             cfg,
@@ -134,8 +146,7 @@ impl<'c> Structured<'c> {
             #[cfg(test)]
             messages: Vec::new(),
             emitter: Emitter::default(),
-            doc: Vec::new(),
-            decoded: String::new(),
+            decoded: Vec::new(),
             chunk: Vec::new(),
             scratch: Vec::new(),
             window: String::new(),
@@ -158,33 +169,61 @@ impl<'c> Structured<'c> {
             inner: source,
             eof: false,
         };
-        let kind = match self.mode {
-            Mode::Text => None,
-            Mode::Fixed(kind) => Some(kind),
+        let (kind, origin) = match self.mode {
+            Mode::Text => (None, Origin::Option),
+            Mode::Fixed(kind) => (Some(kind), Origin::Option),
             Mode::Auto => match path.and_then(detect::by_extension) {
-                Some(Kind::Yaml) => None,
-                Some(kind) => Some(kind),
+                Some(Kind::Yaml) => (None, Origin::Extension),
+                Some(kind) => (Some(kind), Origin::Extension),
                 None => match self.sniff(&mut source, prefix) {
-                    Ok(kind) => kind,
+                    Ok(kind) => (kind, Origin::Sniff),
                     Err(e) => return Route::Done(Err(text::Error::Input(e))),
                 },
             },
         };
-        match kind {
-            None if self.cfg.output.is_some() => {
-                Route::Done(Err(text::Error::Input(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "--output (-o) requires structured input",
-                ))))
-            }
-            None => {
-                let prefix: &'p Vec<u8> = prefix;
-                Route::Text(prefix.as_slice().chain(source))
-            }
-            Some(kind) => {
-                Route::Done(self.process(kind, label, prefix, source, sink, select_output))
+        let Some(kind) = kind else {
+            return self.text(prefix, source);
+        };
+        if let Err(msg) = self.prepare() {
+            crate::report(&[msg.as_bytes()]);
+            self.failed = true;
+            return Route::Done(Ok(()));
+        }
+        // Enough bytes for a byte-order mark, and no more: a short record
+        // with --line-buffered must not wait for more input.
+        while bom_open(prefix) && !source.eof {
+            if let Err(e) = read_some(&mut source, prefix, 4) {
+                return Route::Done(Err(text::Error::Input(e)));
             }
         }
+        if kind == Kind::Jsonl {
+            return Route::Done(self.stream(label, prefix, source, sink, select_output));
+        }
+        match self.whole(
+            kind,
+            label,
+            prefix,
+            &mut source,
+            sink,
+            select_output,
+            origin,
+        ) {
+            Some(result) => Route::Done(result),
+            // The sniff was wrong: the whole input goes to text mode.
+            None => self.text(prefix, source),
+        }
+    }
+
+    /// The input as text: `prefix`, then the rest of `source`. Conversion
+    /// (`-o`) needs structured input.
+    fn text<'p, R: Read>(&self, prefix: &'p [u8], source: Fused<R>) -> Route<'p, R> {
+        if self.cfg.output.is_some() {
+            return Route::Done(Err(text::Error::Input(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--output (-o) requires structured input",
+            ))));
+        }
+        Route::Text(prefix.chain(source))
     }
 
     /// Reads at most [`SNIFF_LEN`] bytes into `prefix`, only while the
@@ -243,112 +282,101 @@ impl<'c> Structured<'c> {
         Ok(())
     }
 
-    fn process<R: Read, W: Write>(
-        &mut self,
-        kind: Kind,
-        label: &[u8],
-        prefix: &mut Vec<u8>,
-        mut source: Fused<R>,
-        sink: &mut Sink<W>,
-        select_output: &impl Fn(&mut W, InputEncoding),
-    ) -> Result<(), text::Error> {
-        if let Err(msg) = self.prepare() {
-            crate::report(&[msg.as_bytes()]);
-            self.failed = true;
-            return Ok(());
-        }
-        // Enough bytes for a byte-order mark.
-        while prefix.len() < 4 && !source.eof {
-            read_some(&mut source, prefix, 4).map_err(text::Error::Input)?;
-        }
-        if kind == Kind::Jsonl {
-            self.stream(label, prefix, source, sink, select_output)
-        } else {
-            self.whole(kind, label, prefix, source, sink, select_output)
-        }
-    }
-
-    /// JSON, TOML, XML: one document, read to the end.
+    /// JSON, TOML, XML: one document, read to the end into `doc` (which
+    /// holds the bytes read so far). Returns `None` if `sniffed` and the
+    /// document does not parse: then nothing is written, and the caller
+    /// reads `doc` as text.
+    #[allow(clippy::too_many_arguments)]
     fn whole<R: Read, W: Write>(
         &mut self,
         kind: Kind,
         label: &[u8],
-        prefix: &[u8],
-        mut source: Fused<R>,
+        doc: &mut Vec<u8>,
+        source: &mut Fused<R>,
         sink: &mut Sink<W>,
         select_output: &impl Fn(&mut W, InputEncoding),
-    ) -> Result<(), text::Error> {
-        let mut doc = std::mem::take(&mut self.doc);
-        doc.clear();
-        doc.extend_from_slice(prefix);
-        let read = source.read_to_end(&mut doc);
-        let result = read.map_err(text::Error::Input).and_then(|_| {
-            let mut info = InputEncoding::of(self.cfg.encoding, &doc);
-            if kind == Kind::Xml
-                && info.encoding() == UTF_8
-                && info.mark_len() == 0
-                && self.cfg.encoding.is_none()
-                && let Some(declared) = xml_declared(&doc).map_err(|msg| {
-                    text::Error::Input(io::Error::new(io::ErrorKind::InvalidData, msg))
-                })?
-            {
-                info = InputEncoding::unmarked(declared);
+        origin: Origin,
+    ) -> Option<Result<(), text::Error>> {
+        if let Err(e) = source.read_to_end(doc) {
+            return Some(Err(text::Error::Input(e)));
+        }
+        let doc: &[u8] = doc;
+        let mut info = InputEncoding::of(self.cfg.encoding, doc);
+        if kind == Kind::Xml
+            && info.encoding() == UTF_8
+            && info.mark_len() == 0
+            && self.cfg.encoding.is_none()
+        {
+            match xml_declared(doc) {
+                Ok(Some(declared)) => info = InputEncoding::unmarked(declared),
+                Ok(None) => {}
+                Err(msg) => {
+                    let e = io::Error::new(io::ErrorKind::InvalidData, msg);
+                    return Some(Err(text::Error::Input(e)));
+                }
             }
-            select_output(sink.writer_mut(), info);
-            let (encoding, skip) = convert(info);
-            let Some(encoding) = encoding else {
-                return self
-                    .document(kind, &doc[skip..], label, sink)
-                    .map_err(text::Error::Output);
-            };
-            let mut body = &doc[skip..];
-            let incomplete = is_utf16(encoding) && body.len() % 2 == 1;
-            if incomplete {
-                body = &body[..body.len() - 1];
+        }
+        let (encoding, skip) = convert(info);
+        let mut body = &doc[skip..];
+        let incomplete = encoding.is_some_and(is_utf16) && body.len() % 2 == 1;
+        if incomplete {
+            body = &body[..body.len() - 1];
+        }
+        let mut decoded = std::mem::take(&mut self.decoded);
+        let text: &[u8] = match encoding {
+            None => body,
+            Some(encoding) => {
+                decode_whole(encoding, body, &mut decoded);
+                &decoded
             }
-            let mut decoded = std::mem::take(&mut self.decoded);
-            decode_into(
-                &mut encoding.new_decoder_without_bom_handling(),
-                body,
-                &mut decoded,
-                true,
-            );
-            let result = self.document(kind, decoded.as_bytes(), label, sink);
+        };
+        if kind == Kind::Json && origin == Origin::Extension && detect::json_lines_in_json(text) {
             self.decoded = decoded;
-            result.map_err(text::Error::Output)?;
-            if incomplete {
-                sink.flush().map_err(text::Error::Output)?;
-                return Err(incomplete_utf16());
+            let none: &[u8] = &[];
+            let source = Fused {
+                inner: none,
+                eof: true,
+            };
+            return Some(self.stream(label, doc, source, sink, select_output));
+        }
+        let converting = self.converting();
+        let strict = self.cfg.strict || (converting && self.cfg.invert);
+        let selection = self.select(kind, text, strict);
+        let result = if origin == Origin::Sniff && selection.error.is_some() {
+            None
+        } else {
+            select_output(sink.writer_mut(), info);
+            let written = if converting {
+                self.output_converted(kind, text, &selection, label, 1, sink)
+            } else {
+                self.output(kind, text, &selection, label, 1, sink)
             }
-            Ok(())
-        });
-        self.doc = doc;
+            .and_then(|()| sink.chunk_done());
+            Some(match written {
+                Err(e) => Err(text::Error::Output(e)),
+                Ok(()) if incomplete => match sink.flush() {
+                    Err(e) => Err(text::Error::Output(e)),
+                    Ok(()) => Err(incomplete_utf16()),
+                },
+                Ok(()) => Ok(()),
+            })
+        };
+        self.decoded = decoded;
         result
     }
 
-    /// Runs the engine on one UTF-8 document and writes its output.
-    fn document<W: Write>(
-        &mut self,
-        kind: Kind,
-        doc: &[u8],
-        label: &[u8],
-        sink: &mut Sink<W>,
-    ) -> io::Result<()> {
-        if self.converting() {
-            let selection = self.select(kind, doc, self.cfg.strict || self.cfg.invert);
-            self.output_converted(kind, doc, &selection, label, 1, sink)?;
-        } else {
-            let selection = self.select(kind, doc, self.cfg.strict);
-            self.output(kind, doc, &selection, label, 1, sink)?;
-        }
-        sink.chunk_done()
+    /// True if the output is the input without the members: `-v`, or no
+    /// section pattern (all lines pass).
+    fn passes_lines(&self) -> bool {
+        self.cfg.invert || self.cfg.patterns.is_empty()
     }
 
     fn converting(&self) -> bool {
         self.cfg.output.is_some() && !self.cfg.count && !self.cfg.files_with_matches
     }
 
-    /// The engine result for one document; the prefilter can skip it.
+    /// The engine result for one document; the prefilter can skip it
+    /// unless `strict`.
     fn select(&mut self, kind: Kind, doc: &[u8], strict: bool) -> Selection {
         if doc
             .iter()
@@ -366,6 +394,9 @@ impl<'c> Structured<'c> {
         let matcher = self.matcher.as_ref().expect("prepared");
         let test = |text: &[u8]| matcher.is_match(text);
         let never = |_: &[u8]| false;
+        // Without a section pattern (--strict with line filters) the engine
+        // only checks the syntax.
+        let candidate = candidate && !self.cfg.patterns.is_empty();
         let query = Query {
             is_match: if candidate { &test } else { &never },
             keys: !self.cfg.values_only,
@@ -395,20 +426,28 @@ impl<'c> Structured<'c> {
         first_line: u64,
         sink: &mut Sink<W>,
     ) -> io::Result<()> {
-        let comments = kind == Kind::Toml;
-        if self.cfg.invert {
-            let upto = match &selection.error {
-                None => doc.len(),
-                Some(e) => memrchr(b'\n', &doc[..e.offset]).map_or(0, |i| i + 1),
-            };
-            self.emitter
-                .inverted(doc, &selection.members, comments, upto, first_line, sink)?;
+        let syntax = Syntax::of(kind);
+        let upto = match &selection.error {
+            None => doc.len(),
+            Some(e) => memrchr(b'\n', &doc[..e.offset]).map_or(0, |i| i + 1),
+        };
+        if self.passes_lines() {
+            let matched = self.cfg.patterns.is_empty();
+            self.emitter.inverted(
+                doc,
+                &selection.members,
+                syntax,
+                upto,
+                first_line,
+                matched,
+                sink,
+            )?;
         } else {
             self.emitter.selected(
                 doc,
                 &selection.members,
                 &selection.hits,
-                comments,
+                syntax,
                 first_line,
                 sink,
             )?;
@@ -552,7 +591,9 @@ impl<'c> Structured<'c> {
                     line = self
                         .chunk_records(label, &buf[..end], line, sink)
                         .map_err(text::Error::Output)?;
-                    if sink.should_stop() {
+                    // -l can stop at the first match, but --strict checks
+                    // all records.
+                    if sink.should_stop() && !self.cfg.strict {
                         return Ok(());
                     }
                     buf.copy_within(end..filled, 0);
@@ -585,7 +626,8 @@ impl<'c> Structured<'c> {
             return self.convert_records(label, chunk, first_line, sink);
         }
         let fast = self.prefilter.is_some() && !self.cfg.strict;
-        let invert = self.cfg.invert;
+        let invert = self.passes_lines();
+        let mark = self.cfg.patterns.is_empty();
         let mut lines = LineCursor::new(first_line);
         // -v: the start of the lines that are output unchanged.
         let mut kept = 0;
@@ -625,7 +667,7 @@ impl<'c> Structured<'c> {
             if invert {
                 if kept < start {
                     let number = lines.line_at(chunk, kept);
-                    sink.lines(&chunk[kept..start], number, false)?;
+                    sink.lines(&chunk[kept..start], number, mark)?;
                 }
                 kept = end;
             }
@@ -638,13 +680,13 @@ impl<'c> Structured<'c> {
                 number,
                 sink,
             )?;
-            if sink.should_stop() {
+            if sink.should_stop() && !self.cfg.strict {
                 return Ok(0);
             }
         }
         if invert && kept < chunk.len() {
             let number = lines.line_at(chunk, kept);
-            sink.lines(&chunk[kept..], number, false)?;
+            sink.lines(&chunk[kept..], number, mark)?;
         }
         sink.chunk_done()?;
         Ok(lines.line_at(chunk, chunk.len()))
@@ -706,33 +748,52 @@ fn convert(info: InputEncoding) -> (Option<&'static Encoding>, usize) {
 /// The encoding that the XML declaration names, if it is not UTF-8. A
 /// UTF-16 name is ignored: the declaration was read as ASCII.
 fn xml_declared(doc: &[u8]) -> Result<Option<&'static Encoding>, String> {
+    // The declaration: `<?xml` and a blank (not `<?xml-stylesheet`), at
+    // the very start of the document, up to `?>`.
     let Some(rest) = doc.strip_prefix(b"<?xml") else {
         return Ok(None);
     };
-    let end = memchr::memmem::find(rest, b"?>").unwrap_or(rest.len().min(256));
-    let decl = &rest[..end];
-    let Some(at) = memchr::memmem::find(decl, b"encoding") else {
+    if !rest.first().is_some_and(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    let Some(end) = memchr::memmem::find(rest, b"?>") else {
         return Ok(None);
     };
-    let mut value = decl[at + 8..].trim_ascii_start();
-    let Some(after) = value.strip_prefix(b"=") else {
-        return Ok(None);
-    };
-    value = after.trim_ascii_start();
-    let Some(&quote) = value.first().filter(|&&q| q == b'"' || q == b'\'') else {
-        return Ok(None);
-    };
-    let Some(close) = memchr::memchr(quote, &value[1..]) else {
-        return Ok(None);
-    };
-    let label = &value[1..1 + close];
-    match Encoding::for_label(label) {
-        Some(e) if e == UTF_8 || is_utf16(e) => Ok(None),
-        Some(e) => Ok(Some(e)),
-        None => Err(format!(
-            "unknown encoding '{}' in the XML declaration (use --encoding)",
-            String::from_utf8_lossy(label)
-        )),
+    // Its pseudo-attributes: name = "value" or 'value'.
+    let mut text = &rest[..end];
+    loop {
+        text = text.trim_ascii_start();
+        let name_end = text
+            .iter()
+            .position(|&b| b == b'=' || b.is_ascii_whitespace())
+            .unwrap_or(text.len());
+        if name_end == 0 {
+            return Ok(None);
+        }
+        let name = &text[..name_end];
+        let Some(after) = text[name_end..].trim_ascii_start().strip_prefix(b"=") else {
+            return Ok(None);
+        };
+        let after = after.trim_ascii_start();
+        let Some(&quote) = after.first().filter(|&&q| q == b'"' || q == b'\'') else {
+            return Ok(None);
+        };
+        let Some(close) = memchr::memchr(quote, &after[1..]) else {
+            return Ok(None);
+        };
+        let value = &after[1..1 + close];
+        text = &after[close + 2..];
+        if name != b"encoding" {
+            continue;
+        }
+        return match Encoding::for_label(value) {
+            Some(e) if e == UTF_8 || is_utf16(e) => Ok(None),
+            Some(e) => Ok(Some(e)),
+            None => Err(format!(
+                "unknown encoding '{}' in the XML declaration (use --encoding)",
+                String::from_utf8_lossy(value)
+            )),
+        };
     }
 }
 
@@ -745,6 +806,36 @@ fn decode_into(decoder: &mut Decoder, src: &[u8], out: &mut String, last: bool) 
     out.reserve(need);
     let (_, read, _) = decoder.decode_to_string(src, out, last);
     debug_assert_eq!(read, src.len());
+}
+
+/// Converts a whole document to UTF-8 with an exact reserve: a first pass
+/// counts the output length (review: a reserve of 3 bytes for each input
+/// byte made a legacy document use 3.8 times its size).
+fn decode_whole(encoding: &'static Encoding, src: &[u8], out: &mut Vec<u8>) {
+    // The decoder can stop with output space left (it reserves the worst
+    // case for the next piece): decode through a buffer in both passes.
+    let mut piece = [0u8; 16 * 1024];
+    let mut pass = |out: &mut dyn FnMut(&[u8])| {
+        let mut decoder = encoding.new_decoder_without_bom_handling();
+        let mut at = 0;
+        loop {
+            let (result, read, written, _) = decoder.decode_to_utf8(&src[at..], &mut piece, true);
+            at += read;
+            out(&piece[..written]);
+            if result == encoding_rs::CoderResult::InputEmpty {
+                break;
+            }
+        }
+    };
+    let mut len = 0;
+    pass(&mut |bytes| len += bytes.len());
+    if out.capacity() > 2 * len + 1024 {
+        *out = Vec::new();
+    }
+    out.clear();
+    out.reserve_exact(len);
+    pass(&mut |bytes| out.extend_from_slice(bytes));
+    debug_assert_eq!(out.len(), len);
 }
 
 /// A reader that converts its source to UTF-8.
@@ -843,6 +934,15 @@ mod tests {
     fn xml_declaration() {
         use encoding_rs::WINDOWS_1251;
         assert_eq!(xml_declared(b"<a/>"), Ok(None));
+        assert_eq!(
+            xml_declared(b"<?xml-stylesheet encoding=\"madeup\"?>"),
+            Ok(None)
+        );
+        assert_eq!(xml_declared(b"<?xml version=\"encoding\"?>"), Ok(None));
+        assert_eq!(
+            xml_declared(b"<?xml version=\"1.0\"?><a encoding=\"madeup\"/>"),
+            Ok(None)
+        );
         assert_eq!(xml_declared(b"<?xml version=\"1.0\"?><a/>"), Ok(None));
         assert_eq!(
             xml_declared(b"<?xml version='1.0' encoding = 'windows-1251'?>"),

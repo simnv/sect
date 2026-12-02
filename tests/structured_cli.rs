@@ -89,8 +89,9 @@ fn extension_selects_the_format() {
     // YAML has no engine yet: text in auto mode.
     let yaml = d.file("a.yaml", b"a:\n  b: 1\nc: 2\n");
     check(&sect(&["a", &yaml], b""), b"a:\n  b: 1\n", 0);
-    // An extension wins over the sniff.
-    let text = d.file("b.json", b"{\"port\": 1}\n{\"port\": 2}\n");
+    // An extension wins over the sniff: a broken .json file is an error
+    // (here JSON Lines, so the error names line 2).
+    let text = d.file("b.json", b"{\"port\": 1}\n{\"port\": 2\n");
     let out = sect(&["port", &text], b"");
     check(&out, b"\"port\": 1\n", 2);
     // No extension: the sniff decides.
@@ -268,14 +269,141 @@ fn stdin_is_replayed_after_the_sniff() {
     check(&out, b"5000\n", 0);
     let out = sect(&["-v", "zzz"], &text);
     check(&out, &text, 0);
-    // A JSON document longer than the sniff window.
+    // A JSON document longer than the sniff window is text (the window
+    // holds no complete evidence); -f json reads it as JSON.
     let mut json = b"{\n".to_vec();
     for i in 0..3000 {
         json.extend_from_slice(format!("  \"k{i}\": {i},\n").as_bytes());
     }
     json.extend_from_slice(b"  \"last\": true\n}\n");
-    check(&sect(&["^last$"], &json), b"  \"last\": true\n", 0);
+    check(&sect(&["last"], &json), b"  \"last\": true\n", 0);
+    check(&sect(&["^last$"], &json), b"", 1);
+    check(
+        &sect(&["-f", "json", "^last$"], &json),
+        b"  \"last\": true\n",
+        0,
+    );
     check(&sect(&["-v", "^zzz$"], &json), &json, 0);
+}
+
+#[test]
+fn a_wrong_sniff_loses_nothing() {
+    // Review: an incomplete value at the window limit is text.
+    let mut input = b"[\n".to_vec();
+    for _ in 0..6000 {
+        input.extend_from_slice(b"1,\n");
+    }
+    input.extend_from_slice(b"needle\n");
+    check(&sect(&["needle"], &input), b"needle\n", 0);
+    // Review: a space after a name is not a start tag.
+    check(
+        &sect(&["needle"], b"<note to self: needle\n"),
+        b"<note to self: needle\n",
+        0,
+    );
+    // A complete start tag that is not XML: read again as text.
+    let text = b"<b>bold</b> and <i>needle\n  more\n";
+    check(
+        &sect(&["needle"], text),
+        b"<b>bold</b> and <i>needle\n  more\n",
+        0,
+    );
+    check(&sect(&["-c", "needle"], text), b"1\n", 0);
+    // The same for JSON that one line breaks: a complete object then text.
+    let text = b"{\"a\": 1}\n{\"b\": 2}\n";
+    check(&sect(&["b"], text), b"\"b\": 2\n", 0);
+    // A complete scalar document (review minor item).
+    check(&sect(&["-V", "é"], b"\"\\u00e9\"\n"), b"\"\\u00e9\"\n", 0);
+    // With an extension or -f, a broken document is still a parse error.
+    check(&sect(&["-f", "xml", "--strict", "needle"], text), b"", 2);
+}
+
+#[test]
+fn processing_instruction_is_not_the_declaration() {
+    // Review: the target must be exactly "xml".
+    let out = sect(
+        &["-f", "xml", "x"],
+        b"<?xml-stylesheet encoding=\"madeup\"?><x/>",
+    );
+    check(&out, b"<x/>\n", 0);
+    // Only the declaration's own encoding attribute counts.
+    let out = sect(
+        &["-f", "xml", "x"],
+        b"<?xml version=\"1.0\"?><x encoding=\"madeup\"/>",
+    );
+    check(&out, b"<x encoding=\"madeup\"/>\n", 0);
+    let out = sect(&["-f", "xml", "x"], b"<?xml version=\"encoding\"?><x/>");
+    check(&out, b"<x/>\n", 0);
+}
+
+#[test]
+fn strict_checks_every_record() {
+    // Review: -l must not end the syntax check.
+    let out = sect(
+        &["-f", "jsonl", "--strict", "-l", "hit"],
+        b"{\"hit\":0}\nBAD\n",
+    );
+    check(&out, b"(standard input)\n", 2);
+    assert!(
+        stderr(&out).contains(":2:1: invalid JSON"),
+        "{}",
+        stderr(&out)
+    );
+    // Also over chunks: a bad record far after the match.
+    let mut input = b"{\"hit\":0}\n".to_vec();
+    for _ in 0..40_000 {
+        input.extend_from_slice(b"{\"ok\":1}\n");
+    }
+    input.extend_from_slice(b"BAD\n");
+    let out = sect(&["-f", "jsonl", "--strict", "-l", "hit"], &input);
+    check(&out, b"(standard input)\n", 2);
+    // Without --strict, -l stops at the first match.
+    let out = sect(&["-f", "jsonl", "-l", "hit"], &input);
+    check(&out, b"(standard input)\n", 0);
+    // Review: line filters alone with an explicit format and --strict.
+    let out = sect(&["-f", "xml", "--strict", "--include", "."], b"<broken\n");
+    check(&out, b"", 2);
+    let out = sect(
+        &["-f", "xml", "--strict", "-n", "--include", "a"],
+        b"<r>\n<a/>\n</r>\n",
+    );
+    check(&out, b"2:<a/>\n", 0);
+    let out = sect(
+        &["-f", "jsonl", "--strict", "--exclude", "x"],
+        b"{\"a\":1}\n{\"x\":2}\nBAD\n{\"b\":3}\n",
+    );
+    check(&out, b"{\"a\":1}\n{\"b\":3}\n", 2);
+    // Without --strict, filters alone pass the lines as text.
+    let out = sect(&["-f", "xml", "--include", "."], b"<broken\n");
+    check(&out, b"<broken\n", 0);
+}
+
+#[test]
+fn line_buffered_records_do_not_wait_for_more_input() {
+    use std::io::{BufRead, BufReader};
+    use std::time::{Duration, Instant};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sect"))
+        .args(["-f", "jsonl", "--line-buffered", "1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(b"1\n").unwrap();
+    input.flush().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        BufReader::new(stdout).read_line(&mut line).unwrap();
+        let _ = tx.send(line);
+    });
+    let start = Instant::now();
+    let line = rx.recv_timeout(Duration::from_secs(5));
+    drop(input);
+    let _ = child.wait();
+    assert_eq!(line.as_deref(), Ok("1\n"));
+    assert!(start.elapsed() < Duration::from_secs(5));
 }
 
 #[test]
@@ -469,4 +597,84 @@ fn one_output_encoding_for_each_run() {
     // Headers are written in the output encoding too.
     let out = sect(&["--output-encoding", "utf-16le", "-c", "k", &a, &b], b"");
     check(&out, &utf16(&format!("{a}:1\n{b}:1\n"), true, true), 0);
+}
+
+#[test]
+fn many_members_on_one_line_take_linear_time() {
+    // Review: each member searched back to the same line start.
+    let mut doc = b"[1".to_vec();
+    for _ in 1..1_000_000 {
+        doc.extend_from_slice(b",1");
+    }
+    doc.extend_from_slice(b"]\n");
+    let start = std::time::Instant::now();
+    let out = sect(&["-f", "json", "-c", "^1$"], &doc);
+    check(&out, b"1000000\n", 0);
+    let out = sect(&["-f", "json", "-v", "^1$"], &doc);
+    check(&out, b"[]\n", 0);
+    let out = sect(&["-f", "json", "^1$"], &doc);
+    assert_eq!(out.stdout.len(), 2_000_000);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(30),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn inline_member_gets_the_line_ending_of_its_line() {
+    // Review (Fable 7): CR LF in a CRLF file, LF at the end without one.
+    let dir = Dir::new("crlf");
+    let crlf = dir.file("crlf.json", b"{\r\n  \"b\": {\"needle\": 2}\r\n}");
+    check(&sect(&["needle", &crlf], b""), b"\"needle\": 2\r\n", 0);
+    let crlf = dir.file("end.json", b"{\r\n  \"b\": {\"x\": 1, \"needle\": 2}\r\n}");
+    check(&sect(&["needle", &crlf], b""), b"\"needle\": 2\r\n", 0);
+    let last = dir.file("last.json", b"{\"b\": {\"needle\": 2}}");
+    check(&sect(&["needle", &last], b""), b"\"needle\": 2\n", 0);
+    let lf = dir.file("lf.json", b"{\"b\": {\"needle\": 2}}\n");
+    check(&sect(&["needle", &lf], b""), b"\"needle\": 2\n", 0);
+    check(
+        &sect(&["-f", "jsonl", "needle"], b"{\"needle\": 2}\r\n"),
+        b"\"needle\": 2\r\n",
+        0,
+    );
+}
+
+#[test]
+fn json_file_with_json_lines_content() {
+    // Ruling: a complete value on the first line and a second value on a
+    // later line make a .json file JSON Lines.
+    let dir = Dir::new("jsonl-in-json");
+    let file = dir.file("r.json", b"{\"a\":1}\n\n{\"needle\":2}\n");
+    check(&sect(&["needle", &file], b""), b"\"needle\":2\n", 0);
+    let file = dir.file("bad.json", b"{\"a\":1}\nBAD\n");
+    let out = sect(&["--strict", "a", &file], b"");
+    check(&out, b"\"a\":1\n", 2);
+    assert!(
+        stderr(&out).contains(":2:1: invalid JSON"),
+        "{}",
+        stderr(&out)
+    );
+    // A value over more lines is one document: the error stays.
+    let file = dir.file("pretty.json", b"{\n\"a\":1\n}\n{\"needle\":2}\n");
+    let out = sect(&["needle", &file], b"");
+    check(&out, b"", 2);
+    // A single value with trailing white space is still JSON.
+    let file = dir.file("one.json", b"{\"needle\":2}\n\n");
+    check(&sect(&["needle", &file], b""), b"\"needle\":2\n", 0);
+    // -f json does not change: the second value is an error.
+    let out = sect(&["-f", "json", "a"], b"{\"a\":1}\n{\"b\":2}\n");
+    check(&out, b"\"a\":1\n", 2);
+    assert!(stderr(&out).contains(":2:1: invalid JSON: unexpected text"));
+}
+
+#[test]
+fn white_space_before_the_xml_declaration_is_text() {
+    // Review (Fable 5): the engine rejects it, the sniff falls back.
+    let input = b"\n\n<?xml version=\"1.0\"?><r><needle/></r>\n";
+    check(
+        &sect(&["needle"], input),
+        b"<?xml version=\"1.0\"?><r><needle/></r>\n",
+        0,
+    );
 }
