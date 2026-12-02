@@ -131,6 +131,17 @@ Default mode and `-v` in default mode use constant memory (plus pending blank li
 - `--encoding NAME` overrides the detection. The names are those of the WHATWG Encoding Standard as the `encoding_rs` crate implements them (about 40 encodings with their usual aliases, for example `cp1251`, `windows-1251`, `koi8-r`, `cp866`/`ibm866`, `latin1`, `shift_jis`, `euc-jp`, `gbk`, `gb18030`, `big5`, `euc-kr`). The system `iconv` library is not used: the binary stays static and equal on all platforms. An unknown name is a usage error that lists the supported names. `--encoding list` prints the names.
 - With a named encoding other than UTF-8, the input is decoded, patterns match the decoded text (so a Cyrillic pattern finds text in a `cp1251` file), and the output is UTF-8. A byte sequence that is not valid in the encoding becomes U+FFFD.
 - `--output-encoding NAME` encodes the output in NAME. `same` means the encoding of the input (the detected or named one), so a `cp1251` or UTF-16 file comes out in its own encoding. Default without the option: decoded input gives UTF-8, byte-path input is copied unchanged. `--output-encoding` on byte-path input treats the input as UTF-8. A character that the output encoding cannot hold becomes `?`. UTF-16 output starts with a byte-order mark. File headers and counts are written in the output encoding too.
+- Rulings after the issue 03 review:
+  - `--output-encoding same` on byte-path input (no decoding) copies the bytes unchanged: no validation and no encoder.
+  - With `same`, the output has a byte-order mark if and only if the input had one (UTF-16 and UTF-8), so a round trip is byte-equal. With a named UTF-16 output encoding, the output starts with a mark.
+  - The round trip with `same` is byte-equal for input that is valid and canonical in the WHATWG encoding. Other input (for example non-canonical Shift_JIS or Big5 extension bytes) can differ.
+  - The output of one run has one encoding. With `same` and more than one input, it is the encoding of the first input that is read; later inputs are converted to it. At most one byte-order mark, at the start of the output.
+  - `--encoding` wins over a byte-order mark, with two exceptions: a UTF-16 mark of the other byte order wins over a named UTF-16 encoding, and a leading UTF-8 mark is skipped when a legacy encoding is named.
+  - Only an incomplete UTF-16 unit at the end is an error. Other incomplete sequences are invalid data and become U+FFFD.
+  - With `--output-encoding`, file names in headers and counts are encoded too (a name that is not valid UTF-8 gets U+FFFD or `?`).
+  - `latin1` and `iso-8859-1` mean windows-1252, as in the WHATWG standard; bytes 0x80 to 0x9F differ from `iconv -f ISO-8859-1`. The label `utf-16` means little-endian.
+  - The name `replacement` is not accepted. `--encoding list` prints one canonical name on each line, followed by its aliases separated by spaces (the format of `iconv -l`).
+  - Windows console: output that is not UTF-8 cannot go to a console; this is a write error that names redirection. Handled in the Windows task.
 - Without `--encoding`, there is no guess of legacy encodings: input without a byte-order mark stays on the byte path. ASCII patterns then still work on all ASCII-compatible encodings.
 
 ## 6. Format detection
