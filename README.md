@@ -1,0 +1,465 @@
+# sect
+
+`sect` (also installed as `section`) is a command-line filter modeled on the Cisco IOS `| section` output modifier for Linux, macOS, and Windows. It reads files or standard input, matches lines or structured keys and values against a regular expression, and prints each match together with its enclosing block. For plain text, blocks follow indentation. For JSON, JSON Lines, YAML, TOML, and XML, `sect` prints the matched member and its entire subtree as the original source bytes, or converts the pruned selection to JSON, YAML, or TOML with `-o`.
+
+## Install
+
+Every package installs two identical binaries: `sect` and `section`.
+
+### Shell installer (Linux and macOS)
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/OWNER/sect/releases/latest/download/sect-cli-installer.sh | sh
+```
+
+### PowerShell installer (Windows)
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/OWNER/sect/releases/latest/download/sect-cli-installer.ps1 | iex"
+```
+
+### Homebrew (macOS and Linux)
+
+```sh
+brew install OWNER/tap/sect
+```
+
+### Scoop (Windows)
+
+A Scoop manifest template lives at [`packaging/scoop/sect.json`](packaging/scoop/sect.json). Fill in the release version, archive URL, and SHA-256 hash to install from a local file or a Scoop bucket.
+
+### Pre-built archives
+
+Download release archives for Linux (`x86_64` and `aarch64` musl), macOS (`arm64` and `x86_64`), and Windows (`x86_64` MSVC) from `https://github.com/OWNER/sect/releases`.
+
+### Cargo
+
+Requires Rust 1.88 or later:
+
+```sh
+cargo install sect-cli
+```
+
+## Tour
+
+### Indented text
+
+Given `router.cfg`:
+
+<!-- example-file: router.cfg -->
+```text
+interface GigabitEthernet0/0
+ description uplink
+ ip address 192.0.2.1 255.255.255.0
+!
+interface GigabitEthernet0/1
+ description mgmt
+ ip address 198.51.100.1 255.255.255.0
+!
+router bgp 65001
+ neighbor 192.0.2.2 remote-as 65002
+ address-family ipv4 unicast
+  neighbor 192.0.2.2 activate
+ exit-address-family
+```
+
+Select every `interface` section:
+
+<!-- example-run -->
+```sh
+sect '^interface' router.cfg
+```
+
+```text
+interface GigabitEthernet0/0
+ description uplink
+ ip address 192.0.2.1 255.255.255.0
+interface GigabitEthernet0/1
+ description mgmt
+ ip address 198.51.100.1 255.255.255.0
+```
+
+Select the parent section (`-p`) of a nested line:
+
+<!-- example-run -->
+```sh
+sect -p mgmt router.cfg
+```
+
+```text
+interface GigabitEthernet0/1
+ description mgmt
+ ip address 198.51.100.1 255.255.255.0
+```
+
+Select the top-level section (`-t`) with line numbers (`-n`; `:` marks matching lines, `-` marks context lines):
+
+<!-- example-run -->
+```sh
+sect -tn activate router.cfg
+```
+
+```text
+9-router bgp 65001
+10- neighbor 192.0.2.2 remote-as 65002
+11- address-family ipv4 unicast
+12:  neighbor 192.0.2.2 activate
+13- exit-address-family
+```
+
+Use Cisco regex boundary syntax (`--cisco`, where `_` matches line boundaries, spaces, commas, and brackets):
+
+<!-- example-run -->
+```sh
+sect --cisco router_bgp_65001 router.cfg
+```
+
+```text
+router bgp 65001
+ neighbor 192.0.2.2 remote-as 65002
+ address-family ipv4 unicast
+  neighbor 192.0.2.2 activate
+ exit-address-family
+```
+
+Filter lines inside selected sections with `--include` or `--exclude` (use `-e` for the section pattern when combining with line-filter options):
+
+<!-- example-run -->
+```sh
+sect -e '^interface' --exclude description router.cfg
+```
+
+```text
+interface GigabitEthernet0/0
+ ip address 192.0.2.1 255.255.255.0
+interface GigabitEthernet0/1
+ ip address 198.51.100.1 255.255.255.0
+```
+
+### JSON and JSON Lines
+
+Given `service.json`:
+
+<!-- example-file: service.json -->
+```json
+{
+  "http": {
+    "port": 8080,
+    "tls": {
+      "enabled": true,
+      "cert": "/etc/ssl/app.pem"
+    }
+  },
+  "database": {
+    "host": "db.internal",
+    "port": 5432
+  }
+}
+```
+
+Match a key (`-k`) and print its original source lines:
+
+<!-- example-run -->
+```sh
+sect -k tls service.json
+```
+
+```text
+    "tls": {
+      "enabled": true,
+      "cert": "/etc/ssl/app.pem"
+    }
+```
+
+Match a scalar value (`-V`) and select its parent member (`-p`):
+
+<!-- example-run -->
+```sh
+sect -V -p 5432 service.json
+```
+
+```text
+  "database": {
+    "host": "db.internal",
+    "port": 5432
+  }
+```
+
+Given `events.jsonl`:
+
+<!-- example-file: events.jsonl -->
+```jsonl
+{"level":"info","service":"api","msg":"started"}
+{"level":"error","service":"worker","error":{"code":504,"msg":"timeout"}}
+```
+
+Select the top-level member matching `timeout` in each JSON Lines record:
+
+<!-- example-run -->
+```sh
+sect -t timeout events.jsonl
+```
+
+```text
+"error":{"code":504,"msg":"timeout"}
+```
+
+### YAML, TOML, and XML
+
+Given `compose.yml`:
+
+<!-- example-file: compose.yml -->
+```yaml
+services:
+  # Web frontend
+  web:
+    image: nginx:1.27
+    ports:
+      - "8080:80"
+  # Primary database
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: app
+```
+
+Select the parent service block, keeping original indentation and leading comments:
+
+<!-- example-run -->
+```sh
+sect -p postgres compose.yml
+```
+
+```yaml
+  # Primary database
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: app
+```
+
+Given `config.toml`:
+
+<!-- example-file: config.toml -->
+```toml
+[server]
+host = "0.0.0.0"
+port = 8080
+
+[server.tls]
+cert = "/etc/ssl/app.pem"
+
+[logging]
+level = "info"
+```
+
+Selecting a TOML table includes its sub-tables:
+
+<!-- example-run -->
+```sh
+sect -k server config.toml
+```
+
+```toml
+[server]
+host = "0.0.0.0"
+port = 8080
+[server.tls]
+cert = "/etc/ssl/app.pem"
+```
+
+Given `app.xml`:
+
+<!-- example-file: app.xml -->
+```xml
+<config>
+  <cache name="redis" port="6379">
+    <timeout>5s</timeout>
+  </cache>
+  <metrics enabled="false"/>
+</config>
+```
+
+Match an attribute value and select its enclosing element (`-p`):
+
+<!-- example-run -->
+```sh
+sect -p redis app.xml
+```
+
+```xml
+  <cache name="redis" port="6379">
+    <timeout>5s</timeout>
+  </cache>
+```
+
+### Conversion with `-o`
+
+Use `-o json`, `-o yaml`, or `-o toml` to emit a pruned document containing each selected member at its original path.
+
+Convert a selected JSON member to YAML:
+
+<!-- example-run -->
+```sh
+sect -k tls -o yaml service.json
+```
+
+```yaml
+http:
+  tls:
+    enabled: true
+    cert: "/etc/ssl/app.pem"
+```
+
+Convert a selected YAML block to pretty-printed JSON:
+
+<!-- example-run -->
+```sh
+sect -p postgres -o json --pretty compose.yml
+```
+
+```json
+{
+  "services": {
+    "db": {
+      "image": "postgres:17",
+      "environment": {
+        "POSTGRES_DB": "app"
+      }
+    }
+  }
+}
+```
+
+Convert a selected JSON Lines record to pruned JSON:
+
+<!-- example-run -->
+```sh
+sect -t timeout -o json events.jsonl
+```
+
+```json
+{"error":{"code":504,"msg":"timeout"}}
+```
+
+Convert a selected JSON member to TOML:
+
+<!-- example-run -->
+```sh
+sect -k http -o toml service.json
+```
+
+```toml
+[http]
+port = 8080
+[http.tls]
+enabled = true
+cert = "/etc/ssl/app.pem"
+```
+
+## Usage and options
+
+```text
+sect [OPTIONS] PATTERN [FILE...]
+sect [OPTIONS] (-e PATTERN | --begin RE | --until RE | --include RE | --exclude RE)... [FILE...]
+```
+
+With no `FILE`, or `FILE` `-`, `sect` reads stdin (with `-r` and no `FILE`, it walks `.`). When `-e` or any of `--begin`, `--until`, `--include`, or `--exclude` is present, all positional arguments are treated as `FILE` operands.
+
+Patterns use Rust `regex` syntax over bytes (no backreferences or lookaround). `-i`, `-F`, and `--cisco` apply to every pattern in the run.
+
+| Option | Meaning |
+|---|---|
+| `-e, --regexp RE` | Section pattern. Repeatable; a line or member matches if any pattern matches. |
+| `-i, --ignore-case` | Match without case. Default is case-sensitive. |
+| `-F, --fixed-strings` | Treat patterns as literal strings. Cannot be combined with `--cisco`. |
+| `--cisco` | Cisco regex dialect: `_` matches start/end of line, space, comma, `{`, `}`, `(`, `)`. `\_` is literal `_`. |
+| `-p, --parent[=N]` | Select the ancestor section `N` levels up (1 to 255; default 1). Forms: `-p`, `-pp`, `-p2`, `--parent=2`. |
+| `-t, --top` | Select the top-level section containing each match. Overrides `-p`. |
+| `-v, --invert` | Print everything except the selected sections. |
+| `-c, --count` | Print only the count of selected sections (or output lines with `-v` or no section pattern). |
+| `--begin RE` | Drop all lines before the first line matching `RE`. |
+| `--until RE` | Stop after the first line matching `RE` (that line is printed). |
+| `--include RE` | After section selection, keep only lines matching `RE`. Repeatable. |
+| `--exclude RE` | After section selection, drop lines matching `RE`. Repeatable. |
+| `-n, --line-number` | Prefix each line with its 1-based input line number (`N:` for matches, `N-` for other lines). |
+| `--tab-width N` | Tab width for indentation, 1 to 255 (default 4). |
+| `--line-buffered` | Flush stdout after each line. |
+| `-f, --format FMT` | Input format: `auto` (default), `text`, `json`, `jsonl`, `yaml`, `toml`, or `xml`. |
+| `-k, --key` | Structured formats: match only keys (element/attribute names in XML). |
+| `-V, --value` | Structured formats: match only scalar values. Cannot be combined with `-k`. |
+| `--strict` | Structured formats: validate every document and JSON Lines record without skipping non-matching ones. |
+| `-o, --output FMT` | Structured formats: convert the pruned selection to `json`, `yaml`, or `toml`. |
+| `--pretty` | With `-o json`: indent output by two spaces (default on a terminal). |
+| `--compact` | With `-o json`: compact single-line output (default when piped or streaming). |
+| `-r, --recursive` | Walk directory operands in sorted path order. Obeys `.gitignore`; skips hidden and binary files. |
+| `-g, --glob GLOB` | With `-r`: include or exclude (`!GLOB`) paths. Repeatable. |
+| `-l, --files-with-matches` | Print only the names of files with a selection. |
+| `--no-filename` | Suppress `==> FILE <==` headers and `FILE:` count prefixes. |
+| `--color WHEN` | Color output: `auto` (default), `always`, or `never`. Respects `NO_COLOR`. |
+| `--encoding ENC` | Input encoding: `auto` (default), `list`, or a WHATWG encoding name. |
+| `--output-encoding ENC` | Output encoding: a WHATWG encoding name, or `same` for the input encoding. |
+| `-h, --help` | Print help and exit. |
+| `--version` | Print version and exit. |
+
+Stages run in fixed order: range (`--begin`/`--until`), section selection (`PATTERN`/`-e` with `-p`/`-t`/`-v`), line filters (`--include` then `--exclude`), and count (`-c`).
+
+## Format detection
+
+With `-f auto` (the default), `sect` determines the input format in three steps:
+
+1. **Range options**: `--begin` or `--until` forces `text` (combining them with an explicit structured `-f` is a usage error).
+2. **File extension**: `.json` (or JSON Lines if multiple complete values appear on separate lines), `.jsonl`/`.ndjson`, `.yaml`/`.yml`, `.toml`, and `.xml`.
+3. **Content sniff**: reads up to 16 KiB from stdin or extensionless files and selects a structured format only on strong evidence (a complete JSON value, an XML declaration or start tag, or a YAML document marker with mapping lines). Otherwise it uses `text`.
+
+If a sniff picks JSON or XML and parsing fails, byte-exact mode falls back to `text` without an error. With `-f`, a matching file extension, or `-o`, syntax errors are always reported with `FILE:LINE:COL` and exit code 2.
+
+## Encodings
+
+By default (`--encoding auto`), `sect` detects UTF-16 LE/BE byte-order marks and decodes them to UTF-8, skips a leading UTF-8 BOM, and leaves all other input on the raw byte path (copying original bytes and CRLF endings unchanged).
+
+Pass `--encoding NAME` to decode legacy encodings using the WHATWG Encoding Standard (`encoding_rs`, compiled into the binary with no system `iconv` dependency). Run `sect --encoding list` to print all supported names and aliases (`utf-8`, `utf-16le`, `utf-16be`, `windows-1251`, `cp866`, `koi8-r`, `iso-8859-1`, `shift_jis`, `gbk`, and others). Invalid input byte sequences decode to `U+FFFD`.
+
+Pass `--output-encoding NAME` to encode stdout in `NAME`, or `same` to keep the input encoding (preserving BOM presence for round-trips). Unrepresentable characters become `?` in byte-exact output, or escape sequences inside strings when converting with `-o json` or `-o yaml`.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | At least one line, section, or converted document was selected (for `-c`, count > 0). |
+| `1` | Nothing was selected. |
+| `2` | Usage error, unreadable file, or parse error. |
+
+With multiple files, exit code is `2` if any error occurred, otherwise `0` if any file had a selection, otherwise `1`. Closing stdout early (for example `sect pattern file | head -1`) exits quietly with code `0`.
+
+## Speed notes
+
+`sect` operates directly on byte slices, uses `memchr` for line boundaries, compiles one matcher per run, and writes through a large buffered locked stdout. Default and `-v` text modes and JSON Lines stream in constant memory; `-p` and `-t` buffer at most the current top-level block. Structured modes apply a sound literal prefilter that skips parsing documents or JSON Lines records that cannot match (`--strict` disables skipping).
+
+To measure throughput, start-up time, and peak RSS on your own hardware in normal power mode, build the release binary and run the benchmark gate scripts:
+
+```sh
+cargo build --release
+python3 scripts/make-gate-inputs.py /tmp/sect-bench
+python3 scripts/gates.py /tmp/sect-bench
+```
+
+To benchmark structured formats (JSON, JSON Lines, YAML, TOML, XML):
+
+```sh
+python3 scripts/make-structured-inputs.py /tmp/sect-structured
+python3 scripts/structured-bench.py /tmp/sect-structured
+```
+
+## Prior art
+
+The idea of a standalone Unix filter modeled on Cisco IOS `| section` comes from Erik Auerswald's [`auerswal/section`](https://github.com/auerswal/section) (Go, AWK, Perl, and Python implementations, licensed under GPL-3.0). `sect` is an independent Rust implementation under `MIT OR Apache-2.0` that adds automatic format detection, byte-exact structured filtering for JSON, JSON Lines, YAML, TOML, and XML, and pruned format conversion.
+
+## Licence
+
+Licensed under either of:
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT License ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.

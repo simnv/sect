@@ -128,38 +128,41 @@ Usage: sect [OPTIONS] PATTERN [FILE...]
        sect [OPTIONS] (-e PATTERN | --begin RE | --until RE | --include RE | --exclude RE)... [FILE...]";
 
 pub const HELP: &str = "\
-Print the lines that match PATTERN together with their indented section,
-like the Cisco IOS output modifier '| section'.
+Print lines (or structured members) matching PATTERN together with their
+section, like the Cisco IOS output modifier '| section'. Supports indented
+text, JSON, JSON Lines, YAML, TOML and XML.
 
 Options:
-  -e, --regexp RE        Section pattern (repeatable; a line matches if one matches)
+  -e, --regexp RE        Section pattern (repeatable; matches if any matches)
   -i, --ignore-case      Match without case
   -F, --fixed-strings    Patterns are literal strings
       --cisco            Use Cisco regex boundaries (_)
-  -p, --parent[=N]       Select the section of the ancestor N levels up of each
-                         match (default 1; -pp is 2, -p3 is 3)
+  -p, --parent[=N]       Select the ancestor section N levels up (default 1;
+                         -pp is 2, -p3 is 3)
   -t, --top              Select the top-level section of each match
-  -v, --invert           Print all lines except the selected sections
-  -c, --count            Print only the number of selected sections
+  -v, --invert           Print everything except the selected sections
+  -c, --count            Print only the count of selected sections (or lines
+                         with -v or no section pattern)
       --begin RE         Drop the lines before the first line that matches RE
-      --until RE         Stop after the first line that matches RE
-      --include RE       After selection, keep only the lines that match RE
-      --exclude RE       After selection, drop the lines that match RE
+      --until RE         Stop after the first line that matches RE (inclusive)
+      --include RE       After selection, keep only matching lines (repeatable)
+      --exclude RE       After selection, drop matching lines (repeatable)
   -n, --line-number      Prefix each line with its line number
       --tab-width N      Width of a tab for indentation, 1 to 255 (default 4)
       --line-buffered    Flush the output after each line
   -f, --format FMT       Input format: auto (default), text, json, jsonl, yaml,
                          toml or xml
   -o, --output FMT       Convert selected structured members to json, yaml or toml
-      --pretty           Indent JSON output by two spaces (default on a terminal)
-      --compact          Use compact JSON output (always used for JSON Lines)
+      --pretty           With -o json: indent output by two spaces (default on
+                         a terminal)
+      --compact          With -o json: compact output (default when piped or
+                         streaming)
   -k, --key              Structured formats: test only keys
   -V, --value            Structured formats: test only scalar values
-      --strict           Structured formats: parse each document and each JSON
-                         Lines record completely. Without it, a document or
-                         record that cannot match is not parsed. The selection
-                         for valid input is the same with and without the option
-  -r, --recursive        Walk directory operands (obeys .gitignore, skips hidden and binary)
+      --strict           Structured formats: validate every document and JSON
+                         Lines record (do not skip non-matching ones)
+  -r, --recursive        Walk directories (obeys .gitignore, skips hidden and
+                         binary files)
   -g, --glob GLOB        With -r: include or exclude (!GLOB) paths (repeatable)
   -l, --files-with-matches
                          Print only the names of files with a selection
@@ -168,11 +171,12 @@ Options:
                          Output encoding, or 'same' to use the input encoding
       --no-filename      Do not print file headers
       --color WHEN       When to use color: auto (default), always or never
+                         (respects NO_COLOR)
   -h, --help             Print this help
       --version          Print the version
 
-With no FILE, or FILE '-', read stdin.
-Exit status: 0 if a line was selected, 1 if not, 2 on error.";
+With no FILE, or FILE '-', read stdin (with -r and no FILE, search '.').
+Exit status: 0 if anything was selected, 1 if nothing matched, 2 on error.";
 
 /// Parses the arguments (without the program name). The error is a usage
 /// message for the user.
