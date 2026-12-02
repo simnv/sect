@@ -102,6 +102,37 @@ sect -p postgres compose.yml
       POSTGRES_DB: app
 ```
 
+`sect` also reads a pipe. Show the complete container that runs the `statsd` image of a live deployment:
+
+```sh
+kubectl get deploy web -o yaml | sect -p -V statsd
+```
+
+```yaml
+      - name: metrics
+        image: prom/statsd-exporter:v0.28
+        resources:
+          limits:
+            memory: 64Mi
+```
+
+`kubectl describe` output is indented text, so a section pattern selects its blocks:
+
+```sh
+kubectl describe pod web-7d9f8c6b5-x2k4p | sect -e '^Conditions' -e '^Events'
+```
+
+```text
+Conditions:
+  Type              Status
+  Ready             False
+  ContainersReady   False
+Events:
+  Type     Reason     Age                From     Message
+  ----     ------     ----               ----     -------
+  Warning  BackOff    2m (x12 over 10m)  kubelet  Back-off restarting failed container web
+```
+
 Given `config.toml`:
 
 <!-- example-file: config.toml -->
