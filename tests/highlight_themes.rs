@@ -321,10 +321,14 @@ impl PtyRun {
     }
 }
 
+/// A new input file for each call: parallel tests and test processes must
+/// not truncate a file that a running `sect` reads.
 fn input_file() -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("highlight_themes");
     fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("input.log");
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = dir.join(format!("input-{}-{n}.log", std::process::id()));
     fs::write(&path, b"INFO 192.0.2.1 needle\n").unwrap();
     path
 }

@@ -50,6 +50,7 @@ toml_writer = "1.2.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { version = "1.1.6", default-features = false, features = ["std", "termios", "process"] }
 
 [dev-dependencies]
 regex = "1.13.2"

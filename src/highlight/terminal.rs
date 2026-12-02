@@ -118,38 +118,34 @@ pub(crate) fn query_background() -> Option<Background> {
 
 /// True if the query cannot stop the process with `SIGTTOU`.
 ///
-/// The query puts the terminal in raw mode. If the terminal is the
-/// controlling terminal and the process group is not in the foreground,
-/// the system stops the job. The standard library cannot read the process
-/// groups without `unsafe` code, so ask `ps`. On an error, do not query.
+/// The query puts its terminal in raw mode. If the process group is not the
+/// foreground group of that terminal, the system can stop the job. Use the
+/// terminal that the query uses: the first of stdin, stdout and stderr that
+/// is a terminal, else `/dev/tty`. On an error, do not query.
 #[cfg(unix)]
 fn foreground() -> bool {
-    let output = std::process::Command::new("ps")
-        .args(["-o", "tpgid=,pgid=", "-p", &std::process::id().to_string()])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output();
-    match output {
-        Ok(output) if output.status.success() => {
-            parse_ps(&String::from_utf8_lossy(&output.stdout)).unwrap_or(false)
+    use std::io::IsTerminal;
+    use std::os::fd::AsFd;
+
+    let group = rustix::process::getpgrp();
+    let terminal = if std::io::stdin().is_terminal() {
+        rustix::termios::tcgetpgrp(std::io::stdin().as_fd())
+    } else if std::io::stdout().is_terminal() {
+        rustix::termios::tcgetpgrp(std::io::stdout().as_fd())
+    } else if std::io::stderr().is_terminal() {
+        rustix::termios::tcgetpgrp(std::io::stderr().as_fd())
+    } else {
+        match std::fs::File::open("/dev/tty") {
+            Ok(tty) => rustix::termios::tcgetpgrp(&tty),
+            Err(_) => return false,
         }
-        _ => false,
-    }
+    };
+    terminal.is_ok_and(|terminal| terminal == group)
 }
 
 #[cfg(not(unix))]
 fn foreground() -> bool {
     true
-}
-
-/// Parse `TPGID PGID`. A process without a controlling terminal has a
-/// TPGID of 0 or -1: no signal can stop it.
-#[cfg_attr(not(unix), allow(dead_code))]
-fn parse_ps(text: &str) -> Option<bool> {
-    let mut fields = text.split_ascii_whitespace();
-    let tpgid: i64 = fields.next()?.parse().ok()?;
-    let pgid: i64 = fields.next()?.parse().ok()?;
-    Some(tpgid <= 0 || tpgid == pgid)
 }
 
 /// Select the theme for this run. Call it only when highlighting is on.
@@ -224,16 +220,6 @@ mod tests {
         assert_eq!(colorfgbg("15;default"), None);
         assert_eq!(colorfgbg(""), None);
         assert_eq!(colorfgbg("0;99"), None);
-    }
-
-    #[test]
-    fn ps_output() {
-        assert_eq!(parse_ps("  4474  4474\n"), Some(true));
-        assert_eq!(parse_ps("  4474  4480\n"), Some(false));
-        assert_eq!(parse_ps("     0  4480\n"), Some(true));
-        assert_eq!(parse_ps("    -1  4480\n"), Some(true));
-        assert_eq!(parse_ps(""), None);
-        assert_eq!(parse_ps("x y"), None);
     }
 
     /// Run [select] and count the queries.
