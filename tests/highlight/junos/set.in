@@ -1,0 +1,17 @@
+[edit]
+operator@example# show | display set
+set system host-name example
+set interfaces ge-0/0/0 description "Example port"
+set interfaces xe-0/0/0.0 family inet address 198.51.100.1/24
+set interfaces et-0/0/0 unit 0 family inet6 address 2001:db8::2/64
+set interfaces ae0 mtu 1500
+set interfaces lo0 unit 0 family inet address 203.0.113.1/32
+set interfaces interface-range west member em0
+set interfaces irb unit 10 family inet address 192.0.2.2/24
+set interfaces fxp0 description "Management"
+set system root-authentication encrypted-password "$9$EXAMPLE-ONLY"
+set system login user example authentication-key $9$NOT-REAL
+delete interfaces irb.10
+deactivate interfaces ae0
+[edit interfaces ae0]
+operator@example# delete description

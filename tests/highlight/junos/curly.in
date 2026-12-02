@@ -1,0 +1,46 @@
+## Last commit by example
+operator@example> show configuration
+system {
+    host-name example;
+    root-authentication {
+        encrypted-password "NOT-REAL"; ## SECRET-DATA
+    }
+}
+/* Comment that starts here.
+ * The line below is still part of the comment.
+    /* A nested comment. */
+ */ interfaces {
+    inactive: ge-0/0/0 {
+        description "Example \"west\" /* no comment */";
+        disable;
+    }
+    protect: xe-0/0/0.0 {
+        description "A description
+          with a second line";
+        mtu 1500;
+        family inet {
+            address 192.0.2.1/24; # Example address
+        }
+    }
+    et-0/0/0 { unit 0; }
+    ae0 {
+        address 2001:db8::1/64;
+        mac 02:00:00:00:00:01;
+    }
+    lo0 { unit 0; }
+    irb.10 { vlan-id 10; }
+    fxp0 { unit 0; }
+    em0 { unit 0; }
+}
+security {
+    ike {
+        policy example {
+            pre-shared-key {
+                ascii-text "EXAMPLE-ONLY"; ## SECRET-DATA
+            }
+        }
+    }
+}
+policy-options {
+    community EXAMPLE members [ 64512:10 64512:20 ];
+}
