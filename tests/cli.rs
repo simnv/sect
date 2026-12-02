@@ -647,3 +647,83 @@ fn file_names_are_printed_as_bytes() {
     want.extend_from_slice(format!(":1\n{other}:1\n").as_bytes());
     check(&out, &want, 0);
 }
+
+/// Review 01b, defect 1: indentations above `u32::MAX` columns keep their
+/// order (`x` is a child of `parent`, which is a child of `root`).
+#[test]
+fn very_large_indents_keep_their_order() {
+    let tabs = vec![b'\t'; 16_843_009];
+    let mut input = b"root\n".to_vec();
+    input.extend_from_slice(&tabs);
+    input.extend_from_slice(b"parent\n");
+    input.extend_from_slice(&tabs);
+    input.extend_from_slice(b" x\n");
+    check(
+        &sect(&["--tab-width=255", "-vp", "x"], &input),
+        b"root\n",
+        0,
+    );
+    check(&sect(&["--tab-width=255", "-pc", "x"], &input), b"1\n", 0);
+    let out = sect(&["--tab-width=255", "-tc", "x"], &input);
+    check(&out, b"1\n", 0);
+}
+
+/// Review 01b, defect 4: with --line-buffered, the count of an input is
+/// written when the input ends, not when the next input ends.
+#[test]
+fn line_buffered_count_comes_at_the_end_of_each_input() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sect"))
+        .args([
+            "--line-buffered",
+            "--until=x",
+            "-c",
+            "--no-filename",
+            "-",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    stdin.write_all(b"x\n").unwrap();
+    stdin.flush().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut first = [0u8; 2];
+        let r = stdout.read_exact(&mut first).map(|()| first);
+        let _ = tx.send(r.ok());
+    });
+    let got = rx.recv_timeout(std::time::Duration::from_secs(10));
+    drop(stdin);
+    let _ = child.wait();
+    assert_eq!(got.ok().flatten(), Some(*b"1\n"));
+}
+
+/// Review 01b, defect 5: the output of the inputs before an input error
+/// comes before the error message.
+#[test]
+fn output_before_an_input_error_comes_first() {
+    let d = Dir::new("order");
+    let file = d.file("a", b"r\n x\n");
+    let dir = d.0.to_string_lossy().into_owned();
+    for (args, want) in [
+        (&["-p", "--no-filename", "x"][..], "r\n x\n"),
+        (&["-pc", "--no-filename", "x"][..], "1\n"),
+    ] {
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_sect"))
+            .args(args)
+            .args([&file, &dir])
+            .stdin(Stdio::null())
+            .stdout(writer.try_clone().unwrap())
+            .stderr(writer)
+            .spawn()
+            .unwrap();
+        let mut merged = String::new();
+        reader.read_to_string(&mut merged).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(2));
+        assert_eq!(merged, format!("{want}sect: {dir}: is a directory\n"));
+    }
+}
