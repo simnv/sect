@@ -1,0 +1,10 @@
+One more optimisation round for the context gate (spec 11: a sparse search with `--highlight always` keeps at least 80% of the speed of `--highlight never --color always`). Main is at bd91025 and has your scanner fixes and the removal of the terminal query: merge main into your branch first.
+
+User decision: keep the 80% gate. Replace the per-line marker check in `skip` with a chunk-level prefilter: search each whole skipped byte range once (`memchr`/`memchr2`/`memchr3`/`memmem` from the `memchr` crate) for the rare bytes or words that can change the cross-line state of the syntax (for example IOS `banner`/`certificate`, VRP `header`/`public-key-code`, Junos `/*` and open quotes, RouterOS line continuation `\` at line end, FortiOS and SR OS quotes or blocks that cross lines, Markdown fences, `<!--`, and list or indentation state). Run the exact per-line state machine only from the start of the line that holds a candidate (and from where the state is not the default). If a syntax has state that every line can change (for example Markdown list nesting or paragraph state), find the smallest exact summary of that state that a chunk-level pass can keep, or prove that it is not possible and report why.
+
+Rules:
+- The state after skip must stay exactly the same as a full scan: keep and extend the split-point equality tests for all 18 syntaxes, and add tests with candidates at chunk edges and false-positive candidates.
+- Keep linear time and the depth limits.
+- Measure the same table as in your report (same inputs and method, `--highlight never` off-path numbers too). If a syntax still misses 80% after this round, stop optimising it and report the numbers and the cause; do not change the gate.
+
+Constraints as before: no `unsafe`, no new dependency, at most 4 heavy jobs at the same time, one 1 GB benchmark at a time, `cargo test -j 4` (PTY tests included), clippy -D warnings, fmt --check, notices --check clean. ASD-STE100 for docs and comments. Commit on your branch, no Co-Authored-By lines, do not push or merge. Update your report file and report with worker_done.
