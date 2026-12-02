@@ -38,14 +38,16 @@ struct Delim {
 
 struct Bracket {
     at: usize,
-    /// The `[` of a link text that ends just before this bracket.
+    slot: usize,
+    /// The slot of a link text that ends just before this bracket.
     link: usize,
 }
 
 struct Link {
     open: usize,
+    /// The end of the link text. Its target starts at the next byte.
     text_end: usize,
-    target: usize,
+    /// Zero if the link has no target.
     end: usize,
 }
 
@@ -61,6 +63,8 @@ pub(super) struct Inline {
     links: Vec<Link>,
     marks: Vec<(usize, usize, Class)>,
     depth: Vec<(i32, i32)>,
+    #[cfg(test)]
+    link_visits: usize,
 }
 
 /// Bytes that can start inline syntax.
@@ -75,7 +79,7 @@ const SPECIAL: [bool; 256] = {
     table
 };
 
-/// The `[` of the bracket that `closed` closed, if `closed` ends just before `at`.
+/// The slot of the bracket that closes just before `at`.
 fn after(closed: (usize, usize), at: usize) -> usize {
     if closed.0 != NONE && closed.0 + 1 == at {
         closed.1
@@ -109,7 +113,7 @@ impl Inline {
         self.marks.clear();
 
         let mut tick = 0;
-        // The last `]` that closed a bracket, and the position of its `[`.
+        // The last `]` that closed a bracket, and the slot of its `[`.
         let mut closed_bracket = (NONE, NONE);
         let mut comments = true;
         let mut at = from;
@@ -148,39 +152,27 @@ impl Inline {
                 }
                 b'[' => {
                     let link = after(closed_bracket, at);
-                    self.brackets.push(Bracket { at, link });
+                    let slot = self.links.len();
+                    self.links.push(Link { open: at, text_end: 0, end: 0 });
+                    self.brackets.push(Bracket { at, slot, link });
                     at += 1;
                 }
                 b']' => {
                     closed_bracket = (NONE, NONE);
                     if let Some(open) = self.brackets.pop() {
-                        closed_bracket = (at, open.at);
-                        if open.link != NONE {
-                            self.links.push(Link {
-                                open: open.link,
-                                text_end: open.at - 1,
-                                target: open.at,
-                                end: at,
-                            });
-                        }
+                        closed_bracket = (at, open.slot);
+                        self.close_link(open, at);
                     }
                     at += 1;
                 }
                 b'(' => {
                     let link = after(closed_bracket, at);
-                    self.parens.push(Bracket { at, link });
+                    self.parens.push(Bracket { at, slot: NONE, link });
                     at += 1;
                 }
                 b')' => {
-                    if let Some(open) = self.parens.pop()
-                        && open.link != NONE
-                    {
-                        self.links.push(Link {
-                            open: open.link,
-                            text_end: open.at - 1,
-                            target: open.at,
-                            end: at,
-                        });
+                    if let Some(open) = self.parens.pop() {
+                        self.close_link(open, at);
                     }
                     at += 1;
                 }
@@ -361,15 +353,23 @@ impl Inline {
         }
     }
 
-    /// Paint the outer links. A link inside a painted link is skipped.
-    fn paint_links(&mut self, text: &[u8], paint: &mut [Option<Class>]) {
-        if self.links.is_empty() {
-            return;
+    fn close_link(&mut self, target: Bracket, end: usize) {
+        if target.link != NONE {
+            let link = &mut self.links[target.link];
+            link.text_end = target.at - 1;
+            link.end = end;
         }
-        self.links.sort_unstable_by_key(|link| link.open);
+    }
+
+    /// Visit the slots in opening order. Do not paint overlapping links.
+    fn paint_links(&mut self, text: &[u8], paint: &mut [Option<Class>]) {
         let mut done = 0;
         for link in &self.links {
-            if link.open < done {
+            #[cfg(test)]
+            {
+                self.link_visits += 1;
+            }
+            if link.end == 0 || link.open < done {
                 continue;
             }
             if link.open > 0 && text[link.open - 1] == b'!' {
@@ -378,8 +378,8 @@ impl Inline {
             paint[link.open] = Some(Class::Punctuation);
             paint[link.open + 1..link.text_end].fill(Some(Class::Link));
             paint[link.text_end] = Some(Class::Punctuation);
-            paint[link.target] = Some(Class::Punctuation);
-            paint[link.target + 1..link.end].fill(Some(Class::Link));
+            paint[link.text_end + 1] = Some(Class::Punctuation);
+            paint[link.text_end + 2..link.end].fill(Some(Class::Link));
             paint[link.end] = Some(Class::Punctuation);
             done = link.end + 1;
         }
@@ -432,6 +432,26 @@ impl Inline {
             .count();
         (host > 0 && rest.get(local + 1 + host) == Some(&b'>'))
             .then_some((at + 1 + local + 1 + host + 1, Class::Url))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_pass_visits_each_opening_bracket_once() {
+        let unit = b"[[nested](inner)](outer) [next][ref] ";
+        let count = 2_048;
+        let text = unit.repeat(count);
+        let mut inline = Inline::default();
+        let mut paint = vec![None; text.len()];
+        inline.scan(&text, 0, Options { emphasis: true, pipes: false }, &mut paint);
+        assert_eq!(paint[1], Some(Class::Link));
+        assert_eq!(paint[9], Some(Class::Link));
+        assert_eq!(paint[26], Some(Class::Link));
+        assert_eq!(paint[0], Some(Class::Punctuation));
+        assert!(inline.link_visits <= 5 * count, "{} link visits", inline.link_visits);
     }
 }
 
