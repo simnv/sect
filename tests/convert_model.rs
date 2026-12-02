@@ -472,7 +472,7 @@ fn terminal_json_indents_by_default_and_compact_overrides() {
 import errno, os, pty, subprocess, sys
 
 master, slave = pty.openpty()
-proc = subprocess.Popen([sys.argv[1], "-f", "json", "-o", "json", "^keep$", *sys.argv[2:]],
+proc = subprocess.Popen([sys.argv[1], "--highlight", "never", "-f", "json", "-o", "json", "^keep$", *sys.argv[2:]],
                         stdin=subprocess.PIPE, stdout=slave)
 os.close(slave)
 proc.stdin.write(b'{"keep":{"x":1}}')

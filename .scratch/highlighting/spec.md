@@ -118,7 +118,7 @@ JSON, JSON Lines, YAML, TOML and XML: keys, strings, numbers, literals, comments
 
 ### 7.5 Converted output
 
-`-o json|yaml|toml|xml` output is highlighted in its output format when highlighting is on.
+`-o json|yaml|toml` output is highlighted in its output format when highlighting is on.
 
 ## 8. Context
 
