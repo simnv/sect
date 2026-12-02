@@ -1,6 +1,6 @@
 # 04: JSON, JSON Lines, YAML, TOML, XML and converted output
 
-Status: ready-for-agent
+Status: resolved
 Blocked by: 01
 
 ## Scope

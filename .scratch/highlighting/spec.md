@@ -174,7 +174,7 @@ Ruling after the security audit (`reports/11-security-*.md`, user decision 2026-
 ## 11. Performance and size
 
 - Highlighting speed: at least 100 MB/s of printed output for each syntax (all lines printed, `--highlight always`, output to `/dev/null`).
-- Context cost: on the M1 sparse text benchmark and on the M2 JSON benchmark, a run with `--highlight always` (output to `/dev/null`) keeps at least 80% of the throughput of `--highlight never --color always`.
+- Context cost (user decision 2026-12-02, after two optimisation rounds; `reports/11-scanners-fixes.md`): a separate context pass cannot keep 80% of a `memchr`-speed search. The approved gate is the measured result: on the sparse gate inputs, a run with `--highlight always` (output to `/dev/null`) stays at or above 2 GB/s for every text syntax on the reference Mac and keeps at least 30% of the throughput of `--highlight never --color always`; JSON, JSON Lines, YAML, TOML and XML keep at least 75%. A later release can fuse the context markers into the search pass.
 - Off: no change to the 0.1 gates.
 - Start-up: no measurable added cost.
 - Binary size: at most 600 KB more than 0.1.0 (2.9 MB).

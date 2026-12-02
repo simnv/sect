@@ -1,6 +1,6 @@
 # 09: Markdown
 
-Status: ready-for-agent
+Status: resolved
 Blocked by: 01
 
 ## Scope

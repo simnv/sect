@@ -1,6 +1,6 @@
 # 11: Security audit of highlighting
 
-Status: ready-for-agent
+Status: resolved
 Blocked by: 02, 03, 04, 05, 06, 07, 08, 09
 
 ## Scope
@@ -20,3 +20,7 @@ Check at least:
 ## Done when
 
 Both reports exist, every finding is fixed or recorded with a user decision, and spec 9.1-style rulings are added to the highlighting spec.
+
+## Comments
+
+2026-12-02: Both reports are in `reports/11-security-astra.md` and `11-security-neon.md`. Fixed on main: B1-B4 and S4 (issue 01 fixes, 566145d), T1-T10 / H-2, H-3, M-1 to M-4 by the user ruling "no terminal query" (8d5bcd9, spec 9.3), L-2 and I-1.3 (8d5bcd9), H-1/S1, S3, S5, L-3, I-1.1, I-1.2 (bd91025), S2 partly (fa8fc79; gate changed by user decision, spec 11). Rulings are in spec 2, 3, 7.2, 9.3 and 11.

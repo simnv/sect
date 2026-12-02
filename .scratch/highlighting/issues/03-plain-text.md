@@ -1,6 +1,6 @@
 # 03: Plain-text tokens
 
-Status: ready-for-agent
+Status: resolved
 Blocked by: 01
 
 ## Scope

@@ -1,6 +1,6 @@
 # 02: Themes, color depth, light/dark detection
 
-Status: ready-for-agent
+Status: resolved
 Blocked by: 01
 
 ## Scope

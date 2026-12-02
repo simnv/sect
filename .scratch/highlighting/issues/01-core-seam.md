@@ -1,6 +1,6 @@
 # 01: Highlighting core and sink seam
 
-Status: ready-for-agent
+Status: resolved
 Blocked by: none
 
 ## Goal
