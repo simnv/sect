@@ -164,7 +164,7 @@ impl<'c> Structured<'c> {
         source: R,
         prefix: &'p mut Vec<u8>,
         sink: &mut Sink<W>,
-        select_output: &impl Fn(&mut W, InputEncoding),
+        select_output: &impl Fn(&mut Sink<W>, InputEncoding),
     ) -> Route<'p, R> {
         let mut source = Fused {
             inner: source,
@@ -329,7 +329,7 @@ impl<'c> Structured<'c> {
         doc: &mut Vec<u8>,
         source: &mut Fused<R>,
         sink: &mut Sink<W>,
-        select_output: &impl Fn(&mut W, InputEncoding),
+        select_output: &impl Fn(&mut Sink<W>, InputEncoding),
         origin: Origin,
     ) -> Option<Result<(), text::Error>> {
         if let Err(e) = source.read_to_end(doc) {
@@ -390,7 +390,7 @@ impl<'c> Structured<'c> {
         let result = if origin == Origin::Sniff && selection.error.is_some() && !converting {
             None
         } else {
-            select_output(sink.writer_mut(), info);
+            select_output(sink, info);
             if converting {
                 self.select_conversion_encoding(info);
             }
@@ -612,7 +612,7 @@ impl<'c> Structured<'c> {
                             if sink.syntax_highlighting() {
                                 let style = sink.theme().file_header();
                                 highlight::write_style(
-                                    sink.writer_mut(),
+                                    &mut sink.styled_writer(),
                                     style,
                                     &[b"# ==> ", name.as_bytes(), b" <=="],
                                 )?;
@@ -626,8 +626,9 @@ impl<'c> Structured<'c> {
                         }
                         if sink.syntax_highlighting() {
                             let theme = sink.theme();
+                            let mut out = sink.styled_writer();
                             let mut writer = highlight::Converted::new(
-                                sink.writer_mut(),
+                                &mut out,
                                 ColorSyntax::for_output(format),
                                 theme,
                                 options.line_buffered,
@@ -727,10 +728,10 @@ impl<'c> Structured<'c> {
         prefix: &[u8],
         source: Fused<R>,
         sink: &mut Sink<W>,
-        select_output: &impl Fn(&mut W, InputEncoding),
+        select_output: &impl Fn(&mut Sink<W>, InputEncoding),
     ) -> Result<(), text::Error> {
         let info = InputEncoding::of(self.cfg.encoding, prefix);
-        select_output(sink.writer_mut(), info);
+        select_output(sink, info);
         if self.converting() {
             self.select_conversion_encoding(info);
         } else if sink.syntax_highlighting() {

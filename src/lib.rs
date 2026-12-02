@@ -194,8 +194,11 @@ fn execute(cfg: &Config) -> u8 {
     let stdout = io::stdout();
     let interactive = stdout.is_terminal();
     let prints_lines = !cfg.files_with_matches && !cfg.count;
-    let use_syntax = prints_lines && cfg.highlight.enabled(cfg.color, interactive);
-    let use_color = prints_lines && (use_syntax || color::enabled(cfg.color, interactive));
+    let allows_color = prints_lines
+        && !matches!(cfg.output_encoding, Some(cli::OutputEncoding::Named(e)) if !e.is_ascii_compatible());
+    let use_syntax = allows_color && cfg.highlight.enabled(cfg.color, interactive);
+    let use_color = allows_color && (use_syntax || color::enabled(cfg.color, interactive));
+    let theme = || highlight::theme_for_run(cfg.theme.as_deref(), cfg.color_depth, interactive);
     let (highlight, highlight_skip_blank) = if use_color {
         if !cfg.invert && section.is_some() {
             (section.clone(), true)
@@ -225,8 +228,7 @@ fn execute(cfg: &Config) -> u8 {
         },
         highlight_skip_blank,
         syntax_highlight: use_syntax.then_some(cfg.syntax),
-        theme: use_syntax
-            .then(|| highlight::theme_for_run(cfg.theme.as_deref(), cfg.color_depth, interactive)),
+        theme: (use_syntax && cfg.output_encoding != Some(cli::OutputEncoding::Same)).then(theme),
     };
     let structured = structured::Structured::new(cfg);
     let text = Text::new(TextOptions {
@@ -278,23 +280,38 @@ fn execute(cfg: &Config) -> u8 {
                 Sink::new(output, sink_options),
                 text,
                 structured,
-                encoding::Writer::select,
+                |sink, info| {
+                    sink.writer_mut().select(info);
+                },
                 encoding::Writer::finish,
             )
         }
         (true, Some(mode)) => {
-            let output = encoding::Writer::new(
-                io::BufWriter::with_capacity(256 * 1024, color::stdout_writer(stdout.lock())),
-                mode,
-            );
+            let mut stdout = color::SelectStdout::new(stdout.lock());
+            if mode != cli::OutputEncoding::Same {
+                stdout.enable_color();
+            }
+            let output =
+                encoding::Writer::new(io::BufWriter::with_capacity(256 * 1024, stdout), mode);
             execute_inputs(
                 cfg,
                 &inputs,
                 implicit_cwd,
-                Sink::new(output, sink_options),
+                Sink::new(output, sink_options).encoded_styles(encoding::Writer::style),
                 text,
                 structured,
-                encoding::Writer::select,
+                |sink, info| {
+                    if let Some(compatible) = sink.writer_mut().select(info) {
+                        if compatible {
+                            sink.writer_mut().inner_mut().get_mut().enable_color();
+                            if use_syntax {
+                                sink.set_theme(theme());
+                            }
+                        } else {
+                            sink.disable_color();
+                        }
+                    }
+                },
                 encoding::Writer::finish,
             )
         }
@@ -311,7 +328,7 @@ fn execute_inputs<W: Write>(
     mut sink: Sink<W>,
     mut text: Text<'_>,
     mut structured: structured::Structured<'_>,
-    select_output: impl Fn(&mut W, encoding::InputEncoding),
+    select_output: impl Fn(&mut Sink<W>, encoding::InputEncoding),
     finish_output: impl FnOnce(&mut W) -> io::Result<()>,
 ) -> u8 {
     let mut any_error = false;

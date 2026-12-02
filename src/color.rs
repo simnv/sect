@@ -15,7 +15,72 @@ use crate::matcher::Matcher;
 
 const BOLD: &[u8] = b"\x1b[1m";
 const BOLD_RED: &[u8] = b"\x1b[1;31m";
-const RESET: &[u8] = b"\x1b[0m";
+pub(crate) const RESET: &[u8] = b"\x1b[0m";
+
+pub(crate) trait StyleWrite: Write {
+    fn style(&mut self, escape: &[u8]) -> io::Result<()>;
+}
+
+pub(crate) type WriteStyle<W> = fn(&mut W, &[u8]) -> io::Result<()>;
+
+pub(crate) fn plain_style<W: Write + ?Sized>(w: &mut W, escape: &[u8]) -> io::Result<()> {
+    w.write_all(escape)
+}
+
+pub(crate) struct Styled<'a, W: ?Sized> {
+    pub(crate) inner: &'a mut W,
+    pub(crate) escape: WriteStyle<W>,
+}
+
+impl<W: Write + ?Sized> Write for Styled<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.inner.write(bytes)
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.inner.write_all(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<W: Write + ?Sized> StyleWrite for Styled<'_, W> {
+    fn style(&mut self, escape: &[u8]) -> io::Result<()> {
+        (self.escape)(self.inner, escape)
+    }
+}
+
+/// Return the byte range that contains a style boundary, if it is not at
+/// the edge of a UTF-8 scalar or a sequence that decodes as one U+FFFD.
+pub(crate) fn split_scalar(line: &[u8], at: usize) -> Option<std::ops::Range<usize>> {
+    let continuation = |byte: u8| byte & 0xc0 == 0x80;
+    if at == 0 || !line.get(at).copied().is_some_and(continuation) {
+        return None;
+    }
+    let start = (at.saturating_sub(3)..at)
+        .rev()
+        .find(|&start| !continuation(line[start]))?;
+    let width = match line[start] {
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => return None,
+    };
+    let end = (start + width).min(line.len());
+    let end = match std::str::from_utf8(&line[start..end]) {
+        Ok(_) => end,
+        Err(err) => err.error_len().map_or(end, |len| start + len),
+    };
+    (at < end).then_some(start..end)
+}
+
+pub(crate) fn align_hit(line: &[u8], hit: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    let start = split_scalar(line, hit.start).map_or(hit.start, |scalar| scalar.start);
+    let end = split_scalar(line, hit.end).map_or(hit.end, |scalar| scalar.end);
+    start..end
+}
 
 /// Value of `--color` (`auto`, `always`, `never`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -80,14 +145,68 @@ pub fn stdout_writer(lock: io::StdoutLock<'_>) -> anstream::AutoStream<io::Stdou
     anstream::AutoStream::always(lock)
 }
 
+/// Wait for the first input to select the output encoding.
+pub(crate) struct SelectStdout {
+    raw: Option<io::StdoutLock<'static>>,
+    ansi: Option<anstream::AutoStream<io::StdoutLock<'static>>>,
+}
+
+impl SelectStdout {
+    pub(crate) fn new(lock: io::StdoutLock<'static>) -> Self {
+        Self {
+            raw: Some(lock),
+            ansi: None,
+        }
+    }
+
+    pub(crate) fn enable_color(&mut self) {
+        if let Some(raw) = self.raw.take() {
+            self.ansi = Some(stdout_writer(raw));
+        }
+    }
+}
+
+impl Write for SelectStdout {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if let Some(ansi) = &mut self.ansi {
+            ansi.write(bytes)
+        } else {
+            self.raw.as_mut().expect("plain stdout").write(bytes)
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(ansi) = &mut self.ansi {
+            ansi.flush()
+        } else {
+            self.raw.as_mut().expect("plain stdout").flush()
+        }
+    }
+}
+
 /// Writes a file header (`==> FILE <==\n`), bold when `color` is true.
 pub fn write_header(w: &mut impl Write, label: &[u8], color: bool) -> io::Result<()> {
+    write_styled_header(
+        &mut Styled {
+            inner: w,
+            escape: plain_style,
+        },
+        label,
+        color,
+    )
+}
+
+pub(crate) fn write_styled_header(
+    w: &mut impl StyleWrite,
+    label: &[u8],
+    color: bool,
+) -> io::Result<()> {
     if color {
-        w.write_all(BOLD)?;
+        w.style(BOLD)?;
         w.write_all(b"==> ")?;
         w.write_all(label)?;
         w.write_all(b" <==")?;
-        w.write_all(RESET)?;
+        w.style(RESET)?;
         w.write_all(b"\n")
     } else {
         w.write_all(b"==> ")?;
@@ -105,6 +224,25 @@ pub fn write_highlighted_line(
     matcher: &Matcher,
     skip_blank: bool,
 ) -> io::Result<()> {
+    write_styled_line(
+        &mut Styled {
+            inner: w,
+            escape: plain_style,
+        },
+        line,
+        matcher,
+        skip_blank,
+        false,
+    )
+}
+
+pub(crate) fn write_styled_line(
+    w: &mut impl StyleWrite,
+    line: &[u8],
+    matcher: &Matcher,
+    skip_blank: bool,
+    align: bool,
+) -> io::Result<()> {
     let c = content(line);
     if skip_blank && is_blank(c) {
         return w.write_all(line);
@@ -114,12 +252,21 @@ pub fn write_highlighted_line(
         if start == end {
             continue;
         }
+        let hit = if align {
+            align_hit(c, start..end)
+        } else {
+            start..end
+        };
+        let (start, end) = (hit.start.max(pos), hit.end);
+        if start >= end {
+            continue;
+        }
         if start > pos {
             w.write_all(&c[pos..start])?;
         }
-        w.write_all(BOLD_RED)?;
+        w.style(BOLD_RED)?;
         w.write_all(&c[start..end])?;
-        w.write_all(RESET)?;
+        w.style(RESET)?;
         pos = end;
     }
     if pos == 0 {
@@ -134,6 +281,21 @@ pub fn write_highlighted_line(
 /// in bold red. Color stops at the line ending.
 pub fn write_spans_parts(
     w: &mut impl Write,
+    parts: &[&[u8]],
+    spans: &[std::ops::Range<usize>],
+) -> io::Result<()> {
+    write_styled_parts(
+        &mut Styled {
+            inner: w,
+            escape: plain_style,
+        },
+        parts,
+        spans,
+    )
+}
+
+pub(crate) fn write_styled_parts(
+    w: &mut impl StyleWrite,
     parts: &[&[u8]],
     spans: &[std::ops::Range<usize>],
 ) -> io::Result<()> {
@@ -179,9 +341,9 @@ pub fn write_spans_parts(
             continue;
         }
         write_range(w, pos, start)?;
-        w.write_all(BOLD_RED)?;
+        w.style(BOLD_RED)?;
         write_range(w, start, end)?;
-        w.write_all(RESET)?;
+        w.style(RESET)?;
         pos = end;
     }
     write_range(w, pos, total)

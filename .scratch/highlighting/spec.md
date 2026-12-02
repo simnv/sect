@@ -13,6 +13,7 @@ When the output goes to a terminal, `sect` colors the printed text by its syntax
 - `--highlight always`: highlighting is on also in a pipe (for example `| less -R`). It turns color on as `--color always` does, also when `NO_COLOR` is set.
 - `--highlight never`: the 0.1 style (hits and file headers only).
 - `--color never` always wins: no escape sequence at all.
+- Output encodings that cannot carry ASCII escape sequences as plain bytes disable all color. These include UTF-16, UTF-32, and stateful encodings such as ISO-2022-JP. With an ASCII-compatible encoding, the program writes the escape sequences without conversion.
 - In a pipe, `--color always` without `--highlight always` colors only the hits and the file headers, as in 0.1.
 - `-c` and `-l` output is never highlighted (only file names and counts are printed).
 - When highlighting is off, the program does not enter the highlighting code, and the speed gates of 0.1 do not change.
@@ -26,6 +27,7 @@ When the output goes to a terminal, `sect` colors the printed text by its syntax
 ## 4. Hits
 
 - The theme has a hit style that no syntax class uses (for example bold with a strong background). On the bytes of a hit, the hit style replaces the syntax style.
+- With a named output encoding or `same`, a hit on part of a character colors the full character. The byte match and the selection do not change.
 - File headers and line numbers (`-n`) have their own theme styles.
 
 ## 5. Syntaxes

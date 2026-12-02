@@ -256,6 +256,94 @@ fn cli_pipe_policy() {
 }
 
 #[test]
+fn byte_hits_keep_complete_characters_with_output_encoding() {
+    let input = "INFO é €\r\n".as_bytes();
+    for (encoding, expected) in [
+        ("utf-8", &b"\xc3\xa9"[..]),
+        ("windows-1252", &b"\xe9"[..]),
+        ("same", &b"\xc3\xa9"[..]),
+    ] {
+        for flags in [
+            &["--highlight", "always"][..],
+            &["--highlight", "never", "--color", "always"][..],
+        ] {
+            let args = ["-f", "text", "--output-encoding", encoding, r"(?-u:\xA9)"];
+            let plain = ok(&[&["--color", "never"], &args[..]].concat(), input);
+            let colored = ok(&[flags, &args].concat(), input);
+            assert_ne!(colored, plain, "{encoding} {flags:?}");
+            assert_eq!(strip_sgr(&colored), plain, "{encoding} {flags:?}");
+            let style = if flags.len() == 2 {
+                Theme::DARK.hit()
+            } else {
+                b"\x1b[1;31m"
+            };
+            let hit = [style, expected, b"\x1b[0m"].concat();
+            assert!(colored.windows(hit.len()).any(|part| part == hit));
+        }
+    }
+}
+
+#[test]
+fn non_ascii_compatible_output_disables_all_color() {
+    let cases: &[(&str, &[&str], &[u8])] = &[
+        ("utf-16le", &[], "INFO x é\n".as_bytes()),
+        ("utf-16be", &[], "INFO x é\n".as_bytes()),
+        ("iso-2022-jp", &[], "INFO x 日本\n".as_bytes()),
+        ("same", &[], b"\xff\xfeI\x00N\x00F\x00O\x00 \x00x\x00\n\x00"),
+        (
+            "same",
+            &["--encoding", "iso-2022-jp"],
+            b"INFO x \x1b$BF|K\\\x1b(B\n",
+        ),
+    ];
+    for &(encoding, input_flags, input) in cases {
+        let args = ["-f", "text", "--output-encoding", encoding, "x"];
+        let plain = ok(
+            &[&["--color", "never"], input_flags, &args[..]].concat(),
+            input,
+        );
+        for flags in [
+            &["--highlight", "always"][..],
+            &["--highlight", "never", "--color", "always"][..],
+        ] {
+            let colored = ok(&[flags, input_flags, &args].concat(), input);
+            assert_eq!(colored, plain, "{encoding} {flags:?}");
+        }
+    }
+}
+
+#[test]
+fn same_output_encoding_uses_the_first_input_for_color_policy() {
+    let dir = std::env::temp_dir().join(format!("sect-hl-encoding-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    fs::write(&a, b"\xff\xfex\x00\n\x00").unwrap();
+    fs::write(&b, b"x\n").unwrap();
+    for (first, second, colored) in [(&a, &b, false), (&b, &a, true)] {
+        let args = [
+            "-n",
+            "-f",
+            "text",
+            "--output-encoding",
+            "same",
+            "x",
+            first.to_str().unwrap(),
+            second.to_str().unwrap(),
+        ];
+        let plain = ok(&[&["--color", "never"], &args[..]].concat(), b"");
+        let themed = ok(&[&["--highlight", "always"], &args[..]].concat(), b"");
+        if colored {
+            assert_ne!(themed, plain);
+            assert_eq!(strip_sgr(&themed), plain);
+        } else {
+            assert_eq!(themed, plain);
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn cli_flags_and_format_precedence() {
     let list = ok(&["--list-syntaxes"], b"");
     for (alias, canonical) in [

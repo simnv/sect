@@ -300,13 +300,12 @@ mod tests {
         assert!(s.warning.is_none());
     }
 }
-    #[test]
-    fn explicit_theme_does_not_read_sect_theme() {
-        let env = |name: &str| {
-            assert_ne!(name, "SECT_THEME");
-            None
-        };
-        let selected = select(Some("nord"), Some(24), false, &env, &mut || None);
-        assert!(selected.warning.is_none());
-    }
-
+#[test]
+fn explicit_theme_does_not_read_sect_theme() {
+    let env = |name: &str| {
+        assert_ne!(name, "SECT_THEME");
+        None
+    };
+    let selected = select(Some("nord"), Some(24), false, &env, &mut || None);
+    assert!(selected.warning.is_none());
+}

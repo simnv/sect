@@ -1,7 +1,8 @@
 use std::io::{self, Write};
 use std::path::Path;
 
-use super::{Highlighter, Span, Syntax, Theme, registry, write_escapes};
+use super::{Highlighter, Span, Syntax, Theme, registry, render};
+use crate::color::StyleWrite;
 use crate::lines::line_end;
 
 /// The scanner and scratch space for one input. Only the sink uses it.
@@ -11,7 +12,6 @@ pub(crate) struct State {
     sample: Vec<u8>,
     pending: Vec<u8>,
     pub(crate) spans: Vec<Span>,
-    pub(crate) hits: Vec<std::ops::Range<usize>>,
 }
 
 impl State {
@@ -22,7 +22,6 @@ impl State {
             sample: Vec::new(),
             pending: Vec::new(),
             spans: Vec::new(),
-            hits: Vec::new(),
         }
     }
 
@@ -103,12 +102,13 @@ impl State {
             .as_mut()
             .expect("selected syntax")
             .line(line, &mut self.spans);
+        render::check_spans(line, &self.spans);
     }
 }
 
 /// Highlight complete lines from a serializer without keeping the document.
 pub(crate) struct Converted<'a> {
-    out: &'a mut dyn Write,
+    out: &'a mut dyn StyleWrite,
     scanner: Box<dyn Highlighter>,
     line: Vec<u8>,
     spans: Vec<Span>,
@@ -118,7 +118,7 @@ pub(crate) struct Converted<'a> {
 
 impl<'a> Converted<'a> {
     pub(crate) fn new(
-        out: &'a mut dyn Write,
+        out: &'a mut dyn StyleWrite,
         syntax: Syntax,
         theme: &'static Theme,
         line_buffered: bool,
@@ -142,7 +142,10 @@ impl<'a> Converted<'a> {
             &self.line
         };
         self.scanner.line(line, &mut self.spans);
-        write_escapes(self.out, line, &self.spans, &[], self.theme)?;
+        render::check_spans(line, &self.spans);
+        render::write_line(
+            self.out, line, &self.spans, std::iter::empty(), self.theme, true,
+        )?;
         self.line.clear();
         if self.line_buffered {
             self.out.flush()?;

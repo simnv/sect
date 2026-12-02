@@ -53,7 +53,7 @@ impl<W: Write> Writer<W> {
         }
     }
 
-    pub(crate) fn select(&mut self, input: InputEncoding) {
+    pub(crate) fn select(&mut self, input: InputEncoding) -> Option<bool> {
         if self.target.is_none() {
             self.mark = input.mark;
             self.target = Some(if input.encoding == UTF_8 {
@@ -61,7 +61,25 @@ impl<W: Write> Writer<W> {
             } else {
                 Target::encoded(input.encoding)
             });
+            return Some(input.encoding.is_ascii_compatible());
         }
+        None
+    }
+
+    pub(crate) fn inner_mut(&mut self) -> &mut W {
+        &mut self.inner
+    }
+
+    /// Send generated styles to the terminal, outside the transcoder.
+    pub(crate) fn style(&mut self, escape: &[u8]) -> io::Result<()> {
+        if let Some(mark) = self.mark.take() {
+            self.inner.write_all(mark)?;
+        }
+        if self.pending_len != 0 {
+            self.pending_len = 0;
+            self.encode("\u{fffd}")?;
+        }
+        self.inner.write_all(escape)
     }
 
     pub(crate) fn finish(&mut self) -> io::Result<()> {

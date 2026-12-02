@@ -27,8 +27,8 @@ mod tokens;
 use std::ops::Range;
 
 pub use registry::{Syntax, detect, list_syntaxes};
-pub(crate) use render::write_style;
 pub use render::{write_escapes, write_tags};
+pub(crate) use render::{write_line, write_style};
 pub(crate) use state::{Converted, State};
 pub(crate) use terminal::theme_for_run;
 pub use theme::{Depth, Theme, is_theme, list_themes};

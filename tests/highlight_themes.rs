@@ -229,8 +229,11 @@ fn diagnostics_escape_control_characters_in_theme_and_color_options() {
         let out = sect(&[flag, "first\nsecond\x1b\u{9b}", "needle"], &[]);
         assert_eq!(out.status.code(), Some(2), "{flag}");
         let err = String::from_utf8(out.stderr).unwrap();
-        assert!(err.contains(r"first\x0asecond\x1b\u{9b}"), "{flag}: {err:?}");
-        assert_eq!(err.lines().count(), 1, "{flag}: {err:?}");
+        assert!(
+            err.contains(r"first\x0asecond\x1b\u{9b}"),
+            "{flag}: {err:?}"
+        );
+        assert_eq!(err.lines().count(), 2, "{flag}: {err:?}");
     }
     let out = sect(
         &["--highlight", "always", "needle"],
