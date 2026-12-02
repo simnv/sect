@@ -8,10 +8,13 @@
 //!   a more indented block opens one (`BlockMappingStart`,
 //!   `BlockSequenceStart`).
 //! - A scalar, a flow collection or a node property can be a "simple key".
-//!   The scanner records where it starts. When a `:` follows on the same line
-//!   (within 1024 bytes), it inserts the `Key` token (and the block start)
-//!   before the queued tokens of that key. A token that can still become a
-//!   key is not given to the parser until this is known.
+//!   The scanner records where it starts. When a `:` follows (in block
+//!   context on the same line; within 1024 characters, except in a flow
+//!   mapping), it inserts the `Key` token (and the block start) before the
+//!   queued tokens of that key. A token that can still become a key is not
+//!   given to the parser until this is known.
+//! - An error found while tokens are queued is kept until the parser has
+//!   taken them, so the members that are complete before the error stay.
 //! - Comments are skipped, but the scanner remembers a run of comment lines
 //!   at one column. A block key or `-` that starts the next line at the same
 //!   column gets the start of that run as its `lead` (leading comment lines
@@ -23,14 +26,16 @@
 use std::collections::VecDeque;
 
 use super::cursor::{
-    Cursor, Result, err, is_blank, is_blankz, is_break, is_breakz, is_flow, is_tag_char, is_word,
+    Cursor, Error, Result, err, is_blank, is_blankz, is_break, is_breakz, is_flow, is_tag_char,
+    is_word,
 };
 use super::scalar;
 
 /// No position.
 pub(crate) const NONE: usize = usize::MAX;
 
-/// Simple keys are limited to 1024 bytes (YAML 1.2, section 7.4.2).
+/// Implicit keys are limited to 1024 characters (YAML 1.2, section 7.4.2),
+/// in block context and for a pair in a flow sequence.
 const KEY_LIMIT: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,6 +142,13 @@ pub(crate) struct Scanner<'a> {
     cc_line: usize,
     cc_pos: usize,
     cc_chars: usize,
+    /// An error found while tokens were in the queue: the parser gets the
+    /// queued tokens first, so the members before the error are complete.
+    error: Option<Error>,
+    /// The character count of the last long key: its start, the end of the
+    /// count, and the characters. Only a key longer than `KEY_LIMIT` bytes
+    /// is counted.
+    key_count: (usize, usize, usize),
 }
 
 impl<'a> Scanner<'a> {
@@ -164,6 +176,8 @@ impl<'a> Scanner<'a> {
             cc_line: NONE,
             cc_pos: 0,
             cc_chars: 0,
+            error: None,
+            key_count: (NONE, 0, 0),
         }
     }
 
@@ -174,8 +188,22 @@ impl<'a> Scanner<'a> {
         }
         match self.tokens.front() {
             Some(t) => Ok(*t),
+            None => self.no_token(),
+        }
+    }
+
+    #[cold]
+    fn no_token(&self) -> Result<Token> {
+        match self.error {
+            Some(e) => Err(e),
             None => err(self.c.pos, "did not find the next token"),
         }
+    }
+
+    /// The error that stopped the scanner, if the parser has not reached
+    /// it yet.
+    pub fn pending_error(&self) -> Option<Error> {
+        self.error
     }
 
     /// Takes the token that [`Self::peek`] gave.
@@ -200,17 +228,34 @@ impl<'a> Scanner<'a> {
     // Not inlined: the parser peeks at many places, and the scanner is large.
     #[inline(never)]
     fn fetch_more_tokens(&mut self) -> Result<()> {
+        if let Some(e) = self.error {
+            return self.defer(e);
+        }
         loop {
             if !self.tokens.is_empty() {
                 if self.possible == 0 {
                     break;
                 }
-                match self.stale_simple_keys()? {
-                    Some(i) if self.simple_keys[i].token_number == self.tokens_parsed => {}
-                    _ => break,
+                match self.stale_simple_keys() {
+                    Ok(Some(i)) if self.simple_keys[i].token_number == self.tokens_parsed => {}
+                    Ok(_) => break,
+                    Err(e) => return self.defer(e),
                 }
             }
-            self.fetch_next_token()?;
+            if let Err(e) = self.fetch_next_token() {
+                return self.defer(e);
+            }
+        }
+        self.token_available = true;
+        Ok(())
+    }
+
+    /// Keeps a scanner error until the parser has taken the queued tokens.
+    #[cold]
+    fn defer(&mut self, e: Error) -> Result<()> {
+        self.error = Some(e);
+        if self.tokens.is_empty() {
+            return Err(e);
         }
         self.token_available = true;
         Ok(())
@@ -237,13 +282,35 @@ impl<'a> Scanner<'a> {
         }
         if self.flow_level == 0 {
             // Block context: only the key of level 0 can be possible.
-            let k = &mut self.simple_keys[0];
+            let k = &self.simple_keys[0];
             if !k.possible {
                 return Ok(None);
             }
-            if k.pos + KEY_LIMIT >= self.c.pos && k.line_start == self.c.line_start {
+            if k.line_start == self.c.line_start && k.pos + KEY_LIMIT >= self.c.pos {
                 return Ok(Some(0));
             }
+        } else {
+            let Some(i) = self.first_possible() else {
+                return Ok(None);
+            };
+            if self.simple_keys[i].pos + KEY_LIMIT >= self.c.pos {
+                return Ok(Some(i));
+            }
+        }
+        self.stale_simple_keys_slow()
+    }
+
+    /// The rest of [`Self::stale_simple_keys`]: a block key that is stale or
+    /// long, and flow context. Not inlined, so that the common case stays
+    /// small in the hot loop.
+    #[inline(never)]
+    fn stale_simple_keys_slow(&mut self) -> Result<Option<usize>> {
+        if self.flow_level == 0 {
+            let k = &self.simple_keys[0];
+            if k.line_start == self.c.line_start && self.count_key_chars(0) {
+                return Ok(Some(0));
+            }
+            let k = &mut self.simple_keys[0];
             if k.required {
                 return err(self.c.pos, "expected ':' after a mapping key");
             }
@@ -252,20 +319,49 @@ impl<'a> Scanner<'a> {
             return Ok(None);
         }
         // Flow context: only the length limit (as in libyaml, a key in a
-        // flow collection can span lines). Keys on higher levels start later,
-        // so the first key that is not stale ends the walk.
+        // flow collection can span lines), and not in a flow mapping. The
+        // first possible key ends the walk: `fetch_value` checks the key of
+        // a pair in a flow sequence again.
         while let Some(i) = self.first_possible() {
-            let k = self.simple_keys[i];
-            if k.pos + KEY_LIMIT >= self.c.pos {
+            if self.key_fits(i) {
                 return Ok(Some(i));
             }
-            if k.required {
+            if self.simple_keys[i].required {
                 return err(self.c.pos, "expected ':' after a mapping key");
             }
             self.simple_keys[i].possible = false;
             self.possible -= 1;
         }
         Ok(None)
+    }
+
+    /// Is the possible key of level `i` within the limit? Level 0 is the
+    /// block context; a flow level has the limit only in a sequence.
+    #[inline]
+    fn key_fits(&mut self, i: usize) -> bool {
+        let pos = self.c.pos;
+        let k = &self.simple_keys[i];
+        if k.pos + KEY_LIMIT >= pos || (i > 0 && !self.flow_seq[i - 1]) {
+            return true;
+        }
+        self.count_key_chars(i)
+    }
+
+    /// Counts the characters of a long key from where the last count of
+    /// the same key stopped. Only the first possible key and the key of the
+    /// current level are counted; a limited key is stale after 4 KiB, so a
+    /// count that starts again is bounded.
+    #[inline(never)]
+    fn count_key_chars(&mut self, i: usize) -> bool {
+        let (pos, key) = (self.c.pos, self.simple_keys[i].pos);
+        if self.key_count.0 != key {
+            self.key_count = (key, key, 0);
+        }
+        let (_, from, chars) = self.key_count;
+        let text = &self.c.s[from.min(pos)..pos];
+        let chars = chars + text.iter().filter(|&&b| b & 0xC0 != 0x80).count();
+        self.key_count = (key, pos.max(from), chars);
+        chars <= KEY_LIMIT
     }
 
     fn save_simple_key(&mut self) {
@@ -582,6 +678,7 @@ impl<'a> Scanner<'a> {
         let yaml = name == b"YAML";
         let mut params = 0;
         let mut version_ok = false;
+        let mut tag_ok = true;
         loop {
             let from = self.c.pos;
             while is_blank(self.c.peek()) {
@@ -597,13 +694,20 @@ impl<'a> Scanner<'a> {
                 self.c.pos += 1;
             }
             params += 1;
+            let param = &self.c.s[p..self.c.pos];
             if yaml && params == 1 {
-                version_ok = is_version(&self.c.s[p..self.c.pos]);
+                version_ok = is_version(param);
+            } else if name == b"TAG" {
+                tag_ok &= match params {
+                    1 => is_tag_handle(param),
+                    2 => is_tag_prefix(param),
+                    _ => true,
+                };
             }
         }
         let end = self.c.pos;
         self.c.skip_ws_to_eol(true)?;
-        if (yaml && (params != 1 || !version_ok)) || (name == b"TAG" && params != 2) {
+        if (yaml && (params != 1 || !version_ok)) || (name == b"TAG" && (params != 2 || !tag_ok)) {
             return err(start, "invalid directive parameters");
         }
         let mut t = Token::new(Kind::Directive, start, end);
@@ -678,6 +782,7 @@ impl<'a> Scanner<'a> {
         self.simple_key_allowed = true;
         let mut t = Token::new(Kind::BlockEntry, start, start + 1);
         t.lead = lead;
+        t.line_start = self.c.line_start;
         self.push(t);
         Ok(())
     }
@@ -685,6 +790,7 @@ impl<'a> Scanner<'a> {
     /// The explicit key indicator `?`.
     fn fetch_key(&mut self) -> Result<()> {
         let start = self.c.pos;
+        let line_start = self.c.line_start;
         let lead = self.lead_here();
         if self.flow_level == 0 {
             if !self.simple_key_allowed {
@@ -705,6 +811,7 @@ impl<'a> Scanner<'a> {
         }
         let mut t = Token::new(Kind::Key, start, start + 1);
         t.lead = lead;
+        t.line_start = line_start;
         self.push(t);
         Ok(())
     }
@@ -735,10 +842,16 @@ impl<'a> Scanner<'a> {
     fn fetch_value(&mut self) -> Result<()> {
         let start = self.c.pos;
         let col = self.c.col();
-        let sk = *self
-            .simple_keys
-            .last()
-            .expect("the block level is never popped");
+        let level = self.simple_keys.len() - 1;
+        if level > 0 && self.simple_keys[level].possible && !self.key_fits(level) {
+            if self.simple_keys[level].required {
+                return err(start, "expected ':' after a mapping key");
+            }
+            self.simple_keys[level].possible = false;
+            self.possible -= 1;
+        }
+        let sk = self.simple_keys[level];
+        let line_start = self.c.line_start;
         self.c.pos += 1;
         let tab_separated = self.c.peek() == b'\t' && !self.c.skip_ws_to_eol(true)?.1;
         if tab_separated && self.c.peek() == b'-' && is_blankz(self.c.at(1)) {
@@ -755,6 +868,7 @@ impl<'a> Scanner<'a> {
             }
             let mut key = Token::new(Kind::Key, sk.pos, sk.pos);
             key.lead = sk.lead;
+            key.line_start = sk.line_start;
             self.insert(sk.token_number, key);
             self.roll_indent(
                 sk.pos - sk.line_start,
@@ -778,7 +892,9 @@ impl<'a> Scanner<'a> {
             self.roll_one_col_indent();
             self.simple_key_allowed = self.flow_level == 0 && !tab_separated;
         }
-        self.push(Token::new(Kind::Value, start, start + 1));
+        let mut t = Token::new(Kind::Value, start, start + 1);
+        t.line_start = line_start;
+        self.push(t);
         Ok(())
     }
 
@@ -1028,6 +1144,41 @@ fn can_be_plain(c: &Cursor<'_>, flow: bool) -> bool {
 }
 
 /// `MAJOR.MINOR`.
+/// `!`, `!!` or `!word!`.
+fn is_tag_handle(s: &[u8]) -> bool {
+    match s {
+        [b'!'] | [b'!', b'!'] => true,
+        [b'!', word @ .., b'!'] => word.iter().all(|&b| is_word(b)),
+        _ => false,
+    }
+}
+
+/// A local prefix (`!` and URI characters) or a global one (a tag
+/// character and URI characters). `%` starts an escape of two hex digits.
+fn is_tag_prefix(s: &[u8]) -> bool {
+    let uri = |b: u8| is_tag_char(b) || matches!(b, b'!' | b',' | b'[' | b']');
+    let first_ok = match s.first() {
+        Some(&b) => b == b'!' || is_tag_char(b),
+        None => false,
+    };
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == b'%' {
+            if !(s.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+                && s.get(i + 2).is_some_and(u8::is_ascii_hexdigit))
+            {
+                return false;
+            }
+            i += 3;
+        } else if uri(s[i]) {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    first_ok
+}
+
 fn is_version(s: &[u8]) -> bool {
     match s.iter().position(|&b| b == b'.') {
         Some(dot) => {

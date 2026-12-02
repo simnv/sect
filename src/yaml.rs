@@ -23,13 +23,16 @@
 //!
 //! The input must be UTF-8 (YAML is Unicode text; UTF-16 input is decoded
 //! before the engine). One `str::from_utf8` pass finds the first invalid
-//! byte; the parser takes no token past it and reports an error there.
+//! byte and one more pass the first character that YAML does not allow;
+//! the parser takes no token past the first of them and reports an error
+//! there.
 //!
 //! Memory in addition to the input: the open collections and members
-//! (proportional to the nesting depth), the token queue (bounded by the
-//! 1024-byte limit of a simple key), one buffer of the largest tested
-//! scalar, the anchor names of the current document (borrowed slices, for
-//! the alias check), and the result.
+//! (proportional to the nesting depth), the token queue (it holds the tokens
+//! of a possible implicit key: at most 1024 characters, except for a key in
+//! a flow mapping, which YAML does not limit), one buffer of the largest
+//! tested scalar, the anchor names of the current document (borrowed
+//! slices, for the alias check), and the result.
 //!
 //! # Rules for YAML
 //!
@@ -41,13 +44,25 @@
 //! - Comment lines directly above a block key or `-` that starts its line,
 //!   at the same column and with no blank line between, belong to that
 //!   member.
-//! - A block scalar ends at the last non-blank byte of its content; trailing
-//!   blank lines are not a part of it.
+//! - Comment lines after the last token of a block member that are deeper
+//!   than its key or `-` belong to the member (blank lines between them
+//!   too, trailing blank lines not).
+//! - An empty node (`key:`, `- `, `{a}`, a node with only an anchor or a
+//!   tag) is tested as the empty string, with a zero-width hit after the
+//!   last token before it. An empty document is not tested.
+//! - A pair in a flow sequence (`[a: 1]`) is a member inside the item.
+//! - A block scalar ends at the last byte of its last content line;
+//!   trailing blank lines are not a part of it.
 //! - An alias is tested as the text `*name` and is not expanded. Anchors and
 //!   tags are not tested. An alias to an anchor that is not earlier in the
 //!   same document is an error.
 //! - The root node of each document of a stream is the "whole document" of
-//!   the contract: a scalar root that matches selects itself.
+//!   the contract: a scalar root that matches selects itself, the scalar
+//!   token only.
+//! - Characters that YAML does not allow (C0 and C1 controls other than
+//!   tab, line breaks and NEL; DEL; U+FFFE and U+FFFF) are an error at their
+//!   byte, as invalid UTF-8 is. On an error, the members that are complete
+//!   before it are kept.
 
 mod cursor;
 mod scalar;
@@ -57,35 +72,50 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use crate::format::{FormatError, Query, Scope, Selection};
-use cursor::{Cursor, Result, err};
+use cursor::{Cursor, Error, Result, err};
 use scanner::{Kind, NONE, Scanner, Token};
 
 /// Selects the members of a YAML stream that match the query.
 pub fn select(input: &[u8], query: &Query<'_>) -> Selection {
     // YAML is Unicode text. The parser stops at the first byte that is not
     // UTF-8, so the members before it are still found.
-    let valid = match std::str::from_utf8(input) {
-        Ok(_) => usize::MAX,
-        Err(e) => e.valid_up_to(),
+    let (mut valid, mut bad) = match std::str::from_utf8(input) {
+        Ok(_) => (usize::MAX, "invalid UTF-8"),
+        Err(e) => (e.valid_up_to(), "invalid UTF-8"),
     };
+    if let Some(i) = first_prohibited(&input[..valid.min(input.len())]) {
+        (valid, bad) = (i, "a character that YAML does not allow");
+    }
     let mut parser = Parser {
         sc: Scanner::new(input),
         input,
         valid,
+        bad,
         state: State::ImplicitDocumentStart,
         states: Vec::new(),
         handles: Vec::new(),
         anchors: HashSet::new(),
         sel: Selector {
             query,
+            input,
             open: Vec::new(),
             members: Vec::new(),
             hits: Vec::new(),
             last_end: 0,
+            tail: (NONE, NONE, 0),
             buf: Vec::new(),
         },
     };
-    let error = parser.run().err();
+    // A scanner error with tokens in the queue comes after these tokens: it
+    // is the cause, also if the parser stops at one of them.
+    let error = parser.run().err().map(|e| match parser.sc.pending_error() {
+        Some(p) if p.offset <= valid => p,
+        Some(_) => Error {
+            offset: valid,
+            msg: bad,
+        },
+        None => e,
+    });
     let Selector {
         mut members,
         mut hits,
@@ -153,12 +183,15 @@ enum State {
 /// An open member.
 struct Open {
     start: usize,
+    /// The column of the key or `-` of a block member, or `NONE`.
+    col: usize,
     selected: bool,
 }
 
 /// Collects the result while the parser runs.
-struct Selector<'q> {
+struct Selector<'a, 'q> {
     query: &'q Query<'q>,
+    input: &'a [u8],
     /// The open members, outermost first. Index 0 is the root node of the
     /// current document.
     open: Vec<Open>,
@@ -166,28 +199,108 @@ struct Selector<'q> {
     hits: Vec<Range<usize>>,
     /// The end of the last token taken that can end a member.
     last_end: usize,
+    /// The last scan for trailing comment lines: the `last_end` it started
+    /// at, the start of the first line it did not take (`NONE` if no more
+    /// line can be taken), and the end of the last comment line it took.
+    tail: (usize, usize, usize),
     /// The decoded text of the scalar under test.
     buf: Vec<u8>,
 }
 
-impl Selector<'_> {
+impl Selector<'_, '_> {
     fn open(&mut self, start: usize) {
+        self.open_at(start, NONE);
+    }
+
+    /// Opens a block member whose key or `-` is at the column `col`.
+    fn open_at(&mut self, start: usize, col: usize) {
         self.open.push(Open {
             start,
+            col,
             selected: false,
         });
     }
 
+    #[inline]
     fn close(&mut self) {
         let Some(m) = self.open.pop() else { return };
         if m.selected && self.last_end > m.start {
-            // Members close inner first: a selected member replaces the
-            // selected members inside it.
-            while self.members.last().is_some_and(|l| l.start >= m.start) {
-                self.members.pop();
-            }
-            self.members.push(m.start..self.last_end);
+            self.close_selected(m);
         }
+    }
+
+    /// Gives the range of a selected member that closes.
+    #[inline(never)]
+    fn close_selected(&mut self, m: Open) {
+        let end = if m.col == NONE {
+            self.last_end
+        } else {
+            self.tail_end(m.col)
+        };
+        // Members close inner first: a selected member replaces the selected
+        // members inside it.
+        while self.members.last().is_some_and(|l| l.start >= m.start) {
+            self.members.pop();
+        }
+        self.members.push(m.start..end);
+    }
+
+    /// The end of a block member at the column `col`: the comment lines
+    /// after its last token that are deeper than `col` belong to it.
+    ///
+    /// Members that close one after the other with the same last token
+    /// have the same or a lower column, so each scan goes on from where the
+    /// one before stopped: each line is read at most two times.
+    fn tail_end(&mut self, col: usize) -> usize {
+        let s = self.input;
+        let after_break = |p: usize| {
+            if s[p] == b'\r' && s.get(p + 1) == Some(&b'\n') {
+                p + 2
+            } else {
+                p + 1
+            }
+        };
+        let line_end = |p: usize| memchr::memchr2(b'\n', b'\r', &s[p..]).map_or(s.len(), |i| p + i);
+        if self.tail.0 != self.last_end {
+            // The rest of the line of the last token: blanks and a comment.
+            let mut p = self.last_end;
+            while p < s.len() && matches!(s[p], b' ' | b'\t') {
+                p += 1;
+            }
+            if p < s.len() && s[p] == b'#' {
+                p = line_end(p);
+            }
+            let next = if p < s.len() && matches!(s[p], b'\n' | b'\r') {
+                after_break(p)
+            } else {
+                NONE
+            };
+            self.tail = (self.last_end, next, self.last_end);
+        }
+        let (_, mut next, mut end) = self.tail;
+        while next < s.len() {
+            let mut p = next;
+            while p < s.len() && matches!(s[p], b' ' | b'\t') {
+                p += 1;
+            }
+            if p == s.len() {
+                break;
+            }
+            match s[p] {
+                b'\n' | b'\r' => next = after_break(p),
+                b'#' if p - next > col => {
+                    end = line_end(p);
+                    next = if end < s.len() {
+                        after_break(end)
+                    } else {
+                        NONE
+                    };
+                }
+                _ => break,
+            }
+        }
+        self.tail = (self.last_end, next, end);
+        end
     }
 
     fn close_all(&mut self) {
@@ -219,12 +332,14 @@ impl Selector<'_> {
 struct Parser<'a, 'q> {
     sc: Scanner<'a>,
     input: &'a [u8],
-    /// The length of the valid UTF-8 prefix of the input (`usize::MAX` if
-    /// all of it is valid).
+    /// The length of the valid prefix of the input: UTF-8 with only the
+    /// characters that YAML allows (`usize::MAX` if all of it is valid).
     valid: usize,
+    /// The error message at `valid`.
+    bad: &'static str,
     state: State,
     states: Vec<State>,
-    sel: Selector<'q>,
+    sel: Selector<'a, 'q>,
     /// The tag handles of the `%TAG` directives of this document.
     handles: Vec<&'a [u8]>,
     /// The anchor names of this document, for the check of aliases.
@@ -252,8 +367,11 @@ impl Parser<'_, '_> {
                 State::FlowSequenceEntry => self.flow_sequence_entry(false)?,
                 State::FlowSequenceEntryMappingKey => self.flow_sequence_entry_mapping_key()?,
                 State::FlowSequenceEntryMappingValue => self.flow_sequence_entry_mapping_value()?,
-                // The pair is the item: the next entry closes it.
-                State::FlowSequenceEntryMappingEnd => self.state = State::FlowSequenceEntry,
+                // The pair ends; the next entry closes the item.
+                State::FlowSequenceEntryMappingEnd => {
+                    self.sel.close();
+                    self.state = State::FlowSequenceEntry;
+                }
                 State::FlowMappingFirstKey => self.flow_mapping_key(true)?,
                 State::FlowMappingKey => self.flow_mapping_key(false)?,
                 State::FlowMappingValue => self.flow_mapping_value(false)?,
@@ -272,7 +390,7 @@ impl Parser<'_, '_> {
         match self.sc.peek() {
             Ok(t) if t.end <= self.valid => Ok(t),
             Err(e) if e.offset <= self.valid => Err(e),
-            _ => err(self.valid, "invalid UTF-8"),
+            _ => err(self.valid, self.bad),
         }
     }
 
@@ -404,6 +522,7 @@ impl Parser<'_, '_> {
             self.sel.open(t.start);
         }
         if t.kind == Kind::Alias {
+            self.root_starts_at(role, t.start);
             if !self.anchors.contains(&self.input[t.start + 1..t.end]) {
                 return err(t.start, "an alias to an undefined anchor");
             }
@@ -430,6 +549,7 @@ impl Parser<'_, '_> {
         match t.kind {
             Kind::BlockEntry if indentless => self.state = State::IndentlessSequenceFirstEntry,
             Kind::Plain | Kind::Single | Kind::Double | Kind::Block => {
+                self.root_starts_at(role, t.start);
                 self.pop_state();
                 self.take(t);
                 self.scalar(role, t);
@@ -439,7 +559,10 @@ impl Parser<'_, '_> {
             Kind::BlockSeqStart if block => self.state = State::BlockSequenceFirstEntry,
             Kind::BlockMapStart if block => self.state = State::BlockMappingFirstKey,
             // An empty node with an anchor or a tag.
-            _ if properties => self.pop_state(),
+            _ if properties => {
+                self.pop_state();
+                self.empty(role);
+            }
             _ => return err(t.start, "expected a node"),
         }
         Ok(())
@@ -465,6 +588,30 @@ impl Parser<'_, '_> {
         Ok(())
     }
 
+    /// A root scalar is the scalar token only, without its anchor and tag.
+    fn root_starts_at(&mut self, role: Role, start: usize) {
+        if role == Role::Root
+            && let Some(m) = self.sel.open.last_mut()
+        {
+            m.start = start;
+        }
+    }
+
+    /// Tests an empty node as the empty string. Its hit has zero width and
+    /// is after the last token taken (or at the start of the member, if the
+    /// member starts with the empty node). An empty document is not tested.
+    fn empty(&mut self, role: Role) {
+        let q = self.sel.query;
+        if role == Role::Root || !(if role == Role::Key { q.keys } else { q.values }) {
+            return;
+        }
+        if (q.is_match)(b"") {
+            let start = self.sel.open.last().map_or(0, |m| m.start);
+            let at = self.sel.last_end.max(start);
+            self.sel.hit(at..at);
+        }
+    }
+
     /// Tests a scalar or an alias token.
     fn scalar(&mut self, role: Role, t: Token) {
         let q = self.sel.query;
@@ -486,10 +633,11 @@ impl Parser<'_, '_> {
         let t = self.peek()?;
         match t.kind {
             Kind::Key => {
-                self.sel.open(lead_or_start(&t));
+                self.sel.open_at(lead_or_start(&t), t.start - t.line_start);
                 self.take(t);
                 let n = self.peek()?;
                 if matches!(n.kind, Kind::Key | Kind::Value | Kind::BlockEnd) {
+                    self.empty(Role::Key);
                     self.state = State::BlockMappingValue;
                 } else {
                     self.states.push(State::BlockMappingValue);
@@ -497,7 +645,8 @@ impl Parser<'_, '_> {
                 }
             }
             Kind::Value => {
-                self.sel.open(t.start);
+                self.sel.open_at(t.start, t.start - t.line_start);
+                self.empty(Role::Key);
                 self.state = State::BlockMappingValue;
             }
             Kind::BlockEnd => {
@@ -517,9 +666,10 @@ impl Parser<'_, '_> {
             let n = self.peek()?;
             if !matches!(n.kind, Kind::Key | Kind::Value | Kind::BlockEnd) {
                 self.states.push(State::BlockMappingKey);
-                self.parse_node(true, true, Role::Value)?;
+                return self.parse_node(true, true, Role::Value);
             }
         }
+        self.empty(Role::Value);
         Ok(())
     }
 
@@ -537,11 +687,13 @@ impl Parser<'_, '_> {
                 self.pop_state();
             }
             Kind::BlockEntry => {
-                self.sel.open(lead_or_start(&t));
+                self.sel.open_at(lead_or_start(&t), t.start - t.line_start);
                 self.take(t);
                 let n = self.peek()?;
                 self.state = State::BlockSequenceEntry;
-                if !matches!(n.kind, Kind::BlockEntry | Kind::BlockEnd) {
+                if matches!(n.kind, Kind::BlockEntry | Kind::BlockEnd) {
+                    self.empty(Role::Item);
+                } else {
                     self.states.push(State::BlockSequenceEntry);
                     self.parse_node(true, false, Role::Item)?;
                 }
@@ -560,14 +712,16 @@ impl Parser<'_, '_> {
             self.pop_state();
             return Ok(());
         }
-        self.sel.open(lead_or_start(&t));
+        self.sel.open_at(lead_or_start(&t), t.start - t.line_start);
         self.take(t);
         let n = self.peek()?;
         self.state = State::IndentlessSequenceEntry;
-        if !matches!(
+        if matches!(
             n.kind,
             Kind::BlockEntry | Kind::Key | Kind::Value | Kind::BlockEnd
         ) {
+            self.empty(Role::Item);
+        } else {
             self.states.push(State::IndentlessSequenceEntry);
             self.parse_node(true, false, Role::Item)?;
         }
@@ -594,9 +748,10 @@ impl Parser<'_, '_> {
                 self.take(t);
                 self.pop_state();
             }
-            // A single-pair mapping as an item: `[a: 1]`. The pair is one
-            // member, the item.
+            // A single-pair mapping as an item: `[a: 1]`. The pair is a
+            // member inside the item, with the same range.
             Kind::Key | Kind::Value => {
+                self.sel.open(t.start);
                 self.sel.open(t.start);
                 if t.kind == Kind::Key {
                     self.take(t);
@@ -615,6 +770,7 @@ impl Parser<'_, '_> {
     fn flow_sequence_entry_mapping_key(&mut self) -> Result<()> {
         let t = self.peek()?;
         if matches!(t.kind, Kind::Value | Kind::FlowEntry | Kind::FlowSeqEnd) {
+            self.empty(Role::Key);
             self.state = State::FlowSequenceEntryMappingValue;
             Ok(())
         } else {
@@ -631,9 +787,10 @@ impl Parser<'_, '_> {
             let n = self.peek()?;
             if !matches!(n.kind, Kind::FlowEntry | Kind::FlowSeqEnd) {
                 self.states.push(State::FlowSequenceEntryMappingEnd);
-                self.parse_node(false, false, Role::Value)?;
+                return self.parse_node(false, false, Role::Value);
             }
         }
+        self.empty(Role::Value);
         Ok(())
     }
 
@@ -659,6 +816,7 @@ impl Parser<'_, '_> {
                     self.take(t);
                     let n = self.peek()?;
                     if matches!(n.kind, Kind::Value | Kind::FlowEntry | Kind::FlowMapEnd) {
+                        self.empty(Role::Key);
                         self.state = State::FlowMappingValue;
                     } else {
                         self.states.push(State::FlowMappingValue);
@@ -668,6 +826,7 @@ impl Parser<'_, '_> {
                 }
                 Kind::Value => {
                     self.sel.open(t.start);
+                    self.empty(Role::Key);
                     self.state = State::FlowMappingValue;
                     return Ok(());
                 }
@@ -686,20 +845,51 @@ impl Parser<'_, '_> {
 
     fn flow_mapping_value(&mut self, empty: bool) -> Result<()> {
         self.state = State::FlowMappingKey;
-        if empty {
-            return Ok(());
-        }
-        let t = self.peek()?;
-        if t.kind == Kind::Value {
-            self.take(t);
-            let n = self.peek()?;
-            if !matches!(n.kind, Kind::FlowEntry | Kind::FlowMapEnd) {
-                self.states.push(State::FlowMappingKey);
-                self.parse_node(false, false, Role::Value)?;
+        if !empty {
+            let t = self.peek()?;
+            if t.kind == Kind::Value {
+                self.take(t);
+                let n = self.peek()?;
+                if !matches!(n.kind, Kind::FlowEntry | Kind::FlowMapEnd) {
+                    self.states.push(State::FlowMappingKey);
+                    return self.parse_node(false, false, Role::Value);
+                }
             }
         }
+        self.empty(Role::Value);
         Ok(())
     }
+}
+
+/// The offset of the first character that YAML does not allow (YAML 1.2,
+/// production 1 `c-printable`) in UTF-8 text. Most text has none of the
+/// bytes that can start one, so the blocks are checked without branches
+/// first.
+fn first_prohibited(s: &[u8]) -> Option<usize> {
+    const BLOCK: usize = 64;
+    // A C0 control other than tab and line breaks, DEL, and the first byte
+    // of a C1 control (U+0080 to U+009F) or of U+FFFE and U+FFFF.
+    let maybe = |b: u8| {
+        (b < 0x20 && b != b'\t' && b != b'\n' && b != b'\r')
+            | (b == 0x7F)
+            | (b == 0xC2)
+            | (b == 0xEF)
+    };
+    let bad = |i: usize| match s[i] {
+        0xC2 => matches!(s.get(i + 1), Some(&c) if (0x80..=0x9F).contains(&c) && c != 0x85),
+        0xEF => s.get(i + 1) == Some(&0xBF) && matches!(s.get(i + 2), Some(0xBE | 0xBF)),
+        b => maybe(b),
+    };
+    let mut from = 0;
+    for block in s.chunks(BLOCK) {
+        if block.iter().fold(false, |a, &b| a | maybe(b))
+            && let Some(i) = (from..from + block.len()).find(|&i| bad(i))
+        {
+            return Some(i);
+        }
+        from += block.len();
+    }
+    None
 }
 
 fn lead_or_start(t: &Token) -> usize {
@@ -784,8 +974,10 @@ mod tests {
         assert_eq!(texts(doc, "two", Scope::Own), ["- two"]);
         assert_eq!(texts(doc, "x", Scope::Own), ["x"]);
         assert_eq!(texts(doc, "z", Scope::Own), ["y: z"]);
-        assert_eq!(texts(doc, "z", Scope::Parent(1)), ["- [x, y: z]"]);
-        assert_eq!(texts("a: [b: c]", "c", Scope::Parent(1)), ["a: [b: c]"]);
+        assert_eq!(texts(doc, "z", Scope::Parent(1)), ["y: z"]);
+        assert_eq!(texts(doc, "z", Scope::Parent(2)), ["- [x, y: z]"]);
+        assert_eq!(texts("a: [b: c]", "c", Scope::Parent(1)), ["b: c"]);
+        assert_eq!(texts("a: [b: c]", "c", Scope::Parent(2)), ["a: [b: c]"]);
         assert_eq!(texts(doc, "z", Scope::Top), ["- [x, y: z]"]);
     }
 
@@ -802,12 +994,12 @@ mod tests {
         assert_eq!(texts(doc, "a", Scope::Own), ["# top\na: 1"]);
         assert_eq!(
             texts(doc, "b", Scope::Own),
-            ["# about b\n# more\nb:\n  # about c\n  c: 2"]
+            ["# about b\n# more\nb:\n  # about c\n  c: 2  # trailing\n  # after c"]
         );
         assert_eq!(texts(doc, "c", Scope::Own), ["# about c\n  c: 2"]);
         assert_eq!(texts(doc, "d", Scope::Own), ["d: 3"]);
         let seq = "# first\n- a\n  # inner\n- b\n";
-        assert_eq!(texts(seq, "a", Scope::Own), ["# first\n- a"]);
+        assert_eq!(texts(seq, "a", Scope::Own), ["# first\n- a\n  # inner"]);
         assert_eq!(texts(seq, "b", Scope::Own), ["- b"]);
         assert_eq!(texts("  # c\n- k: v\n", "k", Scope::Own), ["k: v"]);
     }
@@ -831,7 +1023,7 @@ mod tests {
         assert_eq!(texts(doc, "b", Scope::Own), Vec::<&str>::new());
         assert_eq!(
             texts("--- !t &a  just text\n", "just text", Scope::Top),
-            ["!t &a  just text"]
+            ["just text"]
         );
         assert_eq!(
             texts("a: 1\n---\nb: 2\n...\n--- x\n", "x", Scope::Own),

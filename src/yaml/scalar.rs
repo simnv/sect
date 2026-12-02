@@ -309,9 +309,8 @@ pub(crate) fn block(
         c.skip_line()?;
         let (s, to) = (c.s, c.pos);
         push(&mut out, &s[from..to]);
-        if let Some(i) = s[from..to].iter().rposition(|&b| !is_blank(b)) {
-            end = from + i + 1;
-        }
+        // A content line ends the scalar range, with its trailing blanks.
+        end = to;
         leading_break = true;
         if !is_break(c.peek()) {
             break;

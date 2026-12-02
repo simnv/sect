@@ -1,0 +1,2481 @@
+# The in.yaml files of the YAML test suite, data release data-2022-01-17
+# (https://github.com/yaml/yaml-test-suite, commit 6e6c296a), MIT License,
+# see yaml-test-suite.LICENSE. Each case: a line '=== ID valid|error LENGTH',
+# then LENGTH bytes of input, then a line feed.
+=== 229Q valid 94
+-
+  name: Mark McGwire
+  hr:   65
+  avg:  0.278
+-
+  name: Sammy Sosa
+  hr:   63
+  avg:  0.288
+
+=== 236B error 19
+foo:
+  bar
+invalid
+
+=== 26DV valid 193
+"top1" : 
+  "key1" : &alias1 scalar1
+'top2' : 
+  'key2' : &alias2 scalar2
+top3: &node3 
+  *alias1 : scalar3
+top4: 
+  *alias2 : scalar4
+top5   :    
+  scalar5
+top6: 
+  &anchor6 'key6' : scalar6
+
+=== 27NA valid 19
+%YAML 1.2
+--- text
+
+=== 2AUY valid 33
+ - !!str a
+ - b
+ - !!int 42
+ - d
+
+=== 2CMS error 22
+this
+ is
+  invalid: x
+
+=== 2EBW valid 127
+a!"#$%&'()*+,-./09:;<=>?@AZ[\]^_`az{|}~: safe
+?foo: safe question mark
+:foo: safe colon
+-foo: safe dash
+this is#not: a comment
+
+=== 2G84/00 error 7
+--- |0
+
+=== 2G84/01 error 8
+--- |10
+
+=== 2G84/02 valid 7
+--- |1-
+=== 2G84/03 valid 7
+--- |1+
+=== 2JQS valid 8
+: a
+: b
+
+=== 2LFX valid 76
+%FOO  bar baz # Should be ignored
+              # with a warning.
+---
+"foo"
+
+=== 2SXE valid 29
+&a: key: &a value
+foo:
+  *a:
+
+=== 2XXW valid 137
+# Sets are represented as a
+# Mapping where each key is
+# associated with a null value
+--- !!set
+? Mark McGwire
+? Sammy Sosa
+? Ken Griff
+
+=== 33X3 valid 36
+---
+- !!int 1
+- !!int -2
+- !!int 33
+
+=== 35KP valid 52
+--- !!map
+? a
+: b
+--- !!seq
+- !!str c
+--- !!str
+d
+e
+
+=== 36F6 valid 20
+---
+plain: a
+ b
+
+ c
+
+=== 3ALJ valid 25
+- - s1_i1
+  - s1_i2
+- s2
+
+=== 3GZX valid 108
+First occurrence: &anchor Foo
+Second occurrence: *anchor
+Override anchor: &anchor Bar
+Reuse anchor: *anchor
+
+=== 3HFZ error 27
+---
+key: value
+... invalid
+
+=== 3MYT valid 20
+---
+k:#foo
+ &a !t s
+
+=== 3R3P valid 14
+&sequence
+- a
+
+=== 3RLN/00 valid 22
+"1 leading
+    \ttab"
+
+=== 3RLN/01 valid 22
+"2 leading
+    \	tab"
+
+=== 3RLN/02 valid 21
+"3 leading
+    	tab"
+
+=== 3RLN/03 valid 24
+"4 leading
+    \t  tab"
+
+=== 3RLN/04 valid 24
+"5 leading
+    \	  tab"
+
+=== 3RLN/05 valid 23
+"6 leading
+    	  tab"
+
+=== 3UYS valid 22
+escaped slash: "a\/b"
+
+=== 4ABK valid 59
+{
+unquoted : "separate",
+http://foo.com,
+omitted value:,
+}
+
+=== 4CQQ valid 93
+plain:
+  This unquoted scalar
+  spans many lines.
+
+quoted: "So does this
+  quoted scalar.\n"
+
+=== 4EJS error 22
+---
+a:
+	b:
+		c: value
+
+=== 4FJ6 valid 37
+---
+[
+  [ a, [ [[b,c]]: d, e]]: 23
+]
+
+=== 4GC6 valid 22
+'here''s to "quotes"'
+
+=== 4H7K error 18
+---
+[ a, b, c ] ]
+
+=== 4HVU error 36
+key:
+   - ok
+   - also ok
+  - wrong
+
+=== 4JVG error 54
+top1: &node1
+  &k1 key1: val1
+top2: &node2
+  &v2 val2
+
+=== 4MUZ/00 valid 16
+{"foo"
+: "bar"}
+
+=== 4MUZ/01 valid 14
+{"foo"
+: bar}
+
+=== 4MUZ/02 valid 12
+{foo
+: bar}
+
+=== 4Q9F valid 26
+--- >
+ ab
+ cd
+ 
+ ef
+
+
+ gh
+
+=== 4QFQ valid 66
+- |
+ detected
+- >
+ 
+  
+  # detected
+- |1
+  explicit
+- >
+ detected
+
+=== 4RWC valid 16
+  [1, 2, 3]  
+  
+=== 4UYU valid 18
+"foo: bar\": baz"
+
+=== 4V8U valid 33
+---
+plain\value\with\backslashes
+
+=== 4WA9 valid 35
+- aaa: |2
+    xxx
+  bbb: |
+    xxx
+
+=== 4ZYM valid 70
+plain: text
+  lines
+quoted: "text
+  	lines"
+block: |
+  text
+   	lines
+
+=== 52DL valid 8
+---
+! a
+
+=== 54T7 valid 21
+{foo: you, bar: far}
+
+=== 55WF error 9
+---
+"\."
+
+=== 565N valid 636
+canonical: !!binary "\
+ R0lGODlhDAAMAIQAAP//9/X17unp5WZmZgAAAOfn515eXvPz7Y6OjuDg4J+fn5\
+ OTk6enp56enmlpaWNjY6Ojo4SEhP/++f/++f/++f/++f/++f/++f/++f/++f/+\
+ +f/++f/++f/++f/++f/++SH+Dk1hZGUgd2l0aCBHSU1QACwAAAAADAAMAAAFLC\
+ AgjoEwnuNAFOhpEMTRiggcz4BNJHrv/zCFcLiwMWYNG84BwwEeECcgggoBADs="
+generic: !!binary |
+ R0lGODlhDAAMAIQAAP//9/X17unp5WZmZgAAAOfn515eXvPz7Y6OjuDg4J+fn5
+ OTk6enp56enmlpaWNjY6Ojo4SEhP/++f/++f/++f/++f/++f/++f/++f/++f/+
+ +f/++f/++f/++f/++f/++SH+Dk1hZGUgd2l0aCBHSU1QACwAAAAADAAMAAAFLC
+ AgjoEwnuNAFOhpEMTRiggcz4BNJHrv/zCFcLiwMWYNG84BwwEeECcgggoBADs=
+description:
+ The binary value above is a tiny arrow encoded as a gif image.
+
+=== 57H4 valid 67
+sequence: !!seq
+- entry
+- !!seq
+ - nested
+mapping: !!map
+ foo: bar
+
+=== 58MP valid 8
+{x: :x}
+
+=== 5BVJ valid 49
+literal: |
+  some
+  text
+folded: >
+  some
+  text
+
+=== 5C5M valid 60
+- { one : two , three: four , }
+- {five: six,seven : eight}
+
+=== 5GBF valid 83
+Folding:
+  "Empty line
+   	
+  as a line feed"
+Chomping: |
+  Clipped empty lines
+ 
+
+
+=== 5KJE valid 32
+- [ one, two, ]
+- [three ,four]
+
+=== 5LLU error 34
+block scalar: >
+ 
+  
+   
+ invalid
+
+=== 5MUD valid 21
+---
+{ "foo"
+  :bar }
+
+=== 5NYZ valid 26
+key:    # Comment
+  value
+
+=== 5T43 valid 37
+- { "key":value }
+- { "key"::value }
+
+=== 5TRB error 12
+---
+"
+---
+"
+
+=== 5TYM valid 101
+%TAG !m! !my-
+--- # Bulb here
+!m!light fluorescent
+...
+%TAG !m! !my-
+--- # Color here
+!m!light green
+
+=== 5U3A error 18
+key: - a
+     - b
+
+=== 5WE3 valid 94
+? explicit key # Empty value
+? |
+  block key
+: - one # Explicit compact
+  - two # block value
+
+=== 62EZ error 25
+---
+x: { y: z }in: valid
+
+=== 652Z valid 23
+{ ?foo: bar,
+bar: 42
+}
+
+=== 65WH valid 6
+- foo
+
+=== 6BCT valid 28
+- foo:	 bar
+- - baz
+  -	baz
+
+=== 6BFJ valid 43
+---
+&mapping
+&key [ &item a, b, c ]: value
+
+=== 6CA3 valid 6
+	[
+	]
+
+=== 6CK3 valid 80
+%TAG !e! tag:example.com,2000:app/
+---
+- !local foo
+- !!str bar
+- !e!tag%21 baz
+
+=== 6FWR valid 20
+--- |+
+ ab
+ 
+  
+...
+
+=== 6H3V valid 18
+'foo: bar\': baz'
+
+=== 6HB6 valid 301
+  # Leading comment line spaces are
+   # neither content nor indentation.
+    
+Not indented:
+ By one space: |
+    By four
+      spaces
+ Flow style: [    # Leading spaces
+   By two,        # in flow style
+  Also by two,    # are neither
+  	Still by two   # content nor
+    ]             # indentation.
+
+=== 6JQW valid 44
+# ASCII Art
+--- |
+  \//||\/||
+  // ||  ||__
+
+=== 6JTT error 18
+---
+[ [ a, b, c ]
+
+=== 6JWB valid 54
+foo: !!seq
+  - !!str a
+  - !!map
+    key: !!str value
+
+=== 6KGN valid 26
+---
+a: &anchor
+b: *anchor
+
+=== 6LVF valid 76
+%FOO  bar baz # Should be ignored
+              # with a warning.
+--- "foo"
+
+=== 6M2F valid 19
+? &a a
+: &b b
+: *a
+
+=== 6PBE valid 24
+---
+?
+- a
+- b
+:
+- c
+- d
+
+=== 6S55 error 28
+key:
+ - bar
+ - baz
+ invalid
+
+=== 6SLA valid 58
+"foo\nbar:baz\tx \\$%^&*()x": 23
+'x\ny:z\tx $%^&*()x': 24
+
+=== 6VJK valid 120
+>
+ Sammy Sosa completed another
+ fine season with great stats.
+
+   63 Home Runs
+   0.288 Batting Average
+
+ What a year!
+
+=== 6WLZ valid 86
+# Private
+---
+!foo "bar"
+...
+# Global
+%TAG ! tag:example.com,2000:app/
+---
+!foo "bar"
+
+=== 6WPF valid 32
+---
+"
+  foo 
+ 
+    bar
+
+  baz
+"
+
+=== 6XDY valid 8
+---
+---
+
+=== 6ZKB valid 53
+Document
+---
+# Empty
+...
+%YAML 1.2
+---
+matches %: 20
+
+=== 735Y valid 77
+-
+  "flow in block"
+- >
+ Block scalar
+- !!map # Block collection
+  foo : bar
+
+=== 74H7 valid 62
+!!str a: b
+c: !!int 42
+e: !!str f
+g: h
+!!str 23: !!bool false
+
+=== 753E valid 19
+--- |-
+ ab
+ 
+ 
+...
+
+=== 7A4E valid 50
+" 1st non-empty
+
+ 2nd non-empty 
+	3rd non-empty "
+
+=== 7BMT valid 186
+---
+top1: &node1
+  &k1 key1: one
+top2: &node2 # comment
+  key2: two
+top3:
+  &k3 key3: three
+top4: &node4
+  &k4 key4: four
+top5: &node5
+  key5: five
+top6: &val6
+  six
+top7:
+  &val7 seven
+
+=== 7BUB valid 127
+---
+hr:
+  - Mark McGwire
+  # Following node labeled SS
+  - &SS Sammy Sosa
+rbi:
+  - *SS # Subsequent occurrence
+  - Ken Griffey
+
+=== 7FWL valid 45
+!<tag:yaml.org,2002:str> foo :
+  !<!bar> baz
+
+=== 7LBH error 20
+"a\nb": 1
+"c
+ d": 1
+
+=== 7MNF error 24
+top1:
+  key1: val1
+top2
+
+=== 7T8X valid 88
+>
+
+ folded
+ line
+
+ next
+ line
+   * bullet
+
+   * list
+   * lines
+
+ last
+ line
+
+# Comment
+
+=== 7TMG valid 31
+---
+[ word1
+# comment
+, word2]
+
+=== 7W2P valid 11
+? a
+? b
+c:
+
+=== 7Z25 valid 27
+---
+scalar1
+...
+key: value
+
+=== 7ZZ5 valid 58
+---
+nested sequences:
+- - - []
+- - - {}
+key1: []
+key2: {}
+
+=== 82AN valid 15
+---word1
+word2
+
+=== 87E4 valid 59
+'implicit block key' : [
+  'implicit flow key' : value,
+ ]
+
+=== 8CWC valid 38
+---
+key ends with two colons::: value
+
+=== 8G76 valid 18
+  # Comment
+   
+
+
+
+=== 8KB6 valid 51
+---
+- { single line, a: b}
+- { multi
+  line, a: b}
+
+=== 8MK2 valid 4
+! a
+
+=== 8QBE valid 23
+key:
+ - item1
+ - item2
+
+=== 8UDB valid 89
+[
+"double
+ quoted", 'single
+           quoted',
+plain
+ text, [ nested ],
+single: pair,
+]
+
+=== 8XDJ error 26
+key: word1
+#  xxx
+  word2
+
+=== 8XYN valid 27
+---
+- &😁 unicode anchor
+
+=== 93JH valid 49
+ - key: value
+   key2: value2
+ -
+   key3: value3
+
+=== 93WF valid 36
+--- >-
+  trimmed
+  
+ 
+
+  as
+  space
+
+=== 96L6 valid 63
+--- >
+  Mark McGwire's
+  year was crippled
+  by a knee injury.
+
+=== 96NN/00 valid 14
+foo: |-
+ 	bar
+
+=== 96NN/01 valid 13
+foo: |-
+ 	bar
+=== 98YD valid 16
+# Comment only.
+
+=== 9BXH valid 55
+---
+- { "single line", a: b}
+- { "multi
+  line", a: b}
+
+=== 9C9N error 20
+---
+flow: [a,
+b,
+c]
+
+=== 9CWY error 31
+key:
+ - item1
+ - item2
+invalid
+
+=== 9DXL valid 62
+Mapping: Document
+---
+# Empty
+...
+%YAML 1.2
+---
+matches %: 20
+
+=== 9FMG valid 36
+a:
+  b:
+    c: d
+  e:
+    f: g
+h: i
+
+=== 9HCY error 59
+!foo "bar"
+%TAG ! tag:example.com,2000:app/
+---
+!foo "bar"
+
+=== 9J7A valid 16
+foo:
+  bar: baz
+
+=== 9JBA error 25
+---
+[ a, b, c, ]#invalid
+
+=== 9KAX valid 219
+---
+&a1
+!!str
+scalar1
+---
+!!str
+&a2
+scalar2
+---
+&a3
+!!str scalar3
+---
+&a4 !!map
+&a5 !!str key5: value4
+---
+a6: 1
+&anchor6 b6: 2
+---
+!!map
+&a8 !!str key8: value7
+---
+!!map
+!!str &a10 key10: value9
+---
+!!str &a11
+value11
+
+=== 9KBC error 34
+--- key1: value1
+    key2: value2
+
+=== 9MAG error 18
+---
+[ , a, b, c ]
+
+=== 9MMA error 10
+%YAML 1.2
+
+=== 9MMW valid 77
+- [ YAML : separate ]
+- [ "JSON like":adjacent ]
+- [ {JSON: like}:adjacent ]
+
+=== 9MQT/00 valid 15
+--- "a
+...x
+b"
+
+=== 9MQT/01 error 16
+--- "a
+... x
+b"
+
+=== 9SA2 valid 57
+---
+- { "single line": value}
+- { "multi
+  line": value}
+
+=== 9SHH valid 30
+single: 'text'
+double: "text"
+
+=== 9TFX valid 54
+---
+" 1st non-empty
+
+ 2nd non-empty 
+ 3rd non-empty "
+
+=== 9U5K valid 135
+---
+# Products purchased
+- item    : Super Hoop
+  quantity: 1
+- item    : Basketball
+  quantity: 4
+- item    : Big Shoes
+  quantity: 1
+
+=== 9WXW valid 82
+# Private
+!foo "bar"
+...
+# Global
+%TAG ! tag:example.com,2000:app/
+---
+!foo "bar"
+
+=== 9YRD valid 15
+a
+b  
+  c
+d
+
+e
+
+=== A2M4 valid 28
+? a
+: -	b
+  -  -	c
+     - d
+
+=== A6F9 valid 48
+strip: |-
+  text
+clip: |
+  text
+keep: |+
+  text
+
+=== A984 valid 18
+a: b
+ c
+d:
+ e
+  f
+
+=== AB8U valid 37
+- single multiline
+ - sequence entry
+
+=== AVM7 valid 0
+
+=== AZ63 valid 21
+one:
+- 2
+- 3
+four: 5
+
+=== AZW3 valid 32
+- bla"keks: foo
+- bla]keks: foo
+
+=== B3HG valid 22
+--- >
+ folded
+ text
+
+
+
+=== B63P error 14
+%YAML 1.2
+...
+
+=== BD7L error 27
+- item1
+- item2
+invalid: x
+
+=== BEC7 valid 65
+%YAML 1.3 # Attempt parsing
+          # with a warning
+---
+"foo"
+
+=== BF9H error 47
+---
+plain: a
+       b # end of scalar
+       c
+
+=== BS4K error 23
+word1  # comment
+word2
+
+=== BU8L valid 27
+key: &anchor
+ !!map
+  a: b
+
+=== C2DT valid 50
+{
+"adjacent":value,
+"readable": value,
+"empty":
+}
+
+=== C2SP error 10
+[23
+]: 42
+
+=== C4HZ valid 298
+%TAG ! tag:clarkevans.com,2002:
+--- !shape
+  # Use the ! handle for presenting
+  # tag:clarkevans.com,2002:circle
+- !circle
+  center: &ORIGIN {x: 73, y: 129}
+  radius: 7
+- !line
+  start: *ORIGIN
+  finish: { x: 89, y: 102 }
+- !label
+  start: *ORIGIN
+  color: 0xFFEEBB
+  text: Pretty vector drawing.
+
+=== CC74 valid 52
+%TAG !e! tag:example.com,2000:app/
+---
+!e!foo "bar"
+
+=== CFD4 valid 42
+- [ : empty key ]
+- [: another empty key]
+
+=== CML9 error 30
+key: [ word1
+#  xxx
+  word2 ]
+
+=== CN3R valid 57
+&flowseq [
+ a: b,
+ &c c: d,
+ { &e e: f },
+ &g { g: h }
+]
+
+=== CPZ3 valid 20
+---
+tab: "\tstring"
+
+=== CQ3W error 32
+---
+key: "missing closing quote
+
+=== CT4Q valid 21
+[
+? foo
+ bar : baz
+]
+
+=== CTN5 error 19
+---
+[ a, b, c, , ]
+
+=== CUP7 valid 46
+anchored: !local &anchor value
+alias: *anchor
+
+=== CVW2 error 25
+---
+[ a, b, c,#invalid
+]
+
+=== CXX2 error 17
+--- &anchor a: b
+
+=== D49Q error 20
+'a\nb': 1
+'c
+ d': 1
+
+=== D83L valid 68
+- |2-
+  explicit indent and chomp
+- |-2
+  chomp and explicit indent
+
+=== D88J valid 10
+a: [b, c]
+
+=== D9TU valid 9
+foo: bar
+
+=== DBG4 valid 218
+# Outside flow collection:
+- ::vector
+- ": - ()"
+- Up, up, and away!
+- -123
+- http://example.com/foo#bar
+# Inside flow collection:
+- [ ::vector,
+  ": - ()",
+  "Up, up and away!",
+  -123,
+  http://example.com/foo#bar ]
+
+=== DC7X valid 26
+a: b	
+seq:	
+ - a	
+c: d	#X
+
+=== DE56/00 valid 23
+"1 trailing\t
+    tab"
+
+=== DE56/01 valid 25
+"2 trailing\t  
+    tab"
+
+=== DE56/02 valid 23
+"3 trailing\	
+    tab"
+
+=== DE56/03 valid 25
+"4 trailing\	  
+    tab"
+
+=== DE56/04 valid 22
+"5 trailing	
+    tab"
+
+=== DE56/05 valid 24
+"6 trailing	  
+    tab"
+
+=== DFF7 valid 42
+{
+? explicit: entry,
+implicit: entry,
+?
+}
+
+=== DHP8 valid 15
+[foo, bar, 42]
+
+=== DK3J valid 31
+--- >
+line1
+# no comment
+line3
+
+=== DK4H error 22
+---
+[ key
+  : value ]
+
+=== DK95/00 valid 11
+foo:
+ 	bar
+
+=== DK95/01 error 16
+foo: "bar
+	baz"
+
+=== DK95/02 valid 18
+foo: "bar
+  	baz"
+
+=== DK95/03 valid 10
+ 	
+foo: 1
+
+=== DK95/04 valid 16
+foo: 1
+	
+bar: 2
+
+=== DK95/05 valid 17
+foo: 1
+ 	
+bar: 2
+
+=== DK95/06 error 20
+foo:
+  a: 1
+  	b: 2
+
+=== DK95/07 valid 16
+%YAML 1.2
+	
+---
+
+=== DK95/08 valid 25
+foo: "bar
+ 	 	 baz 	 	 "
+
+=== DMG6 error 23
+key:
+  ok: 1
+ wrong: 2
+
+=== DWX9 valid 43
+|
+ 
+  
+  literal
+   
+  
+  text
+
+ # Comment
+
+=== E76Z valid 19
+&a a: &b b
+*b : *a
+
+=== EB22 error 44
+---
+scalar1 # comment
+%YAML 1.2
+---
+scalar2
+
+=== EHF6 valid 37
+!!map {
+  k: !!seq
+  [ a, !!str b]
+}
+
+=== EW3V error 15
+k1: v1
+ k2: v2
+
+=== EX5H valid 19
+---
+a
+b  
+  c
+d
+
+e
+
+=== EXG3 valid 19
+---
+---word1
+word2
+
+=== F2C7 valid 47
+ - &a !!str a
+ - !!int 2
+ - !!int &c 4
+ - &d d
+
+=== F3CP valid 34
+---
+{ a: [b, c, { d: [e, f] } ] }
+
+=== F6MC valid 72
+---
+a: >2
+   more indented
+  regular
+b: >2
+
+
+   more indented
+  regular
+
+=== F8F9 valid 152
+ # Strip
+  # Comments:
+strip: |-
+  # text
+  
+ # Clip
+  # comments:
+
+clip: |
+  # text
+ 
+ # Keep
+  # comments:
+
+keep: |+
+  # text
+
+ # Trail
+  # comments.
+
+=== FBC9 valid 148
+safe: a!"#$%&'()*+,-./09:;<=>?@AZ[\]^_`az{|}~
+     !"#$%&'()*+,-./09:;<=>?@AZ[\]^_`az{|}~
+safe question mark: ?foo
+safe colon: :foo
+safe dash: -foo
+
+=== FH7J valid 51
+- !!str
+-
+  !!null : a
+  b: !!str
+- !!str : !!null
+
+=== FP8R valid 24
+--- >
+line1
+line2
+line3
+
+=== FQ7F valid 42
+- Mark McGwire
+- Sammy Sosa
+- Ken Griffey
+
+=== FRK4 valid 24
+{
+  ? foo :,
+  : bar,
+}
+
+=== FTA2 valid 18
+--- &sequence
+- a
+
+=== FUP4 valid 12
+[a, [b, c]]
+
+=== G4RS valid 177
+unicode: "Sosa did fine.\u263A"
+control: "\b1998\t1999\t2000\n"
+hex esc: "\x0d\x0a is \r\n"
+
+single: '"Howdy!" he cried.'
+quoted: ' # Not a ''comment''.'
+tie-fighter: '|\-*-/|'
+
+=== G5U8 error 13
+---
+- [-, -]
+
+=== G7JE error 16
+a\nb: 1
+c
+ d: 1
+
+=== G992 valid 18
+>
+ folded
+ text
+
+
+
+=== G9HC error 25
+---
+seq:
+&anchor
+- a
+- b
+
+=== GDY7 error 31
+key: value
+this is #not a: key
+
+=== GH63 valid 21
+? a
+: 1.3
+fifteen: d
+
+=== GT5M error 22
+- item1
+&node
+- item2
+
+=== H2RW valid 52
+foo: 1
+
+bar: 2
+    
+text: |
+  a
+    
+  b
+
+  c
+ 
+  d
+
+=== H3Z8 valid 35
+---
+wanted: love ♥ and peace ☮
+
+=== H7J7 error 21
+key: &x
+!!map
+  a: b
+
+=== H7TQ error 18
+%YAML 1.2 foo
+---
+
+=== HM87/00 valid 5
+[:x]
+
+=== HM87/01 valid 5
+[?x]
+
+=== HMK4 valid 138
+name: Mark McGwire
+accomplishment: >
+  Mark set a major league
+  home run record in 1998.
+stats: |
+  65 Home Runs
+  0.278 Batting Average
+
+=== HMQ5 valid 43
+!!str &a1 "foo":
+  !!str bar
+&a2 baz : *a1
+
+=== HRE5 error 31
+---
+double: "quoted \' scalar"
+
+=== HS5T valid 46
+1st non-empty
+
+ 2nd non-empty 
+	3rd non-empty
+
+=== HU3P error 29
+key:
+  word1 word2
+  no: key
+
+=== HWV9 valid 4
+...
+
+=== J3BT valid 96
+# Tabs and spaces
+quoted: "Quoted 	"
+block:	|
+  void main() {
+  	printf("Hello, world!\n");
+  }
+
+=== J5UC valid 30
+foo: blue
+bar: arrr
+baz: jazz
+
+=== J7PZ valid 318
+# The !!omap tag is one of the optional types
+# introduced for YAML 1.1. In 1.2, it is not
+# part of the standard tags and should not be
+# enabled by default.
+# Ordered maps are represented as
+# A sequence of mappings, with
+# each mapping having one key
+--- !!omap
+- Mark McGwire: 65
+- Sammy Sosa: 63
+- Ken Griffy: 58
+
+=== J7VC valid 18
+one: 2
+
+
+three: 4
+
+=== J9HZ valid 115
+---
+hr: # 1998 hr ranking
+  - Mark McGwire
+  - Sammy Sosa
+rbi:
+  # 1998 rbi ranking
+  - Sammy Sosa
+  - Ken Griffey
+
+=== JEF9/00 valid 7
+- |+
+
+
+
+=== JEF9/01 valid 9
+- |+
+   
+
+=== JEF9/02 valid 8
+- |+
+   
+=== JHB9 valid 130
+# Ranking of 1998 home runs
+---
+- Mark McGwire
+- Sammy Sosa
+- Ken Griffey
+
+# Team ranking
+---
+- Chicago Cubs
+- St Louis Cardinals
+
+=== JKF3 error 17
+- - "bar
+bar": x
+
+=== JQ4R valid 40
+block sequence:
+  - one
+  - two : three
+
+=== JR7V valid 128
+- a?string
+- another ? string
+- key: value?
+- [a?string]
+- [another ? string]
+- {key: value? }
+- {key: value?}
+- {key?: value }
+
+=== JS2J valid 59
+First occurrence: &anchor Value
+Second occurrence: *anchor
+
+=== JTV5 valid 31
+? a
+  true
+: null
+  d
+? e
+  42
+
+=== JY7Z error 66
+key1: "quoted1"
+key2: "quoted2" no key: nor value
+key3: "quoted3"
+
+=== K3WX valid 31
+---
+{ "foo" # comment
+  :bar }
+
+=== K4SU valid 17
+- foo
+- bar
+- 42
+
+=== K527 valid 32
+>-
+  trimmed
+  
+ 
+
+  as
+  space
+
+=== K54U valid 11
+---	scalar
+
+=== K858 valid 30
+strip: >-
+
+clip: >
+
+keep: |+
+
+
+=== KH5V/00 valid 16
+"1 inline\ttab"
+
+=== KH5V/01 valid 16
+"2 inline\	tab"
+
+=== KH5V/02 valid 15
+"3 inline	tab"
+
+=== KK5P valid 124
+complex1:
+  ? - a
+complex2:
+  ? - a
+  : b
+complex3:
+  ? - a
+  : >
+    b
+complex4:
+  ? >
+    a
+  :
+complex5:
+  ? - a
+  : - b
+
+=== KMK3 valid 21
+foo:
+  bar: 1
+baz: 2
+
+=== KS4U error 35
+---
+[
+sequence item
+]
+invalid item
+
+=== KSS4 valid 34
+--- "quoted
+string"
+--- &node foo
+
+=== L24T/00 valid 15
+foo: |
+  x
+   
+
+=== L24T/01 valid 14
+foo: |
+  x
+   
+=== L383 valid 38
+--- foo  # comment
+--- foo  # comment
+
+=== L94M valid 35
+? !!str a
+: !!int 47
+? c
+: !!str d
+
+=== L9U5 valid 55
+implicit block key : [
+  implicit flow key : value,
+ ]
+
+=== LE5A valid 50
+- !!str "a"
+- 'b'
+- &anchor "c"
+- *anchor
+- !!str
+
+=== LHL4 error 25
+---
+!invalid{}tag scalar
+
+=== LP6E valid 70
+- [a, b , c ]
+- { "a"  : b
+   , c : 'd' ,
+   e   : "f"
+  }
+- [      ]
+
+=== LQZ7 valid 59
+"implicit block key" : [
+  "implicit flow key" : value,
+ ]
+
+=== LX3P valid 14
+[flow]: block
+
+=== M29M valid 26
+a: |
+ ab
+ 
+ cd
+ ef
+ 
+
+...
+
+=== M2N8/00 valid 8
+- ? : x
+
+=== M2N8/01 valid 8
+? []: x
+
+=== M5C3 valid 48
+literal: |2
+  value
+folded:
+   !foo
+  >1
+ value
+
+=== M5DY valid 142
+? - Detroit Tigers
+  - Chicago cubs
+:
+  - 2001-07-23
+
+? [ New York Yankees,
+    Atlanta Braves ]
+: [ 2001-07-02, 2001-08-12,
+    2001-08-14 ]
+
+=== M6YH valid 27
+- |
+ x
+-
+ foo: bar
+-
+ - 42
+
+=== M7A3 valid 74
+Bare
+document
+...
+# No document
+...
+|
+%!PS-Adobe-2.0 # Not the first line
+
+=== M7NX valid 44
+---
+{
+ a: [
+  b, c, {
+   d: [e, f]
+  }
+ ]
+}
+
+=== M9B4 valid 20
+|
+ literal
+ 	text
+
+
+
+=== MJS9 valid 26
+>
+  foo 
+ 
+  	 bar
+
+  baz
+
+=== MUS6/00 error 18
+%YAML 1.1#...
+---
+
+=== MUS6/01 error 28
+%YAML 1.2
+---
+%YAML 1.2
+---
+
+=== MUS6/02 valid 15
+%YAML  1.1
+---
+
+=== MUS6/03 valid 16
+%YAML 	 1.1
+---
+
+=== MUS6/04 valid 25
+%YAML 1.1  # comment
+---
+
+=== MUS6/05 valid 13
+%YAM 1.1
+---
+
+=== MUS6/06 valid 15
+%YAMLL 1.1
+---
+
+=== MXS3 valid 9
+- {a: b}
+
+=== MYW6 valid 15
+|-
+ ab
+ 
+ 
+...
+
+=== MZX3 valid 70
+- plain
+- "double quoted"
+- 'single quoted'
+- >
+  block
+- plain again
+
+=== N4JP error 48
+map:
+  key1: "quoted1"
+ key2: "bad indentation"
+
+=== N782 error 14
+[
+--- ,
+...
+]
+
+=== NAT4 valid 86
+---
+a: '
+  '
+b: '  
+  '
+c: "
+  "
+d: "  
+  "
+e: '
+
+  '
+f: "
+
+  "
+g: '
+
+
+  '
+h: "
+
+
+  "
+
+=== NB6Z valid 31
+key:
+  value
+  with
+  	
+  tabs
+
+=== NHX8 valid 4
+:
+
+
+
+=== NJ66 valid 53
+---
+- { single line: value}
+- { multi
+  line: value}
+
+=== NKF9 valid 120
+---
+key: value
+: empty key
+---
+{
+ key: value, : empty key
+}
+---
+# empty key and value
+:
+---
+# empty key and value
+{ : }
+
+=== NP9H valid 63
+"folded 
+to a space,	
+ 
+to a line feed, or 	\
+ \ 	non-content"
+
+=== P2AD valid 143
+- | # Empty header↓
+ literal
+- >1 # Indentation indicator↓
+  folded
+- |+ # Chomping indicator↓
+ keep
+
+- >1- # Both indicators↓
+  strip
+
+=== P2EQ error 24
+---
+- { y: z }- invalid
+
+=== P76L valid 74
+%TAG !! tag:example.com,2000:app/
+---
+!!int 1 - 3 # Interval, not integer
+
+=== P94K valid 44
+key:    # Comment
+        # lines
+  value
+
+
+
+=== PBJ2 valid 133
+american:
+  - Boston Red Sox
+  - Detroit Tigers
+  - New York Yankees
+national:
+  - New York Mets
+  - Chicago Cubs
+  - Atlanta Braves
+
+=== PRH3 valid 50
+' 1st non-empty
+
+ 2nd non-empty 
+	3rd non-empty '
+
+=== PUW8 valid 13
+---
+a: b
+---
+
+=== PW8X valid 65
+- &a
+- a
+-
+  &a : a
+  b: &b
+-
+  &c : &a
+-
+  ? &d
+-
+  ? &e
+  : &a
+
+=== Q4CL error 65
+key1: "quoted1"
+key2: "quoted2" trailing content
+key3: "quoted3"
+
+=== Q5MG valid 4
+	{}
+
+=== Q88A valid 38
+- [ a, b ]
+- { a: b }
+- "a"
+- 'b'
+- c
+
+=== Q8AD valid 66
+---
+"folded 
+to a space,
+ 
+to a line feed, or 	\
+ \ 	non-content"
+
+=== Q9WF valid 97
+{ first: Sammy, last: Sosa }:
+# Statistics:
+  hr:  # Home runs
+     65
+  avg: # Average
+   0.278
+
+=== QB6E error 20
+---
+quoted: "a
+b
+c"
+
+=== QF4Y valid 13
+[
+foo: bar
+]
+
+=== QLJ7 error 93
+%TAG !prefix! tag:example.com,2011:
+--- !prefix!A
+a: b
+--- !prefix!B
+c: d
+--- !prefix!C
+e: f
+
+=== QT73 valid 14
+# comment
+...
+
+=== R4YG valid 69
+- |
+ detected
+- >
+ 
+  
+  # detected
+- |1
+  explicit
+- >
+ 	
+ detected
+
+=== R52L valid 59
+---
+{ top1: [item1, {key2: value2}, item3], top2: value2 }
+
+=== RHX7 error 29
+---
+key: value
+%YAML 1.2
+---
+
+=== RLU9 valid 22
+foo:
+- 42
+bar:
+  - 44
+
+=== RR7F valid 16
+a: 4.2
+? d
+: 23
+
+=== RTP8 valid 36
+%YAML 1.2
+---
+Document
+... # Suffix
+
+=== RXY3 error 12
+---
+'
+...
+'
+
+=== RZP5 valid 157
+a: "double
+  quotes" # lala
+b: plain
+ value  # lala
+c  : #lala
+  d
+? # lala
+ - seq1
+: # lala
+ - #lala
+  seq2
+e: &node # lala
+ - x: y
+block: > # lala
+  abcde
+
+=== RZT7 valid 411
+---
+Time: 2001-11-23 15:01:42 -5
+User: ed
+Warning:
+  This is an error message
+  for the log file
+---
+Time: 2001-11-23 15:02:31 -5
+User: ed
+Warning:
+  A slightly different error
+  message.
+---
+Date: 2001-11-23 15:03:17 -5
+User: ed
+Fatal:
+  Unknown variable "bar"
+Stack:
+  - file: TopClass.py
+    line: 23
+    code: |
+      x = MoreObject("345\n")
+  - file: MoreClass.py
+    line: 58
+    code: |-
+      foo = bar
+
+=== S3PD valid 62
+plain key: in-line value
+: # Both empty
+"quoted key":
+- entry
+
+=== S4GJ error 39
+---
+folded: > first line
+  second line
+
+=== S4JQ valid 55
+# Assuming conventional resolution:
+- "12"
+- 12
+- ! 12
+
+=== S4T7 valid 13
+aaa: bbb
+...
+
+=== S7BG valid 9
+---
+- :,
+
+=== S98Z error 42
+empty block scalar: >
+ 
+  
+   
+ # comment
+
+=== S9E8 valid 62
+sequence:
+- one
+- two
+mapping:
+  ? sky
+  : blue
+  sea : green
+
+=== SBG9 valid 23
+{a: [b, c], [d, e]: f}
+
+=== SF5V error 24
+%YAML 1.2
+%YAML 1.2
+---
+
+=== SKE5 valid 26
+---
+seq:
+ &anchor
+- a
+- b
+
+=== SM9W/00 valid 1
+-
+=== SM9W/01 valid 1
+:
+=== SR86 error 27
+key1: &a value
+key2: &b *a
+
+=== SSW6 valid 26
+---
+'here''s to "quotes"'
+
+=== SU5Z error 30
+key: "value"# invalid comment
+
+=== SU74 error 39
+key1: &alias value1
+&b *alias : value2
+
+=== SY6V error 25
+&anchor - sequence entry
+
+=== SYW4 valid 80
+hr:  65    # Home runs
+avg: 0.278 # Batting average
+rbi: 147   # Runs Batted In
+
+=== T26H valid 47
+--- |
+ 
+  
+  literal
+   
+  
+  text
+
+ # Comment
+
+=== T4YY valid 54
+---
+' 1st non-empty
+
+ 2nd non-empty 
+ 3rd non-empty '
+
+=== T5N4 valid 24
+--- |
+ literal
+ 	text
+
+
+
+=== T833 error 24
+---
+{
+ foo: 1
+ bar: 2 }
+
+=== TD5N error 24
+- item1
+- item2
+invalid
+
+=== TE2A valid 27
+block mapping:
+ key: value
+
+=== TL85 valid 28
+"
+  foo 
+ 
+  	 bar
+
+  baz
+"
+
+=== TS54 valid 22
+>
+ ab
+ cd
+ 
+ ef
+
+
+ gh
+
+=== U3C3 valid 51
+%TAG !yaml! tag:yaml.org,2002:
+---
+!yaml!str "foo"
+
+=== U3XV valid 190
+---
+top1: &node1
+  &k1 key1: one
+top2: &node2 # comment
+  key2: two
+top3:
+  &k3 key3: three
+top4:
+  &node4
+  &k4 key4: four
+top5:
+  &node5
+  key5: five
+top6: &val6
+  six
+top7:
+  &val7 seven
+
+=== U44R error 50
+map:
+  key1: "quoted1"
+   key2: "bad indentation"
+
+=== U99R error 13
+- !!str, xxx
+
+=== U9NS valid 125
+---
+time: 20:03:20
+player: Sammy Sosa
+action: strike (miss)
+...
+---
+time: 20:03:47
+player: Sammy Sosa
+action: grand slam
+...
+
+=== UDM2 valid 30
+- { url: http://example.org }
+
+=== UDR7 valid 59
+sequence: [ one, two, ]
+mapping: { sky: blue, sea: green }
+
+=== UGM3 valid 644
+--- !<tag:clarkevans.com,2002:invoice>
+invoice: 34843
+date   : 2001-01-23
+bill-to: &id001
+    given  : Chris
+    family : Dumars
+    address:
+        lines: |
+            458 Walkman Dr.
+            Suite #292
+        city    : Royal Oak
+        state   : MI
+        postal  : 48046
+ship-to: *id001
+product:
+    - sku         : BL394D
+      quantity    : 4
+      description : Basketball
+      price       : 450.00
+    - sku         : BL4438H
+      quantity    : 1
+      description : Super Hoop
+      price       : 2392.00
+tax  : 251.42
+total: 4443.52
+comments:
+    Late afternoon is best.
+    Backup contact is Nancy
+    Billsmer @ 338-4338.
+
+=== UKK6/00 valid 4
+- :
+
+=== UKK6/01 valid 3
+::
+
+=== UKK6/02 valid 2
+!
+
+=== UT92 valid 43
+---
+{ matches
+% : 20 }
+...
+---
+# Empty
+...
+
+=== UV7Q valid 13
+x:
+ - x
+  	x
+
+=== V55R valid 24
+- &a a
+- &b b
+- *a
+- *b
+
+=== V9D5 valid 46
+- sun: yellow
+- ? earth: blue
+  : moon: white
+
+=== VJP3/00 error 13
+k: {
+k
+:
+v
+}
+
+=== VJP3/01 valid 17
+k: {
+ k
+ :
+ v
+ }
+
+=== W42U valid 92
+- # Empty
+- |
+ block node
+- - one # Compact
+  - two # sequence
+- one: two # Compact mapping
+
+=== W4TN valid 61
+%YAML 1.2
+--- |
+%!PS-Adobe-2.0
+...
+%YAML 1.2
+---
+# Empty
+...
+
+=== W5VH valid 43
+a: &:@*!$"<foo>: scalar a
+b: *:@*!$"<foo>:
+
+=== W9L4 error 71
+---
+block scalar: |
+     
+  more spaces at the beginning
+  are invalid
+
+=== WZ62 valid 34
+{
+  foo : !!str,
+  !!str : bar,
+}
+
+=== X38W valid 37
+{ &a [a, &b b]: *b, *a : [c, *b, d]}
+
+=== X4QW error 27
+block: ># comment
+  scalar
+
+=== X8DW valid 28
+---
+? key
+# comment
+: value
+
+=== XLQ9 valid 21
+---
+scalar
+%YAML 1.2
+
+=== XV9V valid 79
+Folding:
+  "Empty line
+
+  as a line feed"
+Chomping: |
+  Clipped empty lines
+ 
+
+
+=== XW4D valid 158
+a: "double
+  quotes" # lala
+b: plain
+ value  # lala
+c  : #lala
+  d
+? # lala
+ - seq1
+: # lala
+ - #lala
+  seq2
+e:
+ &node # lala
+ - x: y
+block: > # lala
+  abcde
+
+=== Y2GN valid 24
+---
+key: &an:chor value
+
+=== Y79Y/000 error 16
+foo: |
+	
+bar: 1
+
+=== Y79Y/001 valid 17
+foo: |
+ 	
+bar: 1
+
+=== Y79Y/002 valid 14
+- [
+	
+ foo
+ ]
+
+=== Y79Y/003 error 18
+- [
+	foo,
+ foo
+ ]
+
+=== Y79Y/004 error 4
+-	-
+
+=== Y79Y/005 error 5
+- 	-
+
+=== Y79Y/006 error 4
+?	-
+
+=== Y79Y/007 error 8
+? -
+:	-
+
+=== Y79Y/008 error 7
+?	key:
+
+=== Y79Y/009 error 14
+? key:
+:	key:
+
+=== Y79Y/010 valid 5
+-	-1
+
+=== YD5X valid 84
+- [name        , hr, avg  ]
+- [Mark McGwire, 65, 0.278]
+- [Sammy Sosa  , 63, 0.288]
+
+=== YJV2 error 4
+[-]
+
+=== Z67P valid 43
+literal: |2
+  value
+folded: !foo >1
+ value
+
+=== Z9M4 valid 54
+%TAG !e! tag:example.com,2000:app/
+---
+- !e!foo "bar"
+
+=== ZCZ6 error 11
+a: b: c: d
+
+=== ZF4X valid 80
+Mark McGwire: {hr: 65, avg: 0.278}
+Sammy Sosa: {
+    hr: 63,
+    avg: 0.288
+  }
+
+=== ZH7C valid 16
+&a a: b
+c: &d d
+
+=== ZK9H valid 26
+{ key: [[[
+  value
+ ]]]
+}
+
+=== ZL4Z error 14
+---
+a: 'b': c
+
+=== ZVH3 error 22
+- key: value
+ - item1
+
+=== ZWK4 valid 26
+---
+a: 1
+? b
+&anchor c: 3
+
+=== ZXT5 error 19
+[ "key"
+  :value ]
+

@@ -5,10 +5,11 @@
 //! gives them through a query that matches all tokens and records the text
 //! given to the matcher; the hits are the token spans. The two lists must be
 //! equal, and both parsers must agree on whether the document is valid.
+//! Empty nodes (`key:`) are in the lists too, without a start offset:
+//! saphyr-parser puts them at the next token.
 //!
-//! The YAML test suite is used when `YAML_TEST_SUITE` names a checkout of
-//! its `data` branch (`git clone -b data-2022-01-17
-//! https://github.com/yaml/yaml-test-suite`).
+//! The inputs of the YAML test suite are in `tests/data/yaml-test-suite.txt`
+//! (data release 2022-01-17, MIT License).
 
 use std::cell::RefCell;
 
@@ -22,6 +23,9 @@ struct Scalar {
     text: String,
     start: usize,
 }
+
+/// The start of an empty node: not compared.
+const EMPTY: usize = usize::MAX;
 
 /// The scalars as the engine tests them, or the error offset.
 fn engine(input: &str) -> Result<Vec<Scalar>, usize> {
@@ -48,15 +52,14 @@ fn engine(input: &str) -> Result<Vec<Scalar>, usize> {
         let texts = texts.into_inner();
         assert_eq!(texts.len(), s.hits.len());
         for (text, hit) in texts.into_iter().zip(s.hits) {
-            all.push(Scalar {
-                key,
-                text,
-                start: hit.start,
-            });
+            let start = if hit.is_empty() { EMPTY } else { hit.start };
+            all.push((hit.start, Scalar { key, text, start }));
         }
     }
-    all.sort_by_key(|s| s.start);
-    Ok(all)
+    // Keys first at one offset: an empty key and an empty value can be at
+    // the same offset (`{? }`).
+    all.sort_by_key(|(at, s)| (*at, !s.key));
+    Ok(all.into_iter().map(|(_, s)| s).collect())
 }
 
 /// The scalars as saphyr-parser reports them, or the error offset (in bytes).
@@ -77,8 +80,19 @@ fn reference(input: &str) -> Result<Vec<Scalar>, usize> {
         };
         match ev {
             Event::Scalar(v, style, ..) => {
-                let empty = style == ScalarStyle::Plain && v.is_empty();
-                node(&mut out, (!empty).then(|| v.into_owned()));
+                if style == ScalarStyle::Plain && v.is_empty() {
+                    // An empty node. The engine does not test an empty
+                    // document.
+                    if !stack.is_empty() {
+                        out.push(Scalar {
+                            key,
+                            text: String::new(),
+                            start: EMPTY,
+                        });
+                    }
+                } else {
+                    node(&mut out, Some(v.into_owned()));
+                }
             }
             Event::Alias(_) => {
                 let end = byte_of[span.end.index()];
@@ -146,47 +160,71 @@ fn compare(input: &str) -> Option<String> {
     }
 }
 
+/// The cases of `tests/data/yaml-test-suite.txt`: id, invalid, input.
+fn suite_cases() -> Vec<(String, bool, String)> {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/yaml-test-suite.txt"
+    );
+    // No input has a CR: undo a CRLF conversion of the checkout.
+    let data = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+    let mut rest = data.as_str();
+    let mut cases = Vec::new();
+    while !rest.is_empty() {
+        let (line, after) = rest.split_once('\n').unwrap();
+        rest = after;
+        let Some(head) = line.strip_prefix("=== ") else {
+            assert!(line.starts_with('#'), "{line:?}");
+            continue;
+        };
+        let mut words = head.split(' ');
+        let (Some(id), Some(kind), Some(len)) = (words.next(), words.next(), words.next()) else {
+            panic!("{line:?}");
+        };
+        let len: usize = len.parse().unwrap();
+        cases.push((id.to_string(), kind == "error", rest[..len].to_string()));
+        rest = rest[len..].strip_prefix('\n').unwrap();
+    }
+    cases
+}
+
+/// For each case of the YAML test suite, the engine agrees with the suite
+/// on validity and with saphyr-parser on the scalars.
 #[test]
 fn yaml_test_suite() {
-    let Ok(dir) = std::env::var("YAML_TEST_SUITE") else {
-        eprintln!("YAML_TEST_SUITE is not set: skipped");
-        return;
-    };
-    let mut cases = Vec::new();
-    let mut dirs = vec![std::path::PathBuf::from(dir)];
-    while let Some(d) = dirs.pop() {
-        for e in std::fs::read_dir(&d).unwrap().flatten() {
-            let p = e.path();
-            // `name/` and `tags/` hold links to the same cases.
-            if p.is_dir() && !p.ends_with("name") && !p.ends_with("tags") {
-                dirs.push(p);
-            } else if p.file_name().is_some_and(|n| n == "in.yaml") {
-                cases.push(p);
+    let cases = suite_cases();
+    assert_eq!(cases.len(), 402);
+    let mut failed = Vec::new();
+    for (id, invalid, input) in &cases {
+        if *invalid != engine(input).is_err() {
+            failed.push(format!("{id}: the suite says invalid={invalid}"));
+        }
+        if let Some(d) = compare(input) {
+            failed.push(format!("{id}: {d}"));
+        }
+        // No panic and valid results for each scope.
+        for scope in [Scope::Own, Scope::Parent(1), Scope::Top] {
+            let is_match = |b: &[u8]| b.len().is_multiple_of(2);
+            let q = Query {
+                is_match: &is_match,
+                keys: true,
+                values: true,
+                scope,
+            };
+            if let Err(e) = select(input.as_bytes(), &q).check(input.len()) {
+                failed.push(format!("{id}: {e}"));
             }
         }
     }
-    cases.sort();
-    let mut failed = Vec::new();
-    for p in &cases {
-        let Ok(input) = std::fs::read_to_string(p) else {
-            continue;
-        };
-        let invalid = p.with_file_name("error").exists();
-        if invalid != engine(&input).is_err() {
-            eprintln!(
-                "suite says invalid={invalid}: {}",
-                p.parent().unwrap().display()
-            );
-        }
-        if let Some(d) = compare(&input) {
-            failed.push(format!("{}: {d}", p.parent().unwrap().display()));
-        }
-    }
-    eprintln!("{} cases, {} differ", cases.len(), failed.len());
     for f in &failed {
         eprintln!("{f}");
     }
-    assert!(failed.is_empty());
+    assert!(
+        failed.is_empty(),
+        "{} of {} cases fail",
+        failed.len(),
+        cases.len()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -219,6 +257,8 @@ struct Member {
     start: usize,
     end: usize,
     parent: Option<usize>,
+    /// The column of the key or `-` of a block member.
+    col: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -241,6 +281,12 @@ struct Gen {
     anchors: Vec<String>,
     /// An anchor or tag was written for the next node (not an alias then).
     props: bool,
+    /// The block members closed since the last token, inner first, that
+    /// can still take a trailing comment line.
+    closed: Vec<usize>,
+    /// The last token is a block scalar (a deeper comment line would be
+    /// its content).
+    after_block: bool,
 }
 
 /// Plain scalars that are valid in block and flow context.
@@ -282,6 +328,8 @@ impl Gen {
             last_end: 0,
             anchors: Vec::new(),
             props: false,
+            closed: Vec::new(),
+            after_block: false,
         }
     }
 
@@ -300,18 +348,62 @@ impl Gen {
     fn mark(&mut self, s: &str) {
         self.out.push_str(s);
         self.last_end = self.out.len();
+        self.closed.clear();
+        self.after_block = false;
     }
     fn open(&mut self, start: usize) {
+        self.open_at(start, None);
+    }
+    fn open_at(&mut self, start: usize, col: Option<usize>) {
         self.members.push(Member {
             start,
             end: 0,
             parent: self.stack.last().copied(),
+            col,
         });
         self.stack.push(self.members.len() - 1);
     }
     fn close(&mut self) {
         let m = self.stack.pop().unwrap();
         self.members[m].end = self.last_end;
+        if self.members[m].col.is_some() {
+            self.closed.push(m);
+        }
+    }
+    /// An empty node: tested as the empty string, with a zero-width hit
+    /// after the last token (or at the start of its member).
+    fn empty(&mut self, key: bool) {
+        let member = *self.stack.last().unwrap();
+        let at = self.last_end.max(self.members[member].start);
+        self.toks.push(Tok {
+            span: at..at,
+            text: String::new(),
+            key,
+            member,
+        });
+    }
+    /// Sometimes a comment line after the block member at column `n`,
+    /// deeper than `n`: it belongs to the member, to the open members
+    /// around it, and to the members closed just before it that are less
+    /// deep than the comment.
+    fn tail(&mut self, n: usize) {
+        if self.after_block || !self.rng.chance(10) {
+            return;
+        }
+        let col = n + 1 + self.rng.below(2);
+        self.indent(col);
+        self.w("# tail");
+        let end = self.out.len();
+        let mut keep = Vec::new();
+        for &m in &self.closed {
+            if self.members[m].col.is_some_and(|c| col > c) {
+                self.members[m].end = end;
+                keep.push(m);
+            }
+        }
+        self.closed = keep;
+        self.last_end = end;
+        self.nl();
     }
     fn tok(&mut self, raw: &str, text: String, key: bool) {
         let start = self.out.len();
@@ -491,6 +583,7 @@ impl Gen {
                     text.push('\n');
                 }
                 self.tok(&raw, text, false);
+                self.after_block = true;
                 debug_assert!(self.out.len() > start);
                 self.nl();
             }
@@ -503,6 +596,7 @@ impl Gen {
             }
             5 => {
                 // Empty value.
+                self.empty(false);
                 self.trailing_comment();
                 self.nl();
             }
@@ -536,7 +630,7 @@ impl Gen {
                 self.indent(n);
             }
             let start = self.out.len();
-            self.open(lead.unwrap_or(start));
+            self.open_at(lead.unwrap_or(start), Some(n));
             if self.rng.chance(5) {
                 self.anchor("k");
                 self.w(" ");
@@ -544,6 +638,7 @@ impl Gen {
             self.scalar(true, false);
             self.mark(":");
             self.block_value(n, depth, false);
+            self.tail(n);
             self.close();
         }
     }
@@ -557,7 +652,7 @@ impl Gen {
                 self.indent(n);
             }
             let start = self.out.len();
-            self.open(lead.unwrap_or(start));
+            self.open_at(lead.unwrap_or(start), Some(n));
             self.mark("-");
             match self.rng.below(if depth < 4 { 4 } else { 1 }) {
                 0 => self.block_value(n, depth, true),
@@ -575,6 +670,7 @@ impl Gen {
                     self.block_map(col, false, depth + 1);
                 }
             }
+            self.tail(n);
             self.close();
         }
     }
@@ -601,20 +697,23 @@ impl Gen {
                         self.scalar(false, true);
                     }
                     2 => {
-                        // A single-pair mapping.
+                        // A single-pair mapping: a member inside the item.
+                        self.open(start);
                         self.scalar(true, true);
                         self.mark(":");
                         self.w(" ");
                         self.scalar(false, true);
+                        self.close();
                     }
                     _ => self.flow(depth + 1, 0),
                 }
             } else {
                 self.scalar(true, true);
                 match self.rng.below(if depth < 5 { 4 } else { 3 }) {
-                    0 => {}
+                    0 => self.empty(false),
                     1 => {
                         self.mark(":");
+                        self.empty(false);
                     }
                     2 => {
                         self.mark(":");
@@ -673,9 +772,10 @@ impl Gen {
                     self.nl();
                 }
                 _ => {
+                    // A root scalar is the scalar token only.
+                    self.properties();
                     let start = self.out.len();
                     self.open(start);
-                    self.properties();
                     self.scalar(false, false);
                     self.close();
                     self.nl();

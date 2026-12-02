@@ -321,7 +321,11 @@ d:
         members(doc, "a", Scope::Own),
         ["# about a\n# second line\na: 1"]
     );
-    assert_eq!(members(doc, "b", Scope::Own), ["b:\n  # about c\n  c: 2"]);
+    // A deeper comment line after the last entry belongs to the member.
+    assert_eq!(
+        members(doc, "b", Scope::Own),
+        ["b:\n  # about c\n  c: 2\n  # orphan after the last entry"]
+    );
     assert_eq!(members(doc, "c", Scope::Own), ["# about c\n  c: 2"]);
     assert_eq!(members(doc, "y", Scope::Own), ["# about y\n  - y"]);
     assert_eq!(
