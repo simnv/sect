@@ -1,0 +1,15 @@
+<?xml version="1.0"?>
+<!DOCTYPE r [
+  <!ENTITY example "text with > inside">
+]>
+<r xmlns:e="https://example.net"
+   mode='one
+ two &amp; three'>
+  <!-- This is
+       <not-a-tag/> -->
+  <e:entry id="12">before <![CDATA[<
+    & example
+  ]]> after &example;</e:entry>
+  <?example run two?>
+  <empty/>
+</r>

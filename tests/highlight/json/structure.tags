@@ -1,0 +1,5 @@
+[punctuation]{[/]
+  [key]"caf\u00e9"[/]
+    [punctuation]:[/] [punctuation][[/][punctuation]{[/][key]"quote"[/][punctuation]:[/] [string]"example \"value\""[/][punctuation]}[/][punctuation],[/] [number]-2.5e+4[/][punctuation],[/] [literal]true[/][punctuation],[/] [literal]false[/][punctuation],[/] [literal]null[/][punctuation]][/][punctuation],[/]
+  [key]"done"[/][punctuation]:[/] [punctuation]{[/][punctuation]}[/]
+[punctuation]}[/]
