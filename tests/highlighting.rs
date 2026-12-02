@@ -32,15 +32,48 @@ fn strip_sgr(bytes: &[u8]) -> Vec<u8> {
 fn assert_strip(syntax: Syntax, bytes: &[u8]) {
     let mut scanner = syntax.highlighter();
     let mut spans = Vec::new();
-    let mut tags = Vec::new();
     let mut escapes = Vec::new();
     for line in bytes.split_inclusive(|&byte| byte == b'\n') {
         spans.clear();
+        escapes.clear();
         scanner.line(line, &mut spans);
-        highlight::write_tags(&mut tags, line, &spans).unwrap();
         highlight::write_escapes(&mut escapes, line, &spans, &[], &Theme::DARK).unwrap();
+        let mut rest = escapes.as_slice();
+        let mut take = |part: &[u8]| {
+            rest = rest
+                .strip_prefix(part)
+                .unwrap_or_else(|| panic!("{}: expected {part:?} at {rest:?}", syntax.name()));
+        };
+        let mut at = 0;
+        let mut style = None;
+        for span in &spans {
+            if span.range.start > at {
+                if style.take().is_some() {
+                    take(b"\x1b[0m");
+                }
+                take(&line[at..span.range.start]);
+            }
+            let next = Theme::DARK.style(span.class);
+            if style != Some(next) {
+                if style.replace(next).is_some() {
+                    take(b"\x1b[0m");
+                }
+                take(next);
+            }
+            take(&line[span.range.clone()]);
+            at = span.range.end;
+        }
+        let end = sect_cli::lines::content(line).len();
+        if at < end {
+            if style.is_some() {
+                take(b"\x1b[0m");
+            }
+            take(&line[at..end]);
+        }
+        take(b"\x1b[0m");
+        take(&line[end..]);
+        assert!(rest.is_empty(), "{}: {rest:?}", syntax.name());
     }
-    assert_eq!(strip_sgr(&escapes), bytes, "{}", syntax.name());
 }
 
 fn syntax_names() -> Vec<Syntax> {
@@ -104,9 +137,9 @@ fn strip_random_inputs_for_all_syntaxes() {
     for _ in 0..250 {
         let size = usize::from(byte()) * 4;
         let mut bytes: Vec<_> = (0..size).map(|_| byte()).collect();
-        // An SGR in the input and an SGR from the theme are indistinguishable
-        // in a pipe. Test literal SGR bytes separately.
-        bytes.retain(|&b| b != 0x1b);
+        if size > 0 {
+            bytes.splice(size / 2..size / 2, b"\x1b[0m".iter().copied());
+        }
         for &syntax in &syntaxes {
             assert_strip(syntax, &bytes);
         }
@@ -370,6 +403,13 @@ fn theme_header_separator_has_a_reset() {
             .windows(expected.len())
             .any(|part| part == expected)
     );
+}
+
+#[test]
+fn strip_accepts_literal_sgr_in_source() {
+    for syntax in syntax_names() {
+        assert_strip(syntax, b"INFO x\x1b[0m\x1b[31m\n");
+    }
 }
 
 #[test]
