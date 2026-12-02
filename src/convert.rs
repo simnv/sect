@@ -22,8 +22,41 @@ use crate::format::Selection;
 const MAX_DEPTH: usize = 128;
 const TOO_DEEP: &str = "document is nested too deeply for output conversion";
 
-type Fields<'a> = Vec<(String, Value<'a>)>;
+type Fields<'a> = Vec<(Key, Value<'a>)>;
 type Result<T> = std::result::Result<T, String>;
+
+#[derive(Clone)]
+struct Key {
+    text: String,
+    hit: bool,
+}
+
+impl Key {
+    fn new(text: impl Into<String>, hit: bool) -> Self {
+        Self {
+            text: text.into(),
+            hit,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        &self.text
+    }
+}
+
+impl std::ops::Deref for Key {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Display for Key {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.text.fmt(out)
+    }
+}
 
 enum Value<'a> {
     Object(Fields<'a>),
@@ -33,6 +66,20 @@ enum Value<'a> {
     Bool(bool),
     Null,
     Date(&'a str),
+    Hit(Box<Value<'a>>),
+}
+
+impl Value<'_> {
+    fn marked(self, hit: bool) -> Self {
+        if hit { Self::Hit(Box::new(self)) } else { self }
+    }
+
+    fn token(&self) -> (&Self, bool) {
+        match self {
+            Self::Hit(value) => (value, true),
+            value => (value, false),
+        }
+    }
 }
 
 enum Number<'a> {
@@ -46,6 +93,7 @@ enum Number<'a> {
 #[derive(Clone, Copy)]
 struct Keep<'a> {
     members: &'a [Range<usize>],
+    hits: &'a [Range<usize>],
     invert: bool,
 }
 
@@ -58,6 +106,17 @@ impl<'a> Keep<'a> {
     fn next(self, pos: usize) -> Option<&'a Range<usize>> {
         let index = self.members.partition_point(|span| span.end <= pos);
         self.members.get(index)
+    }
+
+    fn hit(self, start: usize) -> bool {
+        self.hits
+            .binary_search_by_key(&start, |hit| hit.start)
+            .is_ok()
+    }
+
+    fn hit_in(self, span: Range<usize>) -> bool {
+        let next = self.hits.partition_point(|hit| hit.start < span.start);
+        self.hits.get(next).is_some_and(|hit| hit.start < span.end)
     }
 }
 
@@ -91,6 +150,19 @@ impl Document<'_> {
     }
 
     pub(crate) fn write(self, out: &mut dyn Write, options: Output) -> io::Result<()> {
+        self.emit(output::Target::Plain(out), options)
+    }
+
+    pub(crate) fn write_themed(
+        self,
+        out: &mut dyn crate::color::StyleWrite,
+        theme: &'static crate::highlight::Theme,
+        options: Output,
+    ) -> io::Result<()> {
+        self.emit(output::Target::Themed(out, theme), options)
+    }
+
+    fn emit(self, out: output::Target<'_>, options: Output) -> io::Result<()> {
         let mut out = output::Writer::new(out, &options);
         match self.0 {
             Body::Tree(value) => serialize::write(
@@ -100,9 +172,9 @@ impl Document<'_> {
                 options.pretty,
                 &mut out,
             ),
-            Body::CompleteJson(source) => serialize::write_control_escaped(&mut out, |out| {
-                json::write_complete(source, options.pretty && !options.stream, out)
-            }),
+            Body::CompleteJson(source) => {
+                json::write_complete(source, options.pretty && !options.stream, &mut out)
+            }
         }
     }
 }
@@ -113,6 +185,7 @@ pub(crate) fn document<'a>(
     selection: &Selection,
     invert: bool,
     format: OutputFormat,
+    color: bool,
 ) -> std::result::Result<Option<Document<'a>>, Error> {
     if matches!(kind, Kind::Json | Kind::Jsonl) && selection.error.is_none() {
         json::check_surrogates(doc)?;
@@ -132,6 +205,11 @@ pub(crate) fn document<'a>(
     }
     let keep = Keep {
         members: &selection.members,
+        hits: if color && !invert {
+            &selection.hits
+        } else {
+            &[]
+        },
         invert,
     };
     let value = match kind {
@@ -167,9 +245,15 @@ pub(crate) fn yaml_documents<'a, 's>(
     doc: &'a [u8],
     selection: &'s Selection,
     invert: bool,
+    color: bool,
 ) -> YamlDocuments<'a, 's> {
     let keep = Keep {
         members: &selection.members,
+        hits: if color && !invert {
+            &selection.hits
+        } else {
+            &[]
+        },
         invert,
     };
     let end = selection

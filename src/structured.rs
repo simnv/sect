@@ -568,11 +568,23 @@ impl<'c> Structured<'c> {
                 None
             };
             let (one, many, multiple) = if kind == Kind::Yaml {
-                let stream = crate::convert::yaml_documents(doc, &selection, invert);
+                let stream = crate::convert::yaml_documents(
+                    doc,
+                    &selection,
+                    invert,
+                    sink.syntax_highlighting(),
+                );
                 let multiple = stream.multiple;
                 (None, Some(stream), multiple)
             } else {
-                let one = crate::convert::document(kind, doc, &selection, invert, format);
+                let one = crate::convert::document(
+                    kind,
+                    doc,
+                    &selection,
+                    invert,
+                    format,
+                    sink.syntax_highlighting(),
+                );
                 (one.transpose(), None, kind == Kind::Jsonl)
             };
             let options = crate::convert::Output {
@@ -626,21 +638,7 @@ impl<'c> Structured<'c> {
                         }
                         if sink.syntax_highlighting() {
                             let theme = sink.theme();
-                            let mut out = sink.styled_writer();
-                            let mut writer = highlight::Converted::new(
-                                &mut out,
-                                ColorSyntax::for_output(format),
-                                theme,
-                                options.line_buffered,
-                            );
-                            document.write(
-                                &mut writer,
-                                crate::convert::Output {
-                                    line_buffered: false,
-                                    ..options
-                                },
-                            )?;
-                            writer.finish()?;
+                            document.write_themed(&mut sink.styled_writer(), theme, options)?;
                         } else {
                             document.write(sink.writer_mut(), options)?;
                         }
@@ -981,7 +979,6 @@ impl<'c> Structured<'c> {
                 if keep {
                     selection.members.push(0..doc.len());
                 }
-                selection.hits.clear();
                 invert = false;
             }
             self.output_converted(Kind::Jsonl, doc, &selection, label, line, invert, sink)?;

@@ -7,7 +7,7 @@ use std::ops::Range;
 use quick_xml::events::{BytesStart, BytesText, Event};
 use quick_xml::{Reader, XmlVersion};
 
-use super::{Keep, MAX_DEPTH, Result, TOO_DEEP, Value};
+use super::{Keep, Key, MAX_DEPTH, Result, TOO_DEEP, Value};
 
 pub(super) fn prune<'a>(doc: &'a [u8], keep: Keep<'_>) -> Result<Option<Value<'a>>> {
     let bom = if doc.starts_with(b"\xef\xbb\xbf") {
@@ -39,11 +39,13 @@ pub(super) fn prune<'a>(doc: &'a [u8], keep: Keep<'_>) -> Result<Option<Value<'a
             continue;
         }
         if let Some(span) = text.take() {
+            let hit = keep.hit_in(span.clone());
             let raw = utf8(&doc[span])?;
-            stack
-                .last_mut()
-                .expect("text in element")
-                .add_text(scalar(raw, false, version)?, false);
+            stack.last_mut().expect("text in element").add_text(
+                scalar(raw, false, version)?,
+                false,
+                hit,
+            );
         }
         match event {
             Event::Start(tag) | Event::Empty(tag) => {
@@ -61,6 +63,7 @@ pub(super) fn prune<'a>(doc: &'a [u8], keep: Keep<'_>) -> Result<Option<Value<'a
                 }
                 let mut element = Element {
                     name,
+                    name_hit: keep.hit(start + 1),
                     child,
                     keep: selected,
                     preserve: stack.last().is_some_and(|el| el.preserve),
@@ -69,7 +72,7 @@ pub(super) fn prune<'a>(doc: &'a [u8], keep: Keep<'_>) -> Result<Option<Value<'a
                     children: HashMap::new(),
                     text: None,
                 };
-                element.attributes(&tag, version)?;
+                element.attributes(&tag, version, start + 1, keep)?;
                 stack.push(element);
                 if empty {
                     close(&mut stack, &mut root)?;
@@ -79,7 +82,8 @@ pub(super) fn prune<'a>(doc: &'a [u8], keep: Keep<'_>) -> Result<Option<Value<'a
             Event::CData(_) => {
                 if let Some(element) = stack.last_mut().filter(|el| el.keep) {
                     let raw = utf8(&doc[start + 9..end - 3])?;
-                    element.add_text(BytesText::from_escaped(raw).xml_content(version), true);
+                    let hit = keep.hit_in(start..end);
+                    element.add_text(BytesText::from_escaped(raw).xml_content(version), true, hit);
                 }
             }
             Event::Decl(decl) => {
@@ -111,7 +115,7 @@ fn close<'a>(stack: &mut Vec<Element<'a>>, root: &mut Option<Value<'a>>) -> Resu
     let Some(element) = stack.pop() else {
         return Ok(());
     };
-    let (name, child) = (element.name, element.child);
+    let (name, name_hit, child) = (element.name, element.name_hit, element.child);
     let Some((value, height)) = element.finish() else {
         return Ok(());
     };
@@ -120,15 +124,19 @@ fn close<'a>(stack: &mut Vec<Element<'a>>, root: &mut Option<Value<'a>>) -> Resu
     }
     if let Some(parent) = stack.last_mut() {
         let Part::Children {
-            kept, height: max, ..
+            kept,
+            height: max,
+            hit,
+            ..
         } = &mut parent.parts[child.expect("non-root")]
         else {
             unreachable!("child has a slot in its parent");
         };
         *max = (*max).max(height);
+        *hit |= name_hit;
         kept.push(value);
     } else {
-        *root = Some(Value::Object(vec![(name.into(), value)]));
+        *root = Some(Value::Object(vec![(Key::new(name, name_hit), value)]));
     }
     Ok(())
 }
@@ -136,6 +144,7 @@ fn close<'a>(stack: &mut Vec<Element<'a>>, root: &mut Option<Value<'a>>) -> Resu
 #[derive(Default)]
 struct Text<'a> {
     value: Cow<'a, str>,
+    hit: bool,
     start_locked: bool,
     end: usize,
 }
@@ -182,17 +191,19 @@ impl<'a> Text<'a> {
 
 enum Part<'a> {
     Text(Text<'a>),
-    Attribute(String, String),
+    Attribute(Key, Value<'a>),
     Children {
         name: &'a str,
         total: usize,
         kept: Vec<Value<'a>>,
         height: usize,
+        hit: bool,
     },
 }
 
 struct Element<'a> {
     name: &'a str,
+    name_hit: bool,
     child: Option<usize>,
     keep: bool,
     preserve: bool,
@@ -203,7 +214,14 @@ struct Element<'a> {
 }
 
 impl<'a> Element<'a> {
-    fn attributes(&mut self, tag: &BytesStart<'_>, version: XmlVersion) -> Result<()> {
+    fn attributes(
+        &mut self,
+        tag: &BytesStart<'_>,
+        version: XmlVersion,
+        start: usize,
+        keep: Keep<'_>,
+    ) -> Result<()> {
+        let tag_addr = tag.as_ref().as_ptr().addr();
         for attribute in tag.attributes() {
             let attribute = attribute.map_err(|e| e.to_string())?;
             self.attributes = true;
@@ -220,13 +238,17 @@ impl<'a> Element<'a> {
                 }
             }
             if self.keep {
-                self.parts.push(Part::Attribute(format!("@{name}"), value));
+                let key_at = start + (name.as_ptr().addr() - tag_addr);
+                let value_at = start + (attribute.value.as_ref().as_ptr().addr() - tag_addr);
+                let key = Key::new(format!("@{name}"), keep.hit(key_at));
+                let value = Value::String(value.into()).marked(keep.hit(value_at - 1));
+                self.parts.push(Part::Attribute(key, value));
             }
         }
         Ok(())
     }
 
-    fn add_text(&mut self, value: Cow<'a, str>, cdata: bool) {
+    fn add_text(&mut self, value: Cow<'a, str>, cdata: bool, hit: bool) {
         let index = *self.text.get_or_insert_with(|| {
             let index = self.parts.len();
             self.parts.push(Part::Text(Text::default()));
@@ -235,6 +257,7 @@ impl<'a> Element<'a> {
         let Part::Text(text) = &mut self.parts[index] else {
             unreachable!("text has a slot in its element");
         };
+        text.hit |= hit;
         text.append(value, cdata, self.preserve);
     }
 
@@ -246,6 +269,7 @@ impl<'a> Element<'a> {
                 total: 0,
                 kept: Vec::new(),
                 height: 0,
+                hit: false,
             });
             index
         });
@@ -261,10 +285,13 @@ impl<'a> Element<'a> {
                 return None;
             }
             let text = self.parts.into_iter().find_map(|part| match part {
-                Part::Text(text) => Some(text.finish()),
+                Part::Text(text) => {
+                    let hit = text.hit;
+                    Some(Value::String(text.finish()).marked(hit))
+                }
                 _ => None,
             });
-            return Some((Value::String(text.unwrap_or_default()), 0));
+            return Some((text.unwrap_or(Value::String(Cow::Borrowed(""))), 0));
         }
 
         let mut height = 0;
@@ -273,28 +300,32 @@ impl<'a> Element<'a> {
             .into_iter()
             .filter_map(|part| match part {
                 Part::Text(text) => {
+                    let hit = text.hit;
                     let text = text.finish();
-                    (!text.is_empty()).then_some(("#text".into(), Value::String(text)))
+                    (!text.is_empty())
+                        .then(|| (Key::new("#text", false), Value::String(text).marked(hit)))
                 }
-                Part::Attribute(key, value) => Some((key, Value::String(value.into()))),
+                Part::Attribute(key, value) => Some((key, value)),
                 Part::Children { kept, .. } if kept.is_empty() => None,
                 Part::Children {
                     name,
                     total: 1,
                     mut kept,
                     height: n,
+                    hit,
                 } => {
                     height = height.max(n);
-                    Some((name.into(), kept.pop()?))
+                    Some((Key::new(name, hit), kept.pop()?))
                 }
                 Part::Children {
                     name,
                     kept,
                     height: n,
+                    hit,
                     ..
                 } => {
                     height = height.max(n + 1);
-                    Some((name.into(), Value::Array(kept)))
+                    Some((Key::new(name, hit), Value::Array(kept)))
                 }
             })
             .collect();

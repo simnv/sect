@@ -417,6 +417,94 @@ fn strip_accepts_literal_sgr_in_source() {
 }
 
 #[test]
+fn converted_hits_follow_token_identity() {
+    let input = br#"{"needle":"same","other":"same"}"#;
+    for (args, input, expected) in [
+        (
+            &["-f", "json", "-o", "json", "-k", "needle"][..],
+            &input[..],
+            &["\"needle\""][..],
+        ),
+        (
+            &["-f", "json", "-o", "json", "-V", "same"][..],
+            &input[..],
+            &["\"same\"", "\"same\""][..],
+        ),
+        (
+            &["-f", "jsonl", "-o", "json", "-w", "-k", "needle"][..],
+            &input[..],
+            &["\"needle\""][..],
+        ),
+        (
+            &["-f", "jsonl", "-o", "json", "-w", "-V", "needle"][..],
+            &br#"{"needle":"needle","other":"same"}"#[..],
+            &["\"needle\""][..],
+        ),
+        (
+            &["-f", "jsonl", "-o", "yaml", "-w", "-k", "needle"][..],
+            &input[..],
+            &["needle"][..],
+        ),
+        (
+            &["-f", "json", "-o", "toml", "-V", "same"][..],
+            &input[..],
+            &["\"same\"", "\"same\""][..],
+        ),
+        (
+            &["-f", "yaml", "-o", "json", "-V", "^needle$"][..],
+            &b"needle: needle\nother: other\n"[..],
+            &["\"needle\""][..],
+        ),
+        (
+            &["-f", "yaml", "-o", "json", "-V", r"^\*name$"][..],
+            &b"source: &name needle\nhit: *name\n"[..],
+            &["\"needle\""][..],
+        ),
+        (
+            &["-f", "yaml", "-o", "json", "-V", r"^\*name$"][..],
+            &b"source: &name {nested: value}\nhit: *name\n"[..],
+            &["\"nested\"", "\"value\""][..],
+        ),
+        (
+            &["-f", "toml", "-o", "yaml", "-k", "needle"][..],
+            &b"[needle]\nname = 'needle'\n"[..],
+            &["needle"][..],
+        ),
+        (
+            &["-f", "xml", "-o", "json", "-k", "needle"][..],
+            &br#"<root needle="same" other="same"/>"#[..],
+            &["\"@needle\""][..],
+        ),
+        (
+            &["-f", "xml", "-o", "json", "-V", "needle"][..],
+            &br#"<root attr="other"> needle </root>"#[..],
+            &["\"needle\""][..],
+        ),
+    ] {
+        let plain = ok(&[&["--color", "never"], args].concat(), input);
+        let themed = ok(&[&["--highlight", "always"], args].concat(), input);
+        assert_eq!(strip_sgr(&themed), plain, "{args:?}");
+        let mut hits = Vec::new();
+        let mut rest = themed.as_slice();
+        let style = Theme::DARK.hit();
+        while let Some(at) = rest.windows(style.len()).position(|part| part == style) {
+            if args.ends_with(&["-w", "-V", "needle"]) {
+                assert_eq!(
+                    strip_sgr(&rest[..at]),
+                    br#"{"needle":"#,
+                    "the value is a hit, not the identical key"
+                );
+            }
+            rest = &rest[at + style.len()..];
+            let end = rest.iter().position(|&b| b == 0x1b).unwrap();
+            hits.push(std::str::from_utf8(&rest[..end]).unwrap());
+            rest = &rest[end..];
+        }
+        assert_eq!(hits, expected, "{args:?}");
+    }
+}
+
+#[test]
 fn cli_flags_and_format_precedence() {
     let list = ok(&["--list-syntaxes"], b"");
     for (alias, canonical) in [

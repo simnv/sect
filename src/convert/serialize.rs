@@ -2,6 +2,7 @@ mod yaml;
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::io::Write as _;
 use std::{fmt, io};
 
 use serde_core::ser::{Error as _, Serialize, SerializeMap, SerializeSeq, Serializer};
@@ -9,17 +10,27 @@ use serde_json::value::RawValue;
 use toml_parser::decoder::IntegerRadix;
 use toml_writer::{TomlKeyBuilder, TomlStringBuilder, TomlWrite};
 
-use super::{Fields, Number, Result, Value};
+use super::{Fields, Key, Number, Result, Value, output::Writer};
 use crate::cli::OutputFormat;
+use crate::highlight::Class;
 
 pub(super) fn write(
     value: &Value<'_>,
     format: OutputFormat,
     stream: bool,
     pretty: bool,
-    out: &mut dyn io::Write,
+    out: &mut Writer<'_>,
 ) -> io::Result<()> {
     match format {
+        OutputFormat::Json if out.themed() => {
+            use serde_json::ser::{CompactFormatter, PrettyFormatter};
+            if pretty && !stream {
+                json(value, out, &mut PrettyFormatter::default())?;
+            } else {
+                json(value, out, &mut CompactFormatter)?;
+            }
+            out.plain(b"\n")
+        }
         OutputFormat::Json => write_control_escaped(out, |out| {
             if pretty && !stream {
                 serde_json::to_writer_pretty(&mut *out, value)?;
@@ -29,8 +40,62 @@ pub(super) fn write(
             out.write_all(b"\n")
         }),
         OutputFormat::Yaml => yaml::write(value, stream, out),
-        OutputFormat::Toml => write_control_escaped(out, |out| toml(value, out)),
+        OutputFormat::Toml => toml(value, out),
     }
+}
+
+fn json(
+    value: &Value<'_>,
+    out: &mut Writer<'_>,
+    fmt: &mut impl serde_json::ser::Formatter,
+) -> io::Result<()> {
+    let (value, hit) = value.token();
+    match value {
+        Value::Object(fields) => {
+            fmt.begin_object(&mut out.layout_hit(hit))?;
+            for (i, (key, value)) in fields.iter().enumerate() {
+                fmt.begin_object_key(&mut out.layout(), i == 0)?;
+                json_string(out, Class::Key, key.hit, key.as_str())?;
+                fmt.end_object_key(&mut out.layout())?;
+                fmt.begin_object_value(&mut out.layout())?;
+                json(value, out, fmt)?;
+                fmt.end_object_value(&mut out.layout())?;
+            }
+            fmt.end_object(&mut out.layout_hit(hit))
+        }
+        Value::Array(values) => {
+            fmt.begin_array(&mut out.layout_hit(hit))?;
+            for (i, value) in values.iter().enumerate() {
+                fmt.begin_array_value(&mut out.layout(), i == 0)?;
+                json(value, out, fmt)?;
+                fmt.end_array_value(&mut out.layout())?;
+            }
+            fmt.end_array(&mut out.layout_hit(hit))
+        }
+        Value::String(text) => json_string(out, Class::String, hit, text),
+        Value::Date(text) => json_string(out, Class::String, hit, text),
+        Value::Number(number) => match number.json().map_err(io::Error::other)? {
+            Some(text) => {
+                out.select(Some(Class::Number), hit)?;
+                out.write_all(text.as_bytes())
+            }
+            None => json_string(out, Class::String, hit, number.raw()),
+        },
+        Value::Bool(value) => {
+            out.select(Some(Class::Literal), hit)?;
+            out.write_all(if *value { b"true" } else { b"false" })
+        }
+        Value::Null => {
+            out.select(Some(Class::Literal), hit)?;
+            out.write_all(b"null")
+        }
+        Value::Hit(_) => unreachable!("one hit per token"),
+    }
+}
+
+fn json_string(out: &mut Writer<'_>, class: Class, hit: bool, text: &str) -> io::Result<()> {
+    out.select(Some(class), hit)?;
+    write_control_escaped(out, |out| Ok(serde_json::to_writer(out, text)?))
 }
 
 pub(super) fn write_control_escaped(
@@ -104,7 +169,7 @@ impl Serialize for Value<'_> {
             Value::Object(fields) => {
                 let mut map = serializer.serialize_map(Some(fields.len()))?;
                 for (key, value) in fields {
-                    map.serialize_entry(key, value)?;
+                    map.serialize_entry(key.as_str(), value)?;
                 }
                 map.end()
             }
@@ -125,6 +190,7 @@ impl Serialize for Value<'_> {
             },
             Value::Bool(value) => serializer.serialize_bool(*value),
             Value::Null => serializer.serialize_none(),
+            Value::Hit(value) => value.serialize(serializer),
         }
     }
 }
@@ -217,7 +283,7 @@ fn decimal(raw: &str) -> Cow<'_, str> {
 }
 
 pub(super) fn validate(value: &Value<'_>, format: OutputFormat) -> Result<()> {
-    if format == OutputFormat::Toml && !matches!(value, Value::Object(_)) {
+    if format == OutputFormat::Toml && !matches!(value.token().0, Value::Object(_)) {
         return Err("TOML output requires a table at the root ($)".into());
     }
     validate_value(value, format, &mut Vec::new())
@@ -259,12 +325,12 @@ fn validate_value<'a>(
     if path.len() > super::MAX_DEPTH {
         return Err(path_error(path, super::TOO_DEEP));
     }
-    match value {
+    match value.token().0 {
         Value::Object(fields) => {
             let mut names = HashSet::new();
             for (key, value) in fields {
                 path.push(Step::Key(key));
-                if format != OutputFormat::Json && !names.insert(key) {
+                if format != OutputFormat::Json && !names.insert(key.as_str()) {
                     let msg = if format == OutputFormat::Toml {
                         "TOML output"
                     } else {
@@ -302,43 +368,74 @@ fn validate_value<'a>(
     Ok(())
 }
 
-struct TomlOut<'a> {
-    out: &'a mut dyn io::Write,
+struct TomlOut<'w, 'a> {
+    out: &'w mut Writer<'a>,
     error: Option<io::Error>,
+    in_token: bool,
 }
 
-impl fmt::Write for TomlOut<'_> {
+impl TomlOut<'_, '_> {
+    fn token(
+        &mut self,
+        class: Class,
+        hit: bool,
+        write: impl FnOnce(&mut Self) -> fmt::Result,
+    ) -> fmt::Result {
+        self.out.select(Some(class), hit).map_err(|error| {
+            self.error = Some(error);
+            fmt::Error
+        })?;
+        self.in_token = true;
+        let result = write(self);
+        self.in_token = false;
+        result
+    }
+}
+
+impl fmt::Write for TomlOut<'_, '_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        self.out.write_all(text.as_bytes()).map_err(|error| {
+        let result = if self.in_token {
+            write_control_escaped(self.out, |out| out.write_all(text.as_bytes()))
+        } else {
+            self.out.layout().write_all(text.as_bytes())
+        };
+        result.map_err(|error| {
             self.error = Some(error);
             fmt::Error
         })
     }
 }
 
-fn toml(value: &Value<'_>, out: &mut dyn io::Write) -> io::Result<()> {
-    let Value::Object(fields) = value else {
+fn toml(value: &Value<'_>, out: &mut Writer<'_>) -> io::Result<()> {
+    let Value::Object(fields) = value.token().0 else {
         unreachable!("validated root table")
     };
-    let mut writer = TomlOut { out, error: None };
+    let mut writer = TomlOut {
+        out,
+        error: None,
+        in_token: false,
+    };
     table(&mut writer, fields, &mut Vec::new())
         .map_err(|_| writer.error.expect("TOML output write error"))
 }
 
 fn is_section(value: &Value<'_>) -> bool {
-    match value {
+    match value.token().0 {
         Value::Object(_) => true,
         Value::Array(items) => {
-            !items.is_empty() && items.iter().all(|item| matches!(item, Value::Object(_)))
+            !items.is_empty()
+                && items
+                    .iter()
+                    .all(|item| matches!(item.token().0, Value::Object(_)))
         }
         _ => false,
     }
 }
 
 fn table<'a>(
-    out: &mut impl TomlWrite,
+    out: &mut TomlOut<'_, '_>,
     fields: &'a Fields<'_>,
-    path: &mut Vec<&'a str>,
+    path: &mut Vec<&'a Key>,
 ) -> fmt::Result {
     for (key, item) in fields.iter().filter(|(_, item)| !is_section(item)) {
         pair(out, key, item)?;
@@ -346,17 +443,19 @@ fn table<'a>(
     }
     for (key, item) in fields.iter().filter(|(_, item)| is_section(item)) {
         path.push(key);
+        let (item, hit) = item.token();
         match item {
             Value::Object(fields) => {
-                table_header(out, path, false)?;
+                table_header(out, path, false, hit)?;
                 table(out, fields, path)?;
             }
             Value::Array(items) => {
                 for item in items {
+                    let (item, hit) = item.token();
                     let Value::Object(fields) = item else {
                         unreachable!("array of tables")
                     };
-                    table_header(out, path, true)?;
+                    table_header(out, path, true, hit)?;
                     table(out, fields, path)?;
                 }
             }
@@ -367,7 +466,7 @@ fn table<'a>(
     Ok(())
 }
 
-fn table_header(out: &mut impl TomlWrite, path: &[&str], array: bool) -> fmt::Result {
+fn table_header(out: &mut TomlOut<'_, '_>, path: &[&Key], array: bool, hit: bool) -> fmt::Result {
     if array {
         out.open_array_of_tables_header()?;
     } else {
@@ -377,7 +476,7 @@ fn table_header(out: &mut impl TomlWrite, path: &[&str], array: bool) -> fmt::Re
         if i > 0 {
             out.key_sep()?;
         }
-        toml_key(out, key)?;
+        toml_key(out, key, hit && i + 1 == path.len())?;
     }
     if array {
         out.close_array_of_tables_header()?;
@@ -387,26 +486,41 @@ fn table_header(out: &mut impl TomlWrite, path: &[&str], array: bool) -> fmt::Re
     out.newline()
 }
 
-fn toml_key(out: &mut impl TomlWrite, key: &str) -> fmt::Result {
-    if key.is_ascii() {
-        out.key(key)
-    } else {
-        // Literal TOML keys cannot carry escapes. Use a basic string so
-        // a legacy output encoding can preserve every Unicode character.
-        out.key(TomlKeyBuilder::new(key).as_basic())
-    }
+fn toml_key(out: &mut TomlOut<'_, '_>, key: &Key, hit: bool) -> fmt::Result {
+    out.token(Class::Key, key.hit || hit, |out| {
+        if key.is_ascii() {
+            out.key(key.as_str())
+        } else {
+            // Use a basic string to preserve each character in a legacy encoding.
+            out.key(TomlKeyBuilder::new(key).as_basic())
+        }
+    })
 }
 
-fn pair(out: &mut impl TomlWrite, key: &str, value: &Value<'_>) -> fmt::Result {
-    toml_key(out, key)?;
+fn pair(out: &mut TomlOut<'_, '_>, key: &Key, value: &Value<'_>) -> fmt::Result {
+    toml_key(out, key, false)?;
     out.space()?;
     out.keyval_sep()?;
     out.space()?;
     toml_value(out, value)
 }
 
-fn toml_value(out: &mut impl TomlWrite, value: &Value<'_>) -> fmt::Result {
+fn toml_value(out: &mut TomlOut<'_, '_>, value: &Value<'_>) -> fmt::Result {
+    use fmt::Write as _;
+    let (value, hit) = value.token();
     match value {
+        Value::Object(fields) if fields.is_empty() && hit => {
+            out.token(Class::Punctuation, true, |out| {
+                out.open_inline_table()?;
+                out.close_inline_table()
+            })
+        }
+        Value::Array(items) if items.is_empty() && hit => {
+            out.token(Class::Punctuation, true, |out| {
+                out.open_array()?;
+                out.close_array()
+            })
+        }
         Value::Object(fields) => {
             out.open_inline_table()?;
             for (i, (key, value)) in fields.iter().enumerate() {
@@ -432,10 +546,13 @@ fn toml_value(out: &mut impl TomlWrite, value: &Value<'_>) -> fmt::Result {
             }
             out.close_array()
         }
-        Value::String(text) => out.value(TomlStringBuilder::new(text).as_basic()),
-        Value::Date(raw) => out.write_str(raw),
-        Value::Number(number) => out.write_str(number.raw()),
-        Value::Bool(value) => out.value(*value),
+        Value::String(text) => out.token(Class::String, hit, |out| {
+            out.value(TomlStringBuilder::new(text).as_basic())
+        }),
+        Value::Date(raw) => out.token(Class::Time, hit, |out| out.write_str(raw)),
+        Value::Number(number) => out.token(Class::Number, hit, |out| out.write_str(number.raw())),
+        Value::Bool(value) => out.token(Class::Literal, hit, |out| out.value(*value)),
         Value::Null => unreachable!("null was rejected before writing TOML"),
+        Value::Hit(_) => unreachable!("one hit per token"),
     }
 }

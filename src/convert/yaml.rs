@@ -364,7 +364,7 @@ enum Key<'a> {
     /// A scalar key and its tag.
     Scalar(ScalarRef<'a>, Option<&'a [u8]>),
     /// An empty key and its tag.
-    Empty(Option<&'a [u8]>),
+    Empty(Option<&'a [u8]>, usize),
     /// An alias key: its anchored node, and the alias position.
     Alias(Option<usize>, usize),
     /// A collection key, at its position.
@@ -581,7 +581,7 @@ impl<'a> Converter<'a, '_> {
                 }
                 text.into_owned()
             }
-            Key::Empty(tag) => {
+            Key::Empty(tag, _) => {
                 if tag.is_some() {
                     let at = self.at;
                     self.typed(Cow::Borrowed(""), true, tag, at)?;
@@ -653,16 +653,21 @@ impl<'a> Converter<'a, '_> {
         let Some(text) = self.key_text(key) else {
             return;
         };
+        let hit = match key {
+            Key::Scalar(s, _) => self.keep.hit(s.span().start),
+            Key::Empty(_, at) | Key::Alias(_, at) => self.keep.hit(at),
+            Key::None | Key::Collection(_) => false,
+        };
         let frame = self.frames.last_mut().expect("not empty");
         if let Some(v) = rec
             && let Some(Acc::Map(fields)) = frame.rec.as_mut()
         {
-            fields.push((text.clone(), v));
+            fields.push((super::Key::new(text.clone(), false), v));
         }
         if let Some(v) = out
             && let Acc::Map(fields) = frame.out.get_or_insert_with(|| Acc::new(true))
         {
-            fields.push((text, v));
+            fields.push((super::Key::new(text, hit), v));
         }
     }
 
@@ -683,7 +688,7 @@ impl<'a> Converter<'a, '_> {
         }
         let mut copies = Vec::with_capacity(uses);
         for _ in 1..uses {
-            match self.copy(&value, self.frames.len()) {
+            match self.copy(&value, self.frames.len(), false) {
                 Some(c) => copies.push(c),
                 None => return,
             }
@@ -700,7 +705,13 @@ impl<'a> Converter<'a, '_> {
             );
         }
         let rec = if recording { copies.pop() } else { None };
-        let out = if kept { copies.pop() } else { None };
+        let out = if kept {
+            copies
+                .pop()
+                .map(|value| value.marked(self.keep.hit(self.at)))
+        } else {
+            None
+        };
         self.put(role, out, rec);
     }
 
@@ -712,7 +723,7 @@ impl<'a> Converter<'a, '_> {
 
     /// A copy of a recorded value, within the limits of alias expansion.
     /// `depth`: the depth of the place of the copy.
-    fn copy(&mut self, value: &Value<'a>, depth: usize) -> Option<Value<'a>> {
+    fn copy(&mut self, value: &Value<'a>, depth: usize, hit: bool) -> Option<Value<'a>> {
         if depth > MAX_DEPTH {
             let at = self.at;
             self.fail(Some(at), TOO_DEEP);
@@ -729,35 +740,41 @@ impl<'a> Converter<'a, '_> {
         if !self.charge(1, bytes) {
             return None;
         }
-        Some(match value {
-            Value::Object(fields) => {
-                let mut out = Vec::with_capacity(fields.len());
-                for (k, v) in fields {
-                    if !self.charge(0, k.len()) {
-                        return None;
+        Some(
+            match value {
+                Value::Object(fields) => {
+                    let mut out = Vec::with_capacity(fields.len());
+                    for (k, v) in fields {
+                        if !self.charge(0, k.len()) {
+                            return None;
+                        }
+                        let mut key = k.clone();
+                        key.hit = hit;
+                        out.push((key, self.copy(v, depth + 1, hit)?));
                     }
-                    out.push((k.clone(), self.copy(v, depth + 1)?));
+                    return Some(Value::Object(out).marked(hit && fields.is_empty()));
                 }
-                Value::Object(out)
-            }
-            Value::Array(items) => {
-                let mut out = Vec::with_capacity(items.len());
-                for v in items {
-                    out.push(self.copy(v, depth + 1)?);
+                Value::Array(items) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for v in items {
+                        out.push(self.copy(v, depth + 1, hit)?);
+                    }
+                    return Some(Value::Array(out).marked(hit && items.is_empty()));
                 }
-                Value::Array(out)
+                Value::String(s) => Value::String(s.clone()),
+                Value::Number(n) => Value::Number(match n {
+                    Number::Json(t) => Number::Json(t),
+                    Number::Yaml(t) => Number::Yaml(t.clone()),
+                    Number::TomlFloat(t) => Number::TomlFloat(t),
+                    Number::TomlInt(t, r) => Number::TomlInt(t, *r),
+                }),
+                Value::Bool(b) => Value::Bool(*b),
+                Value::Null => Value::Null,
+                Value::Date(d) => Value::Date(d),
+                Value::Hit(_) => unreachable!("recorded nodes have no hits"),
             }
-            Value::String(s) => Value::String(s.clone()),
-            Value::Number(n) => Value::Number(match n {
-                Number::Json(t) => Number::Json(t),
-                Number::Yaml(t) => Number::Yaml(t.clone()),
-                Number::TomlFloat(t) => Number::TomlFloat(t),
-                Number::TomlInt(t, r) => Number::TomlInt(t, *r),
-            }),
-            Value::Bool(b) => Value::Bool(*b),
-            Value::Null => Value::Null,
-            Value::Date(d) => Value::Date(d),
-        })
+            .marked(hit),
+        )
     }
 }
 
@@ -858,7 +875,7 @@ impl<'a> Events<'a> for Converter<'a, '_> {
             && let Some(value) = rec.take()
         {
             if self.recording() {
-                rec = self.copy(&value, self.frames.len());
+                rec = self.copy(&value, self.frames.len(), false);
                 if rec.is_none() {
                     return;
                 }
@@ -927,7 +944,7 @@ impl<'a> Events<'a> for Converter<'a, '_> {
                     let text = Some(Cow::Borrowed(""));
                     self.store.insert(id, Stored { value, text });
                 }
-                self.set_key(Key::Empty(props.tag));
+                self.set_key(Key::Empty(props.tag, at));
             }
             _ => {
                 self.at = at;
@@ -961,13 +978,14 @@ impl<'a> Events<'a> for Converter<'a, '_> {
         };
         self.at = span.start;
         let depth = self.frames.len();
+        // The copy gets the alias hit, not the hits of the anchor.
         let out = if kept {
-            self.copy(&stored.value, depth)
+            self.copy(&stored.value, depth, self.keep.hit(span.start))
         } else {
             None
         };
         let rec = if recording {
-            self.copy(&stored.value, depth)
+            self.copy(&stored.value, depth, false)
         } else {
             None
         };
@@ -1240,7 +1258,7 @@ mod tests {
             Value::Object(fields) => {
                 let f: Vec<String> = fields
                     .iter()
-                    .map(|(k, v)| format!("{k:?}:{}", dump(v)))
+                    .map(|(k, v)| format!("{:?}:{}", k.as_str(), dump(v)))
                     .collect();
                 format!("{{{}}}", f.join(","))
             }
@@ -1254,6 +1272,7 @@ mod tests {
             Value::Bool(b) => b.to_string(),
             Value::Null => "null".into(),
             Value::Date(d) => d.to_string(),
+            Value::Hit(_) => unreachable!("test values have no hits"),
         }
     }
 
@@ -1271,6 +1290,7 @@ mod tests {
     fn convert(input: &[u8], selection: &Selection, invert: bool) -> Result<Vec<String>> {
         let keep = Keep {
             members: &selection.members,
+            hits: &[],
             invert,
         };
         let end = selection.error.as_ref().map_or(input.len(), |e| e.offset);
@@ -1325,6 +1345,7 @@ mod tests {
         let selection = select(input.as_bytes(), &is_match, true);
         let keep = Keep {
             members: &selection.members,
+            hits: &[],
             invert: false,
         };
         let mut stream = prune(input.as_bytes(), keep, false);
@@ -1623,6 +1644,7 @@ mod tests {
             for invert in [false, true] {
                 let keep = Keep {
                     members: &selection.members,
+                    hits: &[],
                     invert,
                 };
                 let end = selection.error.as_ref().map_or(input.len(), |e| e.offset);

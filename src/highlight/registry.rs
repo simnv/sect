@@ -46,15 +46,6 @@ impl Syntax {
             Xml => "xml",
         })
     }
-
-    pub(crate) fn for_output(format: crate::cli::OutputFormat) -> Self {
-        use crate::cli::OutputFormat::*;
-        Self(match format {
-            Json => "json",
-            Yaml => "yaml",
-            Toml => "toml",
-        })
-    }
 }
 
 /// A name and its aliases. The first variant is the family default.
