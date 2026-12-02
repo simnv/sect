@@ -72,7 +72,7 @@ pub struct Sink<W: Write> {
 /// borrowed at the same time.
 struct Output<W: Write> {
     w: W,
-    escape: WriteStyle<W>,
+    escape: Option<WriteStyle<W>>,
     /// Flush after each write of output lines.
     line_buffered: bool,
     headers: bool,
@@ -117,7 +117,7 @@ impl<W: Write> Sink<W> {
             syntax: syntax.map(|explicit| Box::new(State::new(explicit))),
             out: Output {
                 w,
-                escape: color::plain_style,
+                escape: None,
                 line_buffered: opts.line_buffered,
                 headers: opts.headers && count.is_none() && !opts.files_with_matches,
                 count_labels: opts.count_labels,
@@ -651,7 +651,7 @@ impl<W: Write> Sink<W> {
     }
 
     pub(crate) fn with_style_writer(mut self, escape: WriteStyle<W>) -> Self {
-        self.out.escape = escape;
+        self.out.escape = Some(escape);
         self
     }
 

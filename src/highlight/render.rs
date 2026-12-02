@@ -4,7 +4,7 @@ use std::{
 };
 
 use super::{Span, Theme};
-use crate::color::{RESET, StyleWrite, Styled, align_hit, plain_style};
+use crate::color::{RESET, StyleWrite, Styled, align_hit};
 use crate::lines::content;
 
 pub(crate) fn write_style(
@@ -31,7 +31,7 @@ pub fn write_escapes(
     check_spans(line, spans);
     let mut w = Styled {
         inner: w,
-        escape: plain_style,
+        escape: None,
     };
     write_line(&mut w, line, spans, hits.iter().cloned(), theme, false)
 }
@@ -46,15 +46,42 @@ pub(crate) fn write_line(
 ) -> io::Result<()> {
     let end = content(line).len();
     let c = &line[..end];
+    let align = align && !c.is_ascii();
     let range = |r: Range<usize>| if align { align_hit(c, r) } else { r };
+    let mut hits = hits.filter(|hit| !hit.is_empty()).map(range).peekable();
+    let mut runs = Runs {
+        w,
+        line,
+        start: 0,
+        style: None,
+    };
+    if hits.peek().is_none() {
+        let mut at = 0;
+        for span in spans {
+            let r = range(span.range.clone());
+            if end <= r.start {
+                break;
+            }
+            if r.end <= at || r.is_empty() {
+                continue;
+            }
+            if at < r.start {
+                runs.switch(None, at)?;
+            }
+            runs.switch(Some(theme.style(span.class)), at.max(r.start))?;
+            at = r.end.min(end);
+        }
+        if at < end {
+            runs.switch(None, at)?;
+        }
+        return runs.finish(end);
+    }
+
     let mut at = 0;
-    let mut pending = 0;
     let mut tokens = spans
         .iter()
         .map(|span| (range(span.range.clone()), span.class))
         .peekable();
-    let mut hits = hits.filter(|hit| !hit.is_empty()).map(range).peekable();
-    let mut active = None;
     while at < end {
         while tokens
             .peek()
@@ -78,26 +105,46 @@ pub(crate) fn write_line(
                 }
             }
         };
-        if style != active {
-            if pending < at {
-                w.write_all(&line[pending..at])?;
-            }
-            if active.is_some() {
-                w.style(RESET)?;
-            }
-            if let Some(style) = style {
-                w.style(style)?;
-            }
-            active = style;
-            pending = at;
-        }
+        runs.switch(style, at)?;
         at = stop;
     }
-    if pending < end {
-        w.write_all(&line[pending..end])?;
+    runs.finish(end)
+}
+
+struct Runs<'a, W: ?Sized> {
+    w: &'a mut W,
+    line: &'a [u8],
+    start: usize,
+    style: Option<&'a [u8]>,
+}
+
+impl<'a, W: StyleWrite + ?Sized> Runs<'a, W> {
+    #[inline]
+    fn switch(&mut self, style: Option<&'a [u8]>, at: usize) -> io::Result<()> {
+        if style == self.style {
+            return Ok(());
+        }
+        if self.start < at {
+            self.w.write_all(&self.line[self.start..at])?;
+        }
+        if self.style.is_some() {
+            self.w.style(RESET)?;
+        }
+        if let Some(style) = style {
+            self.w.style(style)?;
+        }
+        self.style = style;
+        self.start = at;
+        Ok(())
     }
-    w.style(RESET)?;
-    w.write_all(&line[end..])
+
+    fn finish(self, end: usize) -> io::Result<()> {
+        if self.start < end {
+            self.w.write_all(&self.line[self.start..end])?;
+        }
+        self.w.style(RESET)?;
+        self.w.write_all(&self.line[end..])
+    }
 }
 
 #[inline]

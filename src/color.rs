@@ -23,13 +23,9 @@ pub(crate) trait StyleWrite: Write {
 
 pub(crate) type WriteStyle<W> = fn(&mut W, &[u8]) -> io::Result<()>;
 
-pub(crate) fn plain_style<W: Write + ?Sized>(w: &mut W, escape: &[u8]) -> io::Result<()> {
-    w.write_all(escape)
-}
-
 pub(crate) struct Styled<'a, W: ?Sized> {
     pub(crate) inner: &'a mut W,
-    pub(crate) escape: WriteStyle<W>,
+    pub(crate) escape: Option<WriteStyle<W>>,
 }
 
 impl<W: Write + ?Sized> Write for Styled<'_, W> {
@@ -48,7 +44,10 @@ impl<W: Write + ?Sized> Write for Styled<'_, W> {
 
 impl<W: Write + ?Sized> StyleWrite for Styled<'_, W> {
     fn style(&mut self, escape: &[u8]) -> io::Result<()> {
-        (self.escape)(self.inner, escape)
+        match self.escape {
+            Some(write) => write(self.inner, escape),
+            None => self.inner.write_all(escape),
+        }
     }
 }
 
@@ -189,7 +188,7 @@ pub fn write_header(w: &mut impl Write, label: &[u8], color: bool) -> io::Result
     write_styled_header(
         &mut Styled {
             inner: w,
-            escape: plain_style,
+            escape: None,
         },
         label,
         color,
@@ -227,7 +226,7 @@ pub fn write_highlighted_line(
     write_styled_line(
         &mut Styled {
             inner: w,
-            escape: plain_style,
+            escape: None,
         },
         line,
         matcher,
@@ -247,6 +246,7 @@ pub(crate) fn write_styled_line(
     if skip_blank && is_blank(c) {
         return w.write_all(line);
     }
+    let align = align && !c.is_ascii();
     let mut pos = 0;
     for (start, end) in matcher.find_iter(c) {
         if start == end {
@@ -287,7 +287,7 @@ pub fn write_spans_parts(
     write_styled_parts(
         &mut Styled {
             inner: w,
-            escape: plain_style,
+            escape: None,
         },
         parts,
         spans,
