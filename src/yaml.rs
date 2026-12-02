@@ -570,7 +570,9 @@ impl<'a, E: Events<'a>> Parser<'a, '_, E> {
                     return err(t.start, "a second %TAG directive for one handle");
                 }
                 self.handles.push(handle);
-                self.sel.ev.tag_directive(handle, words.next().unwrap_or_default());
+                self.sel
+                    .ev
+                    .tag_directive(handle, words.next().unwrap_or_default());
             }
             self.take(t);
             t = self.peek()?;
@@ -639,7 +641,9 @@ impl<'a, E: Events<'a>> Parser<'a, '_, E> {
             self.take(t);
             self.scalar(role, t);
             let input = self.input;
-            self.sel.ev.alias(role, &input[t.start + 1..t.end], t.start..t.end);
+            self.sel
+                .ev
+                .alias(role, &input[t.start + 1..t.end], t.start..t.end);
             return Ok(());
         }
         let mut props = Props::default();
@@ -670,7 +674,9 @@ impl<'a, E: Events<'a>> Parser<'a, '_, E> {
                 self.take(t);
                 self.scalar(role, t);
                 let input = self.input;
-                self.sel.ev.scalar(role, props, ScalarRef { input, token: t });
+                self.sel
+                    .ev
+                    .scalar(role, props, ScalarRef { input, token: t });
             }
             Kind::FlowSeqStart => collection(self, false, State::FlowSequenceFirstEntry),
             Kind::FlowMapStart => collection(self, true, State::FlowMappingFirstKey),
@@ -884,7 +890,9 @@ impl<'a, E: Events<'a>> Parser<'a, '_, E> {
             Kind::Key | Kind::Value => {
                 self.sel.open(t.start);
                 let props = Props::default();
-                self.sel.ev.collection_start(Role::Item, true, props, t.start);
+                self.sel
+                    .ev
+                    .collection_start(Role::Item, true, props, t.start);
                 self.sel.open(t.start);
                 if t.kind == Kind::Key {
                     self.take(t);

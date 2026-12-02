@@ -20,7 +20,7 @@ use std::collections::HashMap;
 
 use crate::yaml::{self, Events, Props, Role, ScalarRef, Text};
 
-use super::{Fields, Keep, MAX_DEPTH, Number, Result, TOO_DEEP, Value};
+use super::{Fields, Keep, MAX_DEPTH, Number, TOO_DEEP, Value};
 
 /// The largest number of nodes that the aliases of one document copy.
 const MAX_COPIED_NODES: usize = 1_000_000;
@@ -28,6 +28,7 @@ const MAX_COPIED_NODES: usize = 1_000_000;
 const MAX_COPIED_BYTES: usize = 64 << 20;
 
 const TOO_LARGE: &str = "cannot convert YAML input: the aliases make a document that is too large";
+const OWN_NODE: &str = "cannot convert YAML input: an alias inside its own anchored node";
 const COLLECTION_KEY: &str =
     "cannot convert YAML input: a selected node needs a key that is a collection";
 
@@ -38,19 +39,37 @@ const CORE: &str = "tag:yaml.org,2002:";
 /// output are left out), then the conversion error if there is one.
 pub(super) struct Stream<'a, 's> {
     docs: std::vec::IntoIter<Value<'a>>,
-    error: Option<String>,
+    error: Option<Failure>,
     /// The input has more than one document.
     pub(super) multiple: bool,
     keep: std::marker::PhantomData<Keep<'s>>,
 }
 
 impl<'a> Iterator for Stream<'a, '_> {
-    type Item = Result<Value<'a>>;
+    type Item = std::result::Result<Value<'a>, Failure>;
 
     fn next(&mut self) -> Option<Self::Item> {
         match self.docs.next() {
             Some(doc) => Some(Ok(doc)),
             None => self.error.take().map(Err),
+        }
+    }
+}
+
+/// A conversion error, at a source offset if it has one.
+pub(super) struct Failure {
+    offset: Option<usize>,
+    message: String,
+}
+
+impl From<Failure> for super::Error {
+    fn from(f: Failure) -> Self {
+        match f.offset {
+            Some(offset) => super::Error::Located {
+                offset,
+                message: f.message,
+            },
+            None => super::Error::Message(f.message),
         }
     }
 }
@@ -66,6 +85,7 @@ pub(super) fn prune<'a, 's>(doc: &'a [u8], keep: Keep<'s>, error: bool) -> Strea
         Vec::new()
     };
     let converter = Converter {
+        input: doc,
         keep,
         needed,
         error,
@@ -79,6 +99,7 @@ pub(super) fn prune<'a, 's>(doc: &'a [u8], keep: Keep<'s>, error: bool) -> Strea
         docs: Vec::new(),
         documents: 0,
         copied: (0, 0),
+        copy_at: 0,
         buf: Vec::new(),
         failed: None,
     };
@@ -289,13 +310,19 @@ enum Key<'a> {
     None,
     Scalar(ScalarRef<'a>),
     Empty,
-    Alias(Option<usize>),
-    Collection,
+    /// An alias key: its anchored node, and the alias position.
+    Alias(Option<usize>, usize),
+    /// A collection key, at its position.
+    Collection(usize),
 }
 
 struct Frame<'a> {
     map: bool,
     role: Role,
+    /// The position of the collection.
+    start: usize,
+    /// The position of the collection key that the collection is in.
+    key_start: usize,
     /// The collection is in the output even if no child is.
     keep: bool,
     /// The collection is a key or inside one.
@@ -317,6 +344,7 @@ struct Stored<'a> {
 }
 
 struct Converter<'a, 'k> {
+    input: &'a [u8],
     keep: Keep<'k>,
     needed: Vec<bool>,
     /// The input ends at a syntax error.
@@ -334,15 +362,51 @@ struct Converter<'a, 'k> {
     documents: usize,
     /// The nodes and the bytes that aliases copied in this document.
     copied: (usize, usize),
+    /// The position of the alias that is copied.
+    copy_at: usize,
     buf: Vec<u8>,
-    failed: Option<String>,
+    failed: Option<Failure>,
 }
 
 impl<'a> Converter<'a, '_> {
-    fn fail(&mut self, message: &str) {
+    fn fail(&mut self, offset: Option<usize>, message: &str) {
         if self.failed.is_none() {
-            self.failed = Some(message.to_string());
+            self.failed = Some(Failure {
+                offset,
+                message: message.to_string(),
+            });
         }
+    }
+
+    /// The offset of a part of the input.
+    fn offset(&self, part: &[u8]) -> usize {
+        part.as_ptr() as usize - self.input.as_ptr() as usize
+    }
+
+    /// Fails on a core tag that does not fit its node.
+    fn misfit(&mut self, tag: Option<&[u8]>) {
+        let tag = tag.unwrap_or_default();
+        let message = format!(
+            "cannot convert YAML input: the node does not fit its tag {}",
+            String::from_utf8_lossy(tag)
+        );
+        let at = self.offset(tag);
+        self.fail(Some(at), &message);
+    }
+
+    /// The typed value of a scalar, or a failure if its core tag does not
+    /// fit.
+    fn typed(
+        &mut self,
+        text: Cow<'a, str>,
+        plain: bool,
+        tag: Option<&'a [u8]>,
+    ) -> Option<Value<'a>> {
+        let value = typed(text, plain, self.tag(tag));
+        if value.is_none() {
+            self.misfit(tag);
+        }
+        value
     }
 
     /// Binds an anchor (all of them, so the numbers agree with pass 1).
@@ -398,7 +462,7 @@ impl<'a> Converter<'a, '_> {
     /// Checks the depth of a value that is given to the open collection.
     fn deep(&mut self) -> bool {
         if self.frames.len() >= MAX_DEPTH {
-            self.fail(TOO_DEEP);
+            self.fail(None, TOO_DEEP);
             return true;
         }
         false
@@ -409,21 +473,21 @@ impl<'a> Converter<'a, '_> {
         let text = match key {
             Key::Scalar(s) => self.text(s).into_owned(),
             Key::Empty | Key::None => String::new(),
-            Key::Alias(id) => match id.and_then(|id| self.store.get(&id)) {
+            Key::Alias(id, at) => match id.and_then(|id| self.store.get(&id)) {
                 Some(Stored {
                     text: Some(text), ..
                 }) => text.to_string(),
                 Some(_) => {
-                    self.fail(COLLECTION_KEY);
+                    self.fail(Some(at), COLLECTION_KEY);
                     return None;
                 }
                 None => {
-                    self.fail("cannot convert YAML input: an alias inside its own anchored node");
+                    self.fail(Some(at), OWN_NODE);
                     return None;
                 }
             },
-            Key::Collection => {
-                self.fail(COLLECTION_KEY);
+            Key::Collection(at) => {
+                self.fail(Some(at), COLLECTION_KEY);
                 return None;
             }
         };
@@ -444,7 +508,8 @@ impl<'a> Converter<'a, '_> {
         }
         let frame = self.frames.last_mut().expect("not empty");
         if out.is_some() && frame.in_key {
-            self.fail(COLLECTION_KEY);
+            let at = frame.key_start;
+            self.fail(Some(at), COLLECTION_KEY);
             return;
         }
         if !frame.map {
@@ -526,12 +591,13 @@ impl<'a> Converter<'a, '_> {
     /// `depth`: the depth of the place of the copy.
     fn copy(&mut self, value: &Value<'a>, depth: usize) -> Option<Value<'a>> {
         if depth > MAX_DEPTH {
-            self.fail(TOO_DEEP);
+            self.fail(None, TOO_DEEP);
             return None;
         }
         self.copied.0 += 1;
         if self.copied.0 > MAX_COPIED_NODES || self.copied.1 > MAX_COPIED_BYTES {
-            self.fail(TOO_LARGE);
+            let at = self.copy_at;
+            self.fail(Some(at), TOO_LARGE);
             return None;
         }
         Some(match value {
@@ -608,12 +674,28 @@ impl<'a> Events<'a> for Converter<'a, '_> {
 
     fn collection_start(&mut self, role: Role, map: bool, props: Props<'a>, start: usize) {
         let anchor = self.bind(props);
+        // A core tag must fit the collection; another tag is dropped.
+        if let Some(tag) = self.tag(props.tag)
+            && let Some(core) = tag.strip_prefix(CORE)
+            && (matches!(core, "str" | "null" | "bool" | "int" | "float")
+                || (core == "map" && !map)
+                || (core == "seq" && map))
+        {
+            self.misfit(props.tag);
+        }
         let keep = self.kept(role, start, true);
-        let in_key = role == Role::Key || self.frames.last().is_some_and(|f| f.in_key);
+        let parent = self.frames.last();
+        let in_key = role == Role::Key || parent.is_some_and(|f| f.in_key);
+        let key_start = match parent {
+            Some(f) if f.in_key => f.key_start,
+            _ => start,
+        };
         let rec = (anchor.is_some() || self.recording()).then(|| Acc::new(map));
         self.frames.push(Frame {
             map,
             role,
+            start,
+            key_start,
             keep,
             in_key,
             anchor,
@@ -646,9 +728,9 @@ impl<'a> Events<'a> for Converter<'a, '_> {
         }
         if frame.role == Role::Key {
             if out.is_some() {
-                self.fail(COLLECTION_KEY);
+                self.fail(Some(frame.start), COLLECTION_KEY);
             }
-            self.set_key(Key::Collection);
+            self.set_key(Key::Collection(frame.start));
             return;
         }
         self.put(frame.role, out, rec);
@@ -662,7 +744,9 @@ impl<'a> Events<'a> for Converter<'a, '_> {
         if role == Role::Key {
             if let Some(id) = anchor {
                 let text = self.text(scalar);
-                let value = typed(text.clone(), scalar.plain(), self.tag(props.tag));
+                let Some(value) = self.typed(text.clone(), scalar.plain(), props.tag) else {
+                    return;
+                };
                 self.store.insert(
                     id,
                     Stored {
@@ -679,8 +763,9 @@ impl<'a> Events<'a> for Converter<'a, '_> {
             return;
         }
         let text = self.text(scalar);
-        let value = typed(text.clone(), scalar.plain(), self.tag(props.tag));
-        self.leaf(role, kept, anchor, value, text);
+        if let Some(value) = self.typed(text.clone(), scalar.plain(), props.tag) {
+            self.leaf(role, kept, anchor, value, text);
+        }
     }
 
     fn empty(&mut self, role: Role, props: Props<'a>, at: usize) {
@@ -688,13 +773,13 @@ impl<'a> Events<'a> for Converter<'a, '_> {
             return;
         }
         let anchor = self.bind(props);
-        let value = || typed(Cow::Borrowed(""), true, self.tag(props.tag));
         match role {
             // An empty document has no value.
             Role::Root => {}
             Role::Key => {
-                if let Some(id) = anchor {
-                    let value = value();
+                if let Some(id) = anchor
+                    && let Some(value) = self.typed(Cow::Borrowed(""), true, props.tag)
+                {
                     let text = Some(Cow::Borrowed(""));
                     self.store.insert(id, Stored { value, text });
                 }
@@ -702,8 +787,9 @@ impl<'a> Events<'a> for Converter<'a, '_> {
             }
             _ => {
                 let kept = self.kept(role, at, false);
-                if kept || self.recording() || anchor.is_some() {
-                    let value = value();
+                if (kept || self.recording() || anchor.is_some())
+                    && let Some(value) = self.typed(Cow::Borrowed(""), true, props.tag)
+                {
                     self.leaf(role, kept, anchor, value, Cow::Borrowed(""));
                 }
             }
@@ -716,7 +802,7 @@ impl<'a> Events<'a> for Converter<'a, '_> {
         }
         let id = self.names.get(name).copied();
         if role == Role::Key {
-            self.set_key(Key::Alias(id));
+            self.set_key(Key::Alias(id, span.start));
             return;
         }
         let kept = self.kept(role, span.start, false);
@@ -725,12 +811,21 @@ impl<'a> Events<'a> for Converter<'a, '_> {
             return;
         }
         let Some((id, stored)) = id.and_then(|id| self.store.remove(&id).map(|s| (id, s))) else {
-            self.fail("cannot convert YAML input: an alias inside its own anchored node");
+            self.fail(Some(span.start), OWN_NODE);
             return;
         };
+        self.copy_at = span.start;
         let depth = self.frames.len();
-        let out = if kept { self.copy(&stored.value, depth) } else { None };
-        let rec = if recording { self.copy(&stored.value, depth) } else { None };
+        let out = if kept {
+            self.copy(&stored.value, depth)
+        } else {
+            None
+        };
+        let rec = if recording {
+            self.copy(&stored.value, depth)
+        } else {
+            None
+        };
         self.store.insert(id, stored);
         if self.failed.is_none() {
             self.put(role, out, rec);
@@ -738,22 +833,48 @@ impl<'a> Events<'a> for Converter<'a, '_> {
     }
 }
 
-/// The typed value of a scalar (YAML 1.2 core schema). `tag`: the resolved
-/// tag (`""` for the non-specific tag `!`).
-fn typed<'a>(text: Cow<'a, str>, plain: bool, tag: Option<String>) -> Value<'a> {
-    let resolved = match tag.as_deref().map(|t| t.strip_prefix(CORE)) {
-        Some(Some("str")) => None,
-        Some(Some("null")) => Some(Value::Null),
-        Some(Some("bool")) => core_bool(&text),
-        Some(Some("int")) => core_int(&text),
-        Some(Some("float")) => core_float(&text).or_else(|| core_int(&text)),
-        None if plain => core_null(&text)
+/// The typed value of a scalar (YAML 1.2 core schema), or `None` if its
+/// core tag does not fit the content. `tag`: the resolved tag (`""` for the
+/// non-specific tag `!`). A tag outside the core schema is dropped: the
+/// value is a string.
+fn typed<'a>(text: Cow<'a, str>, plain: bool, tag: Option<String>) -> Option<Value<'a>> {
+    let core = tag.as_deref().and_then(|t| t.strip_prefix(CORE));
+    let resolved = match core {
+        Some("str") => None,
+        Some("null") => return core_null(&text),
+        Some("bool") => return core_bool(&text),
+        Some("int") => return core_int(&text),
+        Some("float") => {
+            return core_float(&text).or_else(|| {
+                // The core float pattern allows digits only: `1` is 1.0.
+                let digits = text.strip_prefix(['-', '+']).unwrap_or(&text);
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                match core_int(&text) {
+                    Some(Value::Number(Number::Yaml(t))) => {
+                        Some(Value::Number(Number::Yaml(Cow::Owned(format!("{t}.0")))))
+                    }
+                    _ => None,
+                }
+            });
+        }
+        Some("map" | "seq") => return None,
+        _ if tag.is_none() && plain => core_null(&text)
             .or_else(|| core_bool(&text))
             .or_else(|| core_int(&text))
             .or_else(|| core_float(&text)),
         _ => None,
     };
-    resolved.unwrap_or(Value::String(text))
+    Some(match resolved {
+        // A number that is written as JSON writes it: borrow the source.
+        Some(Value::Number(Number::Yaml(Cow::Owned(n)))) => match text {
+            Cow::Borrowed(t) if t == n => Value::Number(Number::Yaml(Cow::Borrowed(t))),
+            _ => Value::Number(Number::Yaml(Cow::Owned(n))),
+        },
+        Some(v) => v,
+        None => Value::String(text),
+    })
 }
 
 fn core_null<'a>(text: &str) -> Option<Value<'a>> {
@@ -792,7 +913,6 @@ fn core_int<'a>(text: &str) -> Option<Value<'a>> {
     }
     let body = body.trim_start_matches('0');
     let body = if body.is_empty() { "0" } else { body };
-    let sign = if body == "0" { "" } else { sign };
     Some(Value::Number(Number::Yaml(Cow::Owned(format!(
         "{sign}{body}"
     )))))
@@ -911,9 +1031,9 @@ mod tests {
             Value::String(s) => format!("{s:?}"),
             _ => "?".into(),
         };
-        let plain = |t: &str| text(typed(Cow::Owned(t.into()), true, None));
+        let plain = |t: &str| text(typed(Cow::Owned(t.into()), true, None).unwrap());
         assert_eq!(plain("012"), "12");
-        assert_eq!(plain("-0"), "0");
+        assert_eq!(plain("-0"), "-0");
         assert_eq!(plain("+5"), "5");
         assert_eq!(plain("0x1F"), "31");
         assert_eq!(plain("0o17"), "15");
@@ -932,22 +1052,36 @@ mod tests {
         assert_eq!(plain("0x"), "\"0x\"");
         assert_eq!(plain("."), "\".\"");
         assert_eq!(plain("1e"), "\"1e\"");
-        let tagged =
-            |t: &str, tag: &str| text(typed(Cow::Owned(t.into()), false, Some(format!("{CORE}{tag}"))));
+        let tagged = |t: &str, tag: &str| {
+            typed(Cow::Owned(t.into()), false, Some(format!("{CORE}{tag}")))
+                .map_or("error".to_string(), text)
+        };
         assert_eq!(tagged("12", "int"), "12");
         assert_eq!(tagged("12", "str"), "\"12\"");
-        assert_eq!(tagged("x", "int"), "\"x\"");
-        let quoted = typed(Cow::Borrowed("12"), false, None);
+        assert_eq!(tagged("x", "int"), "error");
+        assert_eq!(tagged("yes", "bool"), "error");
+        assert_eq!(tagged("x", "null"), "error");
+        assert_eq!(tagged("1", "float"), "1.0");
+        assert_eq!(tagged("-2", "float"), "-2.0");
+        assert_eq!(tagged("0x1", "float"), "error");
+        assert_eq!(tagged("x", "seq"), "error");
+        assert_eq!(tagged("x", "timestamp"), "\"x\"");
+        let quoted = typed(Cow::Borrowed("12"), false, None).unwrap();
         assert_eq!(text(quoted), "\"12\"");
     }
 
     use crate::format::{Query, Scope, Selection};
 
+    type Result<T> = std::result::Result<T, String>;
+
     /// A compact text of a value, for the tests.
     fn dump(v: &Value<'_>) -> String {
         match v {
             Value::Object(fields) => {
-                let f: Vec<String> = fields.iter().map(|(k, v)| format!("{k:?}:{}", dump(v))).collect();
+                let f: Vec<String> = fields
+                    .iter()
+                    .map(|(k, v)| format!("{k:?}:{}", dump(v)))
+                    .collect();
                 format!("{{{}}}", f.join(","))
             }
             Value::Array(items) => {
@@ -981,7 +1115,7 @@ mod tests {
         };
         let end = selection.error.as_ref().map_or(input.len(), |e| e.offset);
         prune(&input[..end], keep, selection.error.is_some())
-            .map(|doc| doc.map(|v| dump(&v)))
+            .map(|doc| doc.map(|v| dump(&v)).map_err(|f| f.message))
             .collect()
     }
 
@@ -999,9 +1133,15 @@ mod tests {
     #[test]
     fn review_reproductions() {
         // A NEL is content: the converted value is the text the pattern sees.
-        assert_eq!(ok("v: \"a\u{85}b\"\n", "a\u{85}b"), ["{\"v\":\"a\\u{85}b\"}"]);
+        assert_eq!(
+            ok("v: \"a\u{85}b\"\n", "a\u{85}b"),
+            ["{\"v\":\"a\\u{85}b\"}"]
+        );
         // An anchor is bound at its node: the inner `&x` is the latest one.
-        assert_eq!(ok("a: &x [ &x inner ]\nb: *x\n", "b"), ["{\"b\":\"inner\"}"]);
+        assert_eq!(
+            ok("a: &x [ &x inner ]\nb: *x\n", "b"),
+            ["{\"b\":\"inner\"}"]
+        );
         assert_eq!(ok("a: &x [1, 2]\nb: *x\n", "b"), ["{\"b\":[1,2]}"]);
         // A selection inside a complex key needs that key: a clear error.
         let e = run("? [a, b]\n: val\n", "a").unwrap_err();
@@ -1032,7 +1172,10 @@ mod tests {
         assert!(e.contains("own anchored node"), "{e}");
         // Core schema and tags, %TAG, the non-specific tag.
         assert_eq!(
-            ok("t: [!!str 12, !!int \"7\", ! 12, 0x1F, ~, !!str , !!float 1]\n", "t"),
+            ok(
+                "t: [!!str 12, !!int \"7\", ! 12, 0x1F, ~, !!str , !!float 1]\n",
+                "t"
+            ),
             ["{\"t\":[\"12\",7,\"12\",31,null,\"\",1.0]}"]
         );
         assert_eq!(
@@ -1088,7 +1231,11 @@ mod tests {
             };
             let words: Vec<&str> = head.split(' ').collect();
             let len: usize = words[2].parse().unwrap();
-            cases.push((words[0].to_string(), words[1] == "error", rest[..len].as_bytes().to_vec()));
+            cases.push((
+                words[0].to_string(),
+                words[1] == "error",
+                rest.as_bytes()[..len].to_vec(),
+            ));
             rest = &rest[len + 1..];
         }
         cases
@@ -1125,7 +1272,9 @@ mod tests {
                 };
                 let end = selection.error.as_ref().map_or(input.len(), |e| e.offset);
                 let docs: Result<Vec<Value<'_>>> =
-                    prune(&input[..end], keep, selection.error.is_some()).collect();
+                    prune(&input[..end], keep, selection.error.is_some())
+                        .map(|doc| doc.map_err(|f| f.message))
+                        .collect();
                 match docs {
                     Err(e) if invalid || e == COLLECTION_KEY => {}
                     Err(e) => errors.push(format!("{id}: {e}")),
@@ -1136,7 +1285,8 @@ mod tests {
                         for text in seen {
                             let exact = |b: &[u8]| b == text.as_bytes();
                             if select(&input, &exact, true).hits.is_empty() {
-                                errors.push(format!("{id}: {text:?} is not a text the pattern sees"));
+                                errors
+                                    .push(format!("{id}: {text:?} is not a text the pattern sees"));
                             }
                         }
                     }
@@ -1178,7 +1328,7 @@ mod tests {
                     _ => {}
                 }
             }
-            let pattern = |b: &[u8]| b.len() % 2 == 0;
+            let pattern = |b: &[u8]| b.len().is_multiple_of(2);
             let selection = select(&input, &pattern, true);
             for invert in [false, true] {
                 let _ = convert(&input, &selection, invert);

@@ -288,6 +288,9 @@ pub(crate) fn block(
 
     let mut end = header_end;
     let mut leading_break = false;
+    // The last content line ends with a line break (not at the end of the
+    // input): only then is there a final line break to keep.
+    let mut last_break = true;
     let mut leading_blank = false;
     while c.col() == width && !is_breakz(c.peek()) {
         if width == 0 && c.is_document_indicator() {
@@ -313,6 +316,7 @@ pub(crate) fn block(
         end = to;
         leading_break = true;
         if !is_break(c.peek()) {
+            last_break = false;
             break;
         }
         c.skip_break();
@@ -321,7 +325,7 @@ pub(crate) fn block(
             trailing_breaks += 1;
         }
     }
-    if chomp != Chomp::Strip && leading_break {
+    if chomp != Chomp::Strip && leading_break && last_break {
         newlines(&mut out, 1);
     }
     if chomp == Chomp::Keep {
@@ -455,6 +459,10 @@ mod tests {
     #[test]
     fn block_scalars() {
         assert_eq!(blk("|\n a\n b\n\n"), ("a\nb\n".into(), 7));
+        // No line break after the last line: no final line feed.
+        assert_eq!(blk("|\n a\n b"), ("a\nb".into(), 7));
+        assert_eq!(blk("|+\n a"), ("a".into(), 5));
+        assert_eq!(blk(">\n a\n b"), ("a b".into(), 7));
         assert_eq!(blk("|-\n a\n b\n"), ("a\nb".into(), 8));
         assert_eq!(blk("|+\n a\n\n"), ("a\n\n".into(), 5));
         assert_eq!(blk(">\n a\n b\n\n c\n"), ("a b\nc\n".into(), 11));
