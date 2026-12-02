@@ -378,8 +378,10 @@ impl Vrp {
                 push(spans, at, end, Class::String);
                 break;
             }
-            let (word, end) = word(line, at);
+            let mut field = None;
             if pending != Pending::None {
+                let (word, end) = word(line, at);
+                field = Some((word, end));
                 let mode = self.secret_mode(word, previous);
                 let last = end + indent(&line[end..]) == line.len();
                 if !mode && (pending == Pending::Mode || last) {
@@ -404,6 +406,7 @@ impl Vrp {
                 // Do not search this line again for a closing quote.
                 no_close = true;
             }
+            let (word, end) = field.unwrap_or_else(|| word(line, at));
             if first {
                 first = false;
                 if !self.interface(word)
@@ -625,7 +628,14 @@ fn word(line: &[u8], at: usize) -> (&[u8], usize) {
         .iter()
         .take_while(|&&b| !matches!(b, b' ' | b'\t'))
         .count();
+    #[cfg(test)]
+    WORD_VISITS.with(|visits| visits.set(visits.get() + len));
     (&line[start..start + len], start + len)
+}
+
+#[cfg(test)]
+thread_local! {
+    static WORD_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn indent(bytes: &[u8]) -> usize {
@@ -655,7 +665,22 @@ fn eq(word: &[u8], name: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::FAMILY;
+    use super::{Class, FAMILY, Syntax, WORD_VISITS};
+
+    #[test]
+    fn adjacent_quotes_have_linear_word_visits() {
+        for syntax in ["vrp", "comware"] {
+            let mut scanner = Syntax::parse(syntax).unwrap().highlighter();
+            let mut line = b"foo ".to_vec();
+            line.extend(b"\"a\"".repeat(4_096));
+            let mut spans = Vec::new();
+            WORD_VISITS.with(|visits| visits.set(0));
+            scanner.line(&line, &mut spans);
+            assert_eq!(spans.iter().filter(|s| s.class == Class::String).count(), 4_096);
+            let visits = WORD_VISITS.with(std::cell::Cell::get);
+            assert!(visits <= 2 * line.len(), "{syntax}: {visits} word bytes");
+        }
+    }
 
     /// The score of this family alone, with the rules of `registry::score`.
     fn total(sample: &str) -> u16 {
