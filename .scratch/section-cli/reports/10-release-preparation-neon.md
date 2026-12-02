@@ -151,19 +151,23 @@ Audited `target/release/sect --help` and `src/cli.rs` against spec section 3:
 - `cargo package --list` and `cargo package` (tested with `publish = true` temporarily, then reverted to `publish = false`): packaged 42 files (138.0 KiB compressed) containing only `Cargo.toml`, `Cargo.lock`, `LICENSE-MIT`, `LICENSE-APACHE`, `README.md`, `CHANGELOG.md`, and `src/**`; verification build succeeded.
 - `dist generate --check` and `dist plan`: passed. Note: `cargo-dist` emits a soft warning about missing `package.homepage` for Homebrew, while Rust 1.100 emits a manifest warning if `homepage == repository`; `homepage` was omitted so Cargo builds stay warning-free.
 
+## Regenerating the release workflow
+
+`allow-dirty = ["ci"]` tells dist to leave the hand-edited `.github/workflows/release.yml` alone. To refresh it, make a disposable Git checkout with the intended dist configuration changes. Remove that setting only in the disposable checkout and run `dist generate --mode ci` there. Review the generated diff and carry the needed changes back into the checked-in workflow. Keep the read-only default and planning jobs, the write grants on `host` and `announce`, the first-step tag validator, and quoted tag variables passed through `env`. Keep release creation in `host`, not `plan`. Re-run `dist generate --check`, `dist plan`, `actionlint`, and a YAML parse before committing. The dist check does not inspect the hand-edited workflow.
+
 ## Steps for the user to publish
 
 1. **Create the GitHub repository**:
    - Create `https://github.com/<OWNER>/sect` (public).
    - Replace `OWNER` with your GitHub username or organization in `Cargo.toml`, `README.md`, `dist-workspace.toml`, and `packaging/scoop/sect.json`.
-   - Run `dist generate` so `.github/workflows/release.yml` picks up the real tap repository name, then commit.
+   - Update the tap repository in `.github/workflows/release.yml` as well. If regenerating instead, follow the procedure above so the permission and tag guards are preserved.
    - Add the remote (`git remote add origin git@github.com:<OWNER>/sect.git`) and push `main`.
 2. **Create the Homebrew tap repository**:
    - Create an empty public GitHub repository named `https://github.com/<OWNER>/homebrew-tap` initialized with a default branch (for example `main` with a `README.md`).
 3. **Configure repository secrets on `<OWNER>/sect`**:
    - Create a fine-grained Personal Access Token (PAT) with `Contents: Read and write` permission on `<OWNER>/homebrew-tap`.
    - Add it as repository secret `HOMEBREW_TAP_TOKEN` in `<OWNER>/sect` (`Settings -> Secrets and variables -> Actions`).
-   - `GITHUB_TOKEN` is provided automatically by GitHub Actions; verify workflow permissions allow creating releases (`release.yml` requests `contents: write`).
+   - `GITHUB_TOKEN` is provided automatically by GitHub Actions. The release workflow grants `contents: write` to `host` and `announce`. Planning and building use `contents: read`.
 4. **Cut the first GitHub release**:
    - Update `CHANGELOG.md` from `0.1.0 (unreleased)` to `0.1.0 (YYYY-MM-DD)` and commit on `main`.
    - Tag and push: `git tag v0.1.0 && git push origin v0.1.0`.
