@@ -32,6 +32,7 @@ ap.add_argument("dir")
 ap.add_argument("--sect", default="target/release/sect")
 ap.add_argument("--runs", type=int, default=5)
 ap.add_argument("--only", default="", help="run only the rows whose label holds this text")
+ap.add_argument("--format", default="", help="run only the rows of this format (JSON, TOML, ...)")
 args = ap.parse_args()
 SECT = os.path.abspath(args.sect)
 
@@ -55,7 +56,9 @@ def measure(cmd, size):
 
 ROWS = []
 for fmt, name in [("JSON", "records.json"), ("JSON Lines", "records.jsonl"),
-                  ("TOML", "records.toml"), ("XML", "records.xml")]:
+                  ("TOML", "records.toml"), ("XML", "records.xml"), ("YAML", "records.yaml")]:
+    if args.format and args.format != fmt:
+        continue
     f = path(name)
     ROWS += [
         (fmt, "sect, full engine", [SECT, ".*needle.*", f]),
@@ -74,8 +77,8 @@ for fmt, name in [("JSON", "records.json"), ("JSON Lines", "records.jsonl"),
             (fmt, "jq empty (parse only)", ["jq", "empty", f]),
             (fmt, "jq select", ["jq", "-c", 'select(.note | test("needle"))', f]),
         ]
-    if fmt in ("TOML", "XML") and shutil.which("yq"):
-        flag = "toml" if fmt == "TOML" else "xml"
+    if fmt in ("TOML", "XML", "YAML") and shutil.which("yq"):
+        flag = {"TOML": "toml", "XML": "xml", "YAML": "yaml"}[fmt]
         ROWS.append((fmt, "yq", ["yq", "-p", flag, "..", f]))
     if fmt == "XML" and shutil.which("xq"):
         ROWS.append((fmt, "xq", ["xq", ".", f]))

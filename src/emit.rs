@@ -5,15 +5,16 @@
 //!
 //! - **Line expansion.** If only spaces or tabs are before a member on its
 //!   first line, and after its last byte the line holds only spaces, tabs,
-//!   a separator `,` (JSON, TOML) and a `#` comment (TOML), the member
+//!   a separator `,` (JSON, TOML, YAML flow) and a `#` comment (TOML,
+//!   YAML), the member
 //!   prints as its complete source lines. If not, it prints as its bytes
 //!   and LF; a member with more than one line gets blanks up to the column
 //!   of its start before its first line (spec 7).
 //! - **`-v`.** The input without the members. A member that fills complete
 //!   lines goes with its lines; in JSON, if it was the last member of its
 //!   container, the `,` that is then left before it goes too. A member
-//!   inside a line goes with one adjacent `,` (JSON, TOML: the one after
-//!   it, else the one before it), so that the document stays valid where
+//!   inside a line goes with one adjacent `,` (JSON, TOML, YAML: the one
+//!   after it, else the one before it), so that the document stays valid where
 //!   possible. In XML no character data goes with a member.
 //! - **`-n`.** The input line number of each output line, `N:` for a line
 //!   that holds a hit, `N-` for the others (and for all lines of `-v`).
@@ -40,7 +41,8 @@ fn is_blank(b: u8) -> bool {
 /// The punctuation rules of a format.
 #[derive(Clone, Copy, Debug)]
 pub struct Syntax {
-    /// `,` separates members (JSON, TOML arrays and inline tables).
+    /// `,` separates members (JSON, TOML arrays and inline tables, YAML
+    /// flow collections).
     pub comma: bool,
     /// A `#` comment can follow a member on its line (TOML, YAML).
     pub comments: bool,

@@ -594,7 +594,7 @@ fn usage_errors_exit_2() {
         &["-g", "[unclosed", "p"],
         &["--encoding", "invalid-charset", "p"],
         &["-o", "json", "p"],
-        &["-f", "yaml", "p"],
+        &["-f", "yaml", "--until", "x", "p"],
         &["-f", "json", "--begin", "x", "p"],
         &["-k", "-V", "p"],
         &["-f", "nope", "p"],
@@ -611,7 +611,7 @@ fn usage_errors_exit_2() {
         );
     }
     assert!(stderr(&sect(&["-o", "json", "p"], b"")).contains("requires structured input"));
-    assert!(stderr(&sect(&["-f", "yaml", "p"], b"")).contains("not supported yet"));
+    assert!(stderr(&sect(&["-f", "yaml", "--until", "x", "p"], b"")).contains("structured format"));
 }
 
 #[test]

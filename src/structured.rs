@@ -6,7 +6,8 @@
 //! caller with the sniffed bytes in front of the rest, so nothing is lost
 //! (stdin included). A structured input is read here:
 //!
-//! - JSON, TOML, XML: the whole document is read (a plain read to the end),
+//! - JSON, YAML, TOML, XML: the whole document (for YAML the whole stream
+//!   of documents) is read (a plain read to the end),
 //!   converted to UTF-8 if its byte-order mark, `--encoding` or (XML) the
 //!   `encoding` of its declaration names another encoding, given to the
 //!   engine, and the [`Emitter`] writes the members through the sink.
@@ -123,6 +124,7 @@ impl<'c> Structured<'c> {
             Format::Text | Format::Auto => None,
             Format::Json => Some(Kind::Json),
             Format::Jsonl => Some(Kind::Jsonl),
+            Format::Yaml => Some(Kind::Yaml),
             Format::Toml => Some(Kind::Toml),
             Format::Xml => Some(Kind::Xml),
         };
@@ -173,7 +175,6 @@ impl<'c> Structured<'c> {
             Mode::Text => (None, Origin::Option),
             Mode::Fixed(kind) => (Some(kind), Origin::Option),
             Mode::Auto => match path.and_then(detect::by_extension) {
-                Some(Kind::Yaml) => (None, Origin::Extension),
                 Some(kind) => (Some(kind), Origin::Extension),
                 None => match self.sniff(&mut source, prefix) {
                     Ok(kind) => (kind, Origin::Sniff),
@@ -246,7 +247,7 @@ impl<'c> Structured<'c> {
                     }
                 };
                 match detect::sniff(window, source.eof, full) {
-                    Sniff::Text | Sniff::Format(Kind::Yaml) => return Ok(None),
+                    Sniff::Text => return Ok(None),
                     Sniff::Format(kind) => return Ok(Some(kind)),
                     Sniff::More if source.eof || full => return Ok(None),
                     Sniff::More => {}
@@ -341,10 +342,19 @@ impl<'c> Structured<'c> {
         }
         let converting = self.converting();
         let strict = self.cfg.strict || (converting && self.cfg.invert);
-        let selection = self.select(kind, text, strict);
+        let mut selection = self.select(kind, text, strict);
         let result = if origin == Origin::Sniff && selection.error.is_some() {
             None
         } else {
+            // -l stops at the first selection: without --strict, an error
+            // after it is not reported (the members end before the error).
+            if self.cfg.files_with_matches
+                && !self.cfg.strict
+                && !self.cfg.invert
+                && !selection.members.is_empty()
+            {
+                selection.error = None;
+            }
             select_output(sink.writer_mut(), info);
             let written = if converting {
                 self.output_converted(kind, text, &selection, label, 1, sink)
@@ -411,7 +421,7 @@ impl<'c> Structured<'c> {
             Kind::Json | Kind::Jsonl => crate::json::select(doc, &query),
             Kind::Toml => crate::toml::select(doc, &query),
             Kind::Xml => crate::xml::select(doc, &query),
-            Kind::Yaml => unreachable!("YAML has no engine yet"),
+            Kind::Yaml => crate::yaml::select(doc, &query),
         }
     }
 

@@ -69,23 +69,24 @@ impl Serialize for Value<'_> {
 }
 
 impl<'a> Number<'a> {
-    fn raw(&self) -> &'a str {
-        match *self {
+    fn raw(&self) -> &str {
+        match self {
             Self::Json(raw) | Self::TomlInt(raw, _) | Self::TomlFloat(raw) => raw,
+            Self::Yaml(text) => text,
         }
     }
 
     fn json(&self) -> Result<Option<Cow<'a, str>>> {
-        let raw = self.raw();
         let converted = match *self {
-            Self::Json(_) => Cow::Borrowed(raw),
-            Self::TomlInt(_, IntegerRadix::Dec) => decimal(raw),
-            Self::TomlInt(_, radix) => {
+            Self::Json(raw) => Cow::Borrowed(raw),
+            Self::Yaml(ref text) => text.clone(),
+            Self::TomlInt(raw, IntegerRadix::Dec) => decimal(raw),
+            Self::TomlInt(raw, radix) => {
                 let value = u64::from_str_radix(&raw[2..].replace('_', ""), radix.value())
                     .map_err(|_| "TOML integer exceeds 64 bits".to_owned())?;
                 Cow::Owned(value.to_string())
             }
-            Self::TomlFloat(_) => match raw {
+            Self::TomlFloat(raw) => match raw {
                 "nan" | "+nan" | "-nan" | "inf" | "+inf" | "-inf" => return Ok(None),
                 _ => decimal(raw),
             },
@@ -113,7 +114,9 @@ impl<'a> Number<'a> {
     fn validate_toml(&self) -> Result<()> {
         let raw = self.raw();
         let fits = match *self {
-            Self::Json(_) if !raw.contains(['.', 'e', 'E']) => raw.parse::<i64>().is_ok(),
+            Self::Json(_) | Self::Yaml(_) if !raw.contains(['.', 'e', 'E']) => {
+                raw.parse::<i64>().is_ok()
+            }
             Self::TomlInt(_, IntegerRadix::Dec) => raw.replace('_', "").parse::<i64>().is_ok(),
             Self::TomlInt(_, radix) => {
                 i64::from_str_radix(&raw[2..].replace('_', ""), radix.value()).is_ok()

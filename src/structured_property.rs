@@ -232,6 +232,91 @@ fn xml_doc(rng: &mut Rng) -> String {
     out
 }
 
+fn yaml_scalar(rng: &mut Rng, indent: usize) -> String {
+    const SCALARS: &[&str] = &[
+        "name",
+        "port 80",
+        "a b",
+        "é",
+        "1",
+        "true",
+        "~",
+        "'it''s'",
+        "\"na\\u006de\"",
+        "\"\\x41 b\"",
+        "\"line\\nbreak\"",
+        "[a, port]",
+        "{name: 1, b: x}",
+        "*a",
+        "!!str 80",
+        "",
+    ];
+    let pad = " ".repeat(indent + 2);
+    match rng.below(10) {
+        0 => format!("|\n{pad}name\n{pad}  port\n"),
+        1 => format!(">-\n{pad}a\n{pad}b\n"),
+        2 => format!("a\n{pad}b\n"),
+        3 => format!("\"x\n{pad}name\"\n"),
+        _ => format!("{}\n", rng.pick(SCALARS)),
+    }
+}
+
+fn yaml_block(rng: &mut Rng, indent: usize, depth: usize, out: &mut String) {
+    const KEYS: &[&str] = &[
+        "name",
+        "port",
+        "a",
+        "b",
+        "\"na\\u006de\"",
+        "'x y'",
+        "é",
+        "id",
+        "<<",
+    ];
+    let pad = " ".repeat(indent);
+    // The top level is a mapping (it follows the `base` key).
+    let sequence = depth > 0 && rng.chance(30);
+    for _ in 0..rng.below(4) + 1 {
+        if rng.chance(10) {
+            out.push_str(&format!("{pad}# a comment\n"));
+        }
+        if sequence {
+            out.push_str(&pad);
+            out.push('-');
+        } else {
+            out.push_str(&pad);
+            out.push_str(rng.pick(KEYS));
+            out.push(':');
+        }
+        if depth < 3 && rng.chance(35) {
+            if rng.chance(30) {
+                out.push_str(" &a");
+            }
+            out.push('\n');
+            yaml_block(rng, indent + 2, depth + 1, out);
+        } else {
+            out.push(' ');
+            out.push_str(&yaml_scalar(rng, indent));
+        }
+    }
+}
+
+fn yaml_doc(rng: &mut Rng) -> String {
+    let mut out = String::new();
+    for i in 0..rng.below(3) + 1 {
+        if i > 0 || rng.chance(30) {
+            out.push_str("---\n");
+        }
+        // The anchor first, so that most aliases are valid.
+        out.push_str("base: &a {name: 1}\n");
+        yaml_block(rng, 0, 0, &mut out);
+    }
+    if rng.chance(20) {
+        out = out.replace('\n', "\r\n");
+    }
+    out
+}
+
 fn damage(rng: &mut Rng, doc: &mut Vec<u8>) {
     if doc.is_empty() {
         return;
@@ -240,9 +325,11 @@ fn damage(rng: &mut Rng, doc: &mut Vec<u8>) {
         0 => doc.truncate(rng.below(doc.len())),
         1 => {
             let at = rng.below(doc.len());
-            doc[at] = *[b'{', b'"', b'\\', b',', b'<', b'&', b']', b'=', 0xff, b'\n']
-                .get(rng.below(10))
-                .unwrap();
+            doc[at] = *[
+                b'{', b'"', b'\\', b',', b'<', b'&', b']', b'=', 0xff, b'\n', b':', b'-', b'\t',
+            ]
+            .get(rng.below(13))
+            .unwrap();
         }
         _ => {
             let at = rng.below(doc.len());
@@ -346,12 +433,13 @@ fn prefilter_and_strict_keep_the_results() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let mut checked = [0usize; 4];
     let mut skipped_errors = 0;
-    for round in 0..6000 {
-        let kind = [Kind::Json, Kind::Jsonl, Kind::Toml, Kind::Xml][round % 4];
+    for round in 0..7500 {
+        let kind = [Kind::Json, Kind::Jsonl, Kind::Toml, Kind::Xml, Kind::Yaml][round % 5];
         let mut doc = match kind {
             Kind::Json => json_doc(&mut rng),
             Kind::Jsonl => jsonl_doc(&mut rng),
             Kind::Toml => toml_doc(&mut rng),
+            Kind::Yaml => yaml_doc(&mut rng),
             _ => xml_doc(&mut rng),
         }
         .into_bytes();
@@ -375,6 +463,7 @@ fn prefilter_and_strict_keep_the_results() {
                 Kind::Json => Format::Json,
                 Kind::Jsonl => Format::Jsonl,
                 Kind::Toml => Format::Toml,
+                Kind::Yaml => Format::Yaml,
                 _ => Format::Xml,
             },
             select: match rng.below(5) {
@@ -499,6 +588,97 @@ fn toml_spelling(rng: &mut Rng, c: char) -> String {
     }
 }
 
+/// A space that YAML folding can write as a line break: one space between
+/// two characters that are not spaces.
+fn foldable(chars: &[char], i: usize) -> bool {
+    chars[i] == ' ' && i > 0 && i + 1 < chars.len() && chars[i - 1] != ' ' && chars[i + 1] != ' '
+}
+
+/// A double-quoted or single-quoted YAML scalar for `text`, with random
+/// escapes and folded spaces (continuation lines indented by two spaces).
+fn yaml_quoted(rng: &mut Rng, text: &str, fold: bool, escapes: bool) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    if !escapes || rng.chance(50) {
+        out.push('\'');
+        for (i, &c) in chars.iter().enumerate() {
+            match c {
+                '\'' => out.push_str("''"),
+                ' ' if fold && foldable(&chars, i) && rng.chance(30) => out.push_str("\n  "),
+                c => out.push(c),
+            }
+        }
+        out.push('\'');
+        return out;
+    }
+    out.push('"');
+    for (i, &c) in chars.iter().enumerate() {
+        let code = u32::from(c);
+        let must = matches!(c, '"' | '\\');
+        match rng.below(6) {
+            0 if !must => out.push(c),
+            1 if fold && c == ' ' && foldable(&chars, i) => out.push_str("\n  "),
+            1 if matches!(c, '"' | '\\' | '/' | ' ') => {
+                out.push('\\');
+                out.push(c);
+            }
+            2 if code <= 0xff => out.push_str(&format!("\\x{}", hex(rng, code, 2))),
+            3 if code <= 0xffff => out.push_str(&format!("\\u{}", hex(rng, code, 4))),
+            4 => out.push_str(&format!("\\U{}", hex(rng, code, 8))),
+            _ if !must => out.push(c),
+            _ => out.push_str(&format!("\\u{}", hex(rng, code, 4))),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A YAML scalar for `text`: quoted, plain, or (for a value) a literal or
+/// folded block scalar.
+fn yaml_spelled(rng: &mut Rng, text: &str, key: bool, escapes: bool) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let plain_ok = chars.first().is_some_and(|c| c.is_alphanumeric())
+        && chars.last().is_some_and(|&c| c != ' ')
+        && !chars
+            .iter()
+            .any(|c| matches!(c, '"' | '\'' | '&' | '<' | '>'))
+        && !chars.windows(2).any(|w| w == [' ', ' '])
+        && !matches!(text, "true" | "1" | "x");
+    match rng.below(4) {
+        0 if plain_ok => {
+            let mut out = String::new();
+            for (i, &c) in chars.iter().enumerate() {
+                if !key && c == ' ' && foldable(&chars, i) && rng.chance(30) {
+                    out.push_str("\n  ");
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        }
+        1 if !key => {
+            // A block scalar with an indentation indicator (so leading
+            // spaces stay) and no final line break.
+            if rng.chance(50) {
+                format!("|2-\n  {text}\n")
+                    .trim_end_matches('\n')
+                    .to_string()
+            } else {
+                let mut out = String::from(">2-\n  ");
+                for (i, &c) in chars.iter().enumerate() {
+                    if c == ' ' && foldable(&chars, i) && rng.chance(50) {
+                        out.push_str("\n  ");
+                    } else {
+                        out.push(c);
+                    }
+                }
+                out
+            }
+        }
+        _ => yaml_quoted(rng, text, !key, escapes),
+    }
+}
+
 fn spelled(rng: &mut Rng, text: &str, spell: &mut dyn FnMut(&mut Rng, char) -> String) -> String {
     text.chars().map(|c| spell(rng, c)).collect()
 }
@@ -510,16 +690,44 @@ fn spelled(rng: &mut Rng, text: &str, spell: &mut dyn FnMut(&mut Rng, char) -> S
 #[test]
 fn prefilter_matches_the_engine_on_spellings() {
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
-    for round in 0..6000 {
+    for round in 0..7500 {
+        let kind = [Kind::Json, Kind::Jsonl, Kind::Toml, Kind::Xml, Kind::Yaml][round % 5];
+        // Half of the YAML documents have no backslash, so that only the
+        // white-space and quote rule of the prefilter can prove a match.
+        let escapes = kind != Kind::Yaml || rng.chance(50);
+        let chars: &[char] = if escapes { CHARS } else { &CHARS[..12] };
         let texts: Vec<String> = (0..4)
             .map(|_| {
                 (0..rng.below(5) + 1)
-                    .map(|_| CHARS[rng.below(CHARS.len())])
+                    .map(|_| {
+                        // More spaces: folding needs them.
+                        if !escapes && rng.chance(25) {
+                            ' '
+                        } else {
+                            chars[rng.below(chars.len())]
+                        }
+                    })
                     .collect()
             })
             .collect();
-        let kind = [Kind::Json, Kind::Jsonl, Kind::Toml, Kind::Xml][round % 4];
         let doc = match kind {
+            Kind::Yaml => {
+                let mut d = String::new();
+                for (i, t) in texts.iter().enumerate() {
+                    let key = yaml_spelled(&mut rng, t, true, escapes);
+                    let value = yaml_spelled(&mut rng, &texts[(i + 1) % 4], false, escapes);
+                    if rng.chance(25) {
+                        let item = yaml_quoted(&mut rng, &texts[(i + 2) % 4], true, escapes);
+                        d.push_str(&format!("{key}: [{item}]\n"));
+                    } else {
+                        d.push_str(&format!("{key}: {value}\n"));
+                    }
+                }
+                if rng.chance(20) {
+                    d = d.replace('\n', "\r\n");
+                }
+                d
+            }
             Kind::Json => {
                 let mut d = String::from("{");
                 for (i, t) in texts.iter().enumerate() {
@@ -595,6 +803,7 @@ fn prefilter_matches_the_engine_on_spellings() {
                 Kind::Json => Format::Json,
                 Kind::Jsonl => Format::Jsonl,
                 Kind::Toml => Format::Toml,
+                Kind::Yaml => Format::Yaml,
                 _ => Format::Xml,
             },
             ..Config::default()

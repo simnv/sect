@@ -1,0 +1,238 @@
+YAML output rules (spec 7, YAML rules; issue 09 plug-in): block scalars, comments, multi-line scalars, empty values, aliases, -v, parse errors.
+=== a literal block scalar has no trailing blank lines
+--- args
+-f
+yaml
+-k
+^a$
+--- input
+a: |
+  line one
+  line two
+
+
+b: >-
+  folded
+  text
+c: plain
+  continued
+--- expected
+a: |
+  line one
+  line two
+=== a folded block scalar is tested as folded text
+--- args
+-f
+yaml
+folded text
+--- input
+a: |
+  line one
+  line two
+
+
+b: >-
+  folded
+  text
+c: plain
+  continued
+--- expected
+b: >-
+  folded
+  text
+=== a multi-line plain scalar is tested folded
+--- args
+-f
+yaml
+plain continued
+--- input
+a: |
+  line one
+  line two
+
+
+b: >-
+  folded
+  text
+c: plain
+  continued
+--- expected
+c: plain
+  continued
+=== a literal block scalar is tested with LF
+--- args
+-f
+yaml
+one\nline
+--- input
+a: |
+  line one
+  line two
+
+
+b: >-
+  folded
+  text
+c: plain
+  continued
+--- expected
+a: |
+  line one
+  line two
+=== an empty value is the empty string
+--- args
+-f
+yaml
+-V
+^$
+--- input
+a:
+b: 1
+c: ~
+--- expected
+a:
+=== an alias is tested as *name
+--- args
+-f
+yaml
+-V
+^\*base$
+--- input
+base: &base {x: 1}
+use: *base
+--- expected
+use: *base
+=== a merge key is a key
+--- args
+-f
+yaml
+-p
+^<<$
+--- input
+a: &a {x: 1}
+b:
+  <<: *a
+  y: 2
+--- expected
+b:
+  <<: *a
+  y: 2
+=== -o json resolves an alias and keeps the merge key
+--- args
+-f
+yaml
+-o
+json
+-t
+^y$
+--- input
+a: &a {x: 1}
+b:
+  <<: *a
+  y: 2
+--- expected
+{"b":{"<<":{"x":1},"y":2}}
+=== trailing comments deeper than the key belong to it
+--- args
+-f
+yaml
+^a$
+--- input
+a:
+  b: 1
+  # about b
+c: 2
+--- expected
+a:
+  b: 1
+  # about b
+=== a comment run separated by a blank line does not belong
+--- args
+-f
+yaml
+^c$
+--- input
+a: 1
+# old
+
+# about c
+c: 2
+--- expected
+# about c
+c: 2
+=== double-quoted escapes are decoded
+--- args
+-f
+yaml
+-V
+^A\tB$
+--- input
+k: "\x41\tB"
+--- expected
+k: "\x41\tB"
+=== single quotes: '' is '
+--- args
+-f
+yaml
+it's
+--- input
+k: 'it''s'
+--- expected
+k: 'it''s'
+=== -c with -v counts the output lines
+--- args
+-f
+yaml
+-c
+-v
+^b$
+--- input
+a: 1
+b:
+  c: 2
+d: 3
+--- expected
+2
+=== a parse error prints the members before it
+--- args
+-f
+yaml
+^a$
+--- input
+a: 1
+b: [
+--- expected
+a: 1
+--- status
+2
+=== a document of only white space selects nothing
+--- args
+-f
+yaml
+--strict
+x
+--- input
+
+  
+--- expected
+--- status
+1
+=== a wrong sniff falls back to text
+--- args
+needle
+--- input
+---
+key: value
+  bad: indent
+needle here
+--- expected
+needle here
+=== a root scalar selects itself
+--- args
+-f
+yaml
+hello
+--- input
+--- hello
+--- expected
+hello

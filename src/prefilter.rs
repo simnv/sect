@@ -20,6 +20,18 @@
 //!   change tab, CR and LF to a space, and text changes CR, CRLF (and in
 //!   XML 1.1 NEL and U+2028) to LF; so only a literal without a space and
 //!   without LF is proved absent by the raw bytes.
+//! - YAML: a double-quoted scalar has escapes (a backslash), so a document
+//!   with a backslash always runs the engine; so does a document with NEL,
+//!   LS or PS. Without them, the text of a scalar differs from its raw bytes
+//!   only in white space and quotes: line folding and the indentation of
+//!   multi-line and block scalars change a run of spaces, tabs, CR and LF
+//!   into another non-empty run (a space, LF or more LF), and `''` in a
+//!   single-quoted scalar is `'`. Each other character is as written, in
+//!   the same order, with nothing between two characters that the text has
+//!   side by side. So if each run of white space becomes one space and each
+//!   run of `'` one `'`, in the literals and in the document, a literal of
+//!   a scalar is in the changed document. The raw search covers literals
+//!   without white space and `'`.
 //!
 //! When the check cannot prove that no key or value can match, it says
 //! "may match" and the engine runs.
@@ -50,6 +62,11 @@ pub struct Prefilter {
     has_space_or_lf: bool,
     /// The length of the longest literal.
     max_len: usize,
+    /// YAML: finds any literal with its runs of white space and of `'`
+    /// changed to one byte, if a literal has such a byte.
+    yaml_folded: Option<meta::Regex>,
+    /// The length of the longest changed literal.
+    yaml_max_len: usize,
 }
 
 impl Prefilter {
@@ -82,6 +99,28 @@ impl Prefilter {
         let has_lf = any(|b| b == b'\n');
         let has_space_or_lf = any(|b| b == b'\n' || b == b' ');
         let max_len = literals.iter().map(Vec::len).max().unwrap_or(0);
+        let (yaml_folded, yaml_max_len) = if any(|b| yaml_fold(b).is_some()) {
+            let mut folded: Vec<Vec<u8>> = literals
+                .iter()
+                .map(|l| {
+                    let mut out = Vec::new();
+                    fold_yaml(l, &mut out, &mut None);
+                    out
+                })
+                .collect();
+            folded.sort();
+            folded.dedup();
+            let max = folded.iter().map(Vec::len).max().unwrap_or(0);
+            let re = meta::Builder::new()
+                .configure(meta::Config::new().utf8_empty(false))
+                .build_from_hir(&Hir::alternation(
+                    folded.into_iter().map(Hir::literal).collect(),
+                ))
+                .ok()?;
+            (Some(re), max)
+        } else {
+            (None, 0)
+        };
         let alternatives = literals.into_iter().map(Hir::literal).collect();
         let re = meta::Builder::new()
             .configure(meta::Config::new().utf8_empty(false))
@@ -94,6 +133,8 @@ impl Prefilter {
             has_lf,
             has_space_or_lf,
             max_len,
+            yaml_folded,
+            yaml_max_len,
         })
     }
 
@@ -132,8 +173,35 @@ impl Prefilter {
                     || (memchr::memchr(b'&', doc).is_some()
                         && self.decoded_has_literal(doc, b'&', xml_reference, scratch))
             }
-            Kind::Yaml => true,
+            Kind::Yaml => {
+                memchr::memchr(b'\\', doc).is_some()
+                    || memmem::find(doc, "\u{85}".as_bytes()).is_some()
+                    || memmem::find(doc, "\u{2028}".as_bytes()).is_some()
+                    || memmem::find(doc, "\u{2029}".as_bytes()).is_some()
+                    || self.yaml_folded_has_literal(doc, scratch)
+            }
         }
+    }
+
+    /// True if `doc`, with each run of white space and of `'` changed to
+    /// one byte, holds a changed literal. Searched in pieces, so memory
+    /// stays small for a document of any size.
+    fn yaml_folded_has_literal(&self, doc: &[u8], out: &mut Vec<u8>) -> bool {
+        let Some(re) = &self.yaml_folded else {
+            return false;
+        };
+        let found = |hay: &[u8]| re.find(Input::new(hay)).is_some();
+        let keep = self.yaml_max_len.saturating_sub(1);
+        out.clear();
+        let mut run = None;
+        for piece in doc.chunks(FLUSH) {
+            fold_yaml(piece, out, &mut run);
+            if found(out) {
+                return true;
+            }
+            out.drain(..out.len() - keep.min(out.len()));
+        }
+        false
     }
 
     /// True if the lexical decoding of `doc` holds a literal. `doc` has no
@@ -281,6 +349,35 @@ fn xml_reference(doc: &[u8], at: usize, out: &mut Vec<u8>) -> Option<usize> {
         out.extend_from_slice(quick_xml::escape::resolve_xml_entity(name)?.as_bytes());
     }
     Some(at + end + 2)
+}
+
+/// The byte that a run of `b` becomes in the YAML search, if `b` is white
+/// space or `'`.
+#[inline]
+fn yaml_fold(b: u8) -> Option<u8> {
+    match b {
+        b' ' | b'\t' | b'\r' | b'\n' => Some(b' '),
+        b'\'' => Some(b'\''),
+        _ => None,
+    }
+}
+
+/// Appends `bytes` to `out` with each run of white space and of `'` as one
+/// byte. `run` is the run that the previous piece ended in.
+fn fold_yaml(bytes: &[u8], out: &mut Vec<u8>, run: &mut Option<u8>) {
+    for &b in bytes {
+        match yaml_fold(b) {
+            Some(f) if *run == Some(f) => {}
+            Some(f) => {
+                out.push(f);
+                *run = Some(f);
+            }
+            None => {
+                out.push(b);
+                *run = None;
+            }
+        }
+    }
 }
 
 fn push_char(out: &mut Vec<u8>, code: u32) {
@@ -444,6 +541,35 @@ mod tests {
         // An unknown entity is not decoded: no proof, no skip.
         assert!(p.may_match(Kind::Xml, b"<!DOCTYPE r><r>&e;</r>", &mut s));
         assert!(!p.may_match(Kind::Xml, b"<r>&#66;</r>", &mut s));
+    }
+
+    #[test]
+    fn yaml_spellings() {
+        let mut s = Vec::new();
+        let p = plain(&["a b"]).unwrap();
+        // Folding of a plain, a quoted and a block scalar.
+        assert!(p.may_match(Kind::Yaml, b"k: a\n  b\n", &mut s));
+        assert!(p.may_match(Kind::Yaml, b"k: 'a  \r\n\t b'\n", &mut s));
+        assert!(p.may_match(Kind::Yaml, b"k: >\n  a\n  b\n", &mut s));
+        assert!(!p.may_match(Kind::Yaml, b"k: ab\nx: a-b\n", &mut s));
+        // A literal with LF: a literal block scalar strips the indentation.
+        let p = plain(&["a\nb"]).unwrap();
+        assert!(p.may_match(Kind::Yaml, b"k: |\n    a\n    b\n", &mut s));
+        // '' in a single-quoted scalar is '.
+        let p = plain(&["it's"]).unwrap();
+        assert!(p.may_match(Kind::Yaml, b"k: 'it''s'\n", &mut s));
+        assert!(!p.may_match(Kind::Yaml, b"k: its\n", &mut s));
+        // Escapes and Unicode line breaks: no proof.
+        let p = plain(&["A"]).unwrap();
+        assert!(p.may_match(Kind::Yaml, b"k: \"\\x41\"\n", &mut s));
+        assert!(p.may_match(Kind::Yaml, "k: x\u{85}y\n".as_bytes(), &mut s));
+        assert!(!p.may_match(Kind::Yaml, b"k: b\n", &mut s));
+        // A run across a piece boundary.
+        let p = plain(&["x y"]).unwrap();
+        let mut doc = b"k: ".to_vec();
+        doc.resize(FLUSH - 1, b'z');
+        doc.extend_from_slice(b"x \n\n   y\n");
+        assert!(p.may_match(Kind::Yaml, &doc, &mut s));
     }
 
     #[test]
