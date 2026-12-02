@@ -1,6 +1,6 @@
 # 10: Integration, gates, docs, release 0.2.0
 
-Status: ready-for-human
+Status: resolved
 Blocked by: 02, 03, 04, 05, 06, 07, 08, 09, 11
 
 ## Scope
@@ -13,3 +13,7 @@ Blocked by: 02, 03, 04, 05, 06, 07, 08, 09, 11
 ## Progress
 
 - 2026-12-02: docs, `--help`, CHANGELOG `0.2.0 (unreleased)`, demo GIF with highlighting, and all gates of spec 11 (pass) on `simnv/hl10-docs`. Report: `reports/10-gates.md`. Left: the cross-model final review and the release (needs the user's go).
+
+## Comments
+
+2026-12-02: Released v0.2.0 (tag on ea5ad04). Release run 46925097110 green: 5 targets, attestations, GitHub release, Homebrew formula. Scoop bucket updated to 0.2.0 by the excavator. winget skipped: the 0.1.0 PR microsoft/winget-pkgs#494975 still waits for a moderator.
