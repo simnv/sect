@@ -65,4 +65,6 @@ lto = "thin"
 
 [package.metadata.dist]
 dist = true
+# The name in release notes; the crate name stays sect-cli ("sect" is taken on crates.io).
+display-name = "sect"
 

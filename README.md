@@ -55,6 +55,40 @@ cargo install sect-cli
 
 ## Tour
 
+### YAML
+
+Given `compose.yml`:
+
+<!-- example-file: compose.yml -->
+```yaml
+services:
+  # Web frontend
+  web:
+    image: nginx:1.27
+    ports:
+      - "8080:80"
+  # Primary database
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: app
+```
+
+Select the parent service block, keeping original indentation and leading comments:
+
+<!-- example-run -->
+```sh
+sect -p postgres compose.yml
+```
+
+```yaml
+  # Primary database
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: app
+```
+
 ### Indented text
 
 Given `router.cfg`:
@@ -228,39 +262,7 @@ sect -w worker events.jsonl
 {"level":"error","service":"worker","error":{"code":504,"msg":"timeout"}}
 ```
 
-### YAML, TOML, and XML
-
-Given `compose.yml`:
-
-<!-- example-file: compose.yml -->
-```yaml
-services:
-  # Web frontend
-  web:
-    image: nginx:1.27
-    ports:
-      - "8080:80"
-  # Primary database
-  db:
-    image: postgres:17
-    environment:
-      POSTGRES_DB: app
-```
-
-Select the parent service block, keeping original indentation and leading comments:
-
-<!-- example-run -->
-```sh
-sect -p postgres compose.yml
-```
-
-```yaml
-  # Primary database
-  db:
-    image: postgres:17
-    environment:
-      POSTGRES_DB: app
-```
+### TOML and XML
 
 Given `config.toml`:
 
@@ -392,41 +394,62 @@ With no `FILE`, or `FILE` `-`, `sect` reads stdin (with `-r` and no `FILE`, it w
 
 Patterns use Rust `regex` syntax over bytes (no backreferences or lookaround). `-i`, `-F`, and `--cisco` apply to every pattern in the run.
 
-| Option | Meaning |
-|---|---|
-| `-e, --regexp RE` | Section pattern. Repeatable; a line or member matches if any pattern matches. |
-| `-i, --ignore-case` | Match without case. Default is case-sensitive. |
-| `-F, --fixed-strings` | Treat patterns as literal strings. Cannot be combined with `--cisco`. |
-| `--cisco` | Cisco regex dialect: `_` matches start/end of line, space, comma, `{`, `}`, `(`, `)`. `\_` is literal `_`. |
-| `-p, --parent[=N]` | Select the ancestor section `N` levels up (1 to 255; default 1). Forms: `-p`, `-pp`, `-p2`, `--parent=2`. |
-| `-t, --top` | Select the top-level section containing each match. Overrides `-p`. |
-| `-v, --invert` | Print everything except the selected sections. |
-| `-c, --count` | Print only the count of selected sections (or output lines with `-v` or no section pattern). |
-| `--begin RE` | Drop all lines before the first line matching `RE`. |
-| `--until RE` | Stop after the first line matching `RE` (that line is printed). |
-| `--include RE` | After section selection, keep only lines matching `RE`. Repeatable. |
-| `--exclude RE` | After section selection, drop lines matching `RE`. Repeatable. |
-| `-n, --line-number` | Prefix each line with its 1-based input line number (`N:` for matches, `N-` for other lines). |
-| `--tab-width N` | Tab width for indentation, 1 to 255 (default 4). |
-| `--line-buffered` | Flush stdout after each line. |
-| `-f, --format FMT` | Input format: `auto` (default), `text`, `json`, `jsonl`, `yaml`, `toml`, or `xml`. |
-| `-k, --key` | Structured formats: match only keys (element/attribute names in XML). |
-| `-V, --value` | Structured formats: match only scalar values. Cannot be combined with `-k`. |
-| `--strict` | Structured formats: validate every document and JSON Lines record without skipping non-matching ones. |
-| `-w, --whole` | JSON Lines: print the complete record (source line) that holds a selection, one time for each record. With `-v`, print the records with no selection; with `-c`, count records; with `-o`, convert the complete record. A blank line is not a record. With `-f auto`, one JSON value on one line is a stream of one record, and an empty input is a stream of no record. Other formats and text: an error. |
-| `-o, --output FMT` | Structured formats: convert the pruned selection to `json`, `yaml`, or `toml`. |
-| `--pretty` | With `-o json`: indent a single document by two spaces (default on a terminal). Streams always use compact JSON, one document per line. |
-| `--compact` | With `-o json`: compact single-line output (default when piped or streaming). |
-| `-r, --recursive` | Walk directory operands in sorted path order. Obeys `.gitignore`; skips hidden and binary files. |
-| `-g, --glob GLOB` | With `-r`: include or exclude (`!GLOB`) paths. Repeatable. |
-| `-l, --files-with-matches` | Print only the names of files with a selection. |
-| `--no-filename` | Suppress `==> FILE <==` headers and `FILE:` count prefixes. |
-| `--color WHEN` | Color output: `auto` (default), `always`, or `never`. Respects `NO_COLOR`. |
-| `--encoding ENC` | Input encoding: `auto` (default), `list`, or a WHATWG encoding name. |
-| `--output-encoding ENC` | Output encoding: a WHATWG encoding name, or `same` for the input encoding. |
-| `-h, --help` | Print help and exit. |
-| `--version` | Print version and exit. |
-| `--third-party-notices` | Print third-party license texts and exit. |
+**Patterns**
+
+- `-e, --regexp RE`: Section pattern. Repeatable; a line or member matches if any pattern matches.
+- `-i, --ignore-case`: Match without case. Default is case-sensitive.
+- `-F, --fixed-strings`: Treat patterns as literal strings. Cannot be combined with `--cisco`.
+- `--cisco`: Cisco regex dialect: `_` matches start/end of line, space, comma, `{`, `}`, `(`, `)`. `\_` is literal `_`.
+
+**Selection**
+
+- `-p, --parent[=N]`: Select the ancestor section `N` levels up (1 to 255; default 1). Forms: `-p`, `-pp`, `-p2`, `--parent=2`.
+- `-t, --top`: Select the top-level section containing each match. Overrides `-p`.
+- `-v, --invert`: Print everything except the selected sections.
+- `-c, --count`: Print only the count of selected sections (or output lines with `-v` or no section pattern).
+
+**Range and line filters**
+
+- `--begin RE`: Drop all lines before the first line matching `RE`.
+- `--until RE`: Stop after the first line matching `RE` (that line is printed).
+- `--include RE`: After section selection, keep only lines matching `RE`. Repeatable.
+- `--exclude RE`: After section selection, drop lines matching `RE`. Repeatable.
+
+**Text input and output**
+
+- `-n, --line-number`: Prefix each line with its 1-based input line number (`N:` for matches, `N-` for other lines).
+- `--tab-width N`: Tab width for indentation, 1 to 255 (default 4).
+- `--line-buffered`: Flush stdout after each line.
+
+**Structured formats**
+
+- `-f, --format FMT`: Input format: `auto` (default), `text`, `json`, `jsonl`, `yaml`, `toml`, or `xml`.
+- `-k, --key`: Structured formats: match only keys (element/attribute names in XML).
+- `-V, --value`: Structured formats: match only scalar values. Cannot be combined with `-k`.
+- `--strict`: Structured formats: validate every document and JSON Lines record without skipping non-matching ones.
+- `-w, --whole`: JSON Lines: print the complete record (source line) that holds a selection, one time for each record. With `-v`, print the records with no selection; with `-c`, count records; with `-o`, convert the complete record. A blank line is not a record. With `-f auto`, one JSON value on one line is a stream of one record, and an empty input is a stream of no record. Other formats and text: an error.
+- `-o, --output FMT`: Structured formats: convert the pruned selection to `json`, `yaml`, or `toml`.
+- `--pretty`: With `-o json`: indent a single document by two spaces (default on a terminal). Streams always use compact JSON, one document per line.
+- `--compact`: With `-o json`: compact single-line output (default when piped or streaming).
+
+**Files**
+
+- `-r, --recursive`: Walk directory operands in sorted path order. Obeys `.gitignore`; skips hidden and binary files.
+- `-g, --glob GLOB`: With `-r`: include or exclude (`!GLOB`) paths. Repeatable.
+- `-l, --files-with-matches`: Print only the names of files with a selection.
+- `--no-filename`: Suppress `==> FILE <==` headers and `FILE:` count prefixes.
+
+**Color and encoding**
+
+- `--color WHEN`: Color output: `auto` (default), `always`, or `never`. Respects `NO_COLOR`.
+- `--encoding ENC`: Input encoding: `auto` (default), `list`, or a WHATWG encoding name.
+- `--output-encoding ENC`: Output encoding: a WHATWG encoding name, or `same` for the input encoding.
+
+**Other**
+
+- `-h, --help`: Print help and exit.
+- `--version`: Print version and exit.
+- `--third-party-notices`: Print third-party license texts and exit.
 
 Stages run in fixed order: range (`--begin`/`--until`), section selection (`PATTERN`/`-e` with `-p`/`-t`/`-v`), line filters (`--include` then `--exclude`), and count (`-c`).
 
@@ -479,7 +502,7 @@ python3 scripts/structured-bench.py /tmp/sect-structured
 
 ## Prior art
 
-The idea of a standalone Unix filter modeled on Cisco IOS `| section` comes from Erik Auerswald's [`auerswal/section`](https://github.com/auerswal/section) (Go, AWK, Perl, and Python implementations, licensed under GPL-3.0). `sect` is an independent Rust implementation under `MIT OR Apache-2.0` that adds automatic format detection, byte-exact structured filtering for JSON, JSON Lines, YAML, TOML, and XML, and pruned format conversion.
+The author of `sect` had the idea of a Cisco-style `| section` filter for Unix and planned support for structured formats, not only plain text, from the start. Research before the implementation found Erik Auerswald's [`auerswal/section`](https://github.com/auerswal/section), a filter for plain text with Go, AWK, Perl, and Python implementations under GPL-3.0. `sect` is an independent Rust implementation under `MIT OR Apache-2.0`. In addition to text, it has automatic format detection, byte-exact selection in JSON, JSON Lines, YAML, TOML, and XML, and conversion of the pruned selection.
 
 ## Licence
 

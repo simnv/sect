@@ -1,9 +1,9 @@
 Output docs/demo/demo.gif
 Set Shell "bash"
-Set FontSize 18
-Set Width 1200
-Set Height 560
-Set Padding 24
+Set FontSize 36
+Set Width 2400
+Set Height 1120
+Set Padding 48
 Set Theme "Catppuccin Mocha"
 Set TypingSpeed 35ms
 Hide
@@ -131,5 +131,5 @@ Sleep 2.5s
 Type `time jq -c '.[] | select(.note | test("needle"))' big.json > /dev/null`
 Sleep 300ms
 Enter
-Sleep 7s
+Sleep 9s
 Sleep 2s
