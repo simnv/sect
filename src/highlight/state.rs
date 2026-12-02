@@ -112,16 +112,23 @@ pub(crate) struct Converted<'a> {
     scanner: Box<dyn Highlighter>,
     line: Vec<u8>,
     spans: Vec<Span>,
+    theme: &'static Theme,
     line_buffered: bool,
 }
 
 impl<'a> Converted<'a> {
-    pub(crate) fn new(out: &'a mut dyn Write, syntax: Syntax, line_buffered: bool) -> Self {
+    pub(crate) fn new(
+        out: &'a mut dyn Write,
+        syntax: Syntax,
+        theme: &'static Theme,
+        line_buffered: bool,
+    ) -> Self {
         Self {
             out,
             scanner: syntax.highlighter(),
             line: Vec::new(),
             spans: Vec::new(),
+            theme,
             line_buffered,
         }
     }
@@ -135,7 +142,7 @@ impl<'a> Converted<'a> {
             &self.line
         };
         self.scanner.line(line, &mut self.spans);
-        write_escapes(self.out, line, &self.spans, &[], &Theme::DARK)?;
+        write_escapes(self.out, line, &self.spans, &[], self.theme)?;
         self.line.clear();
         if self.line_buffered {
             self.out.flush()?;

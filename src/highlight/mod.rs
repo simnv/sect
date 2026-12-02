@@ -20,13 +20,17 @@
 mod registry;
 mod render;
 mod state;
+mod terminal;
+mod theme;
 
 use std::ops::Range;
 
 pub use registry::{Syntax, detect, list_syntaxes};
 pub(crate) use render::write_style;
-pub use render::{Theme, write_escapes, write_tags};
+pub use render::{write_escapes, write_tags};
 pub(crate) use state::{Converted, State};
+pub(crate) use terminal::theme_for_run;
+pub use theme::{Depth, Theme, is_theme, list_themes};
 
 /// The value of `--highlight`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
