@@ -238,6 +238,25 @@ fn lists_encoding_names_and_rejects_unknown_labels() {
     ] {
         assert!(list.to_ascii_lowercase().contains(name), "{list}");
     }
+    assert!(
+        list.lines().any(|line| line.starts_with("windows-1251 ")
+            && line.split_whitespace().any(|label| label == "cp1251")),
+        "{list}"
+    );
+    assert_eq!(list.lines().count(), 39);
+    for line in list.lines() {
+        let mut labels = line.split(' ');
+        let name = labels.next().unwrap();
+        let encoding = encoding_rs::Encoding::for_label_no_replacement(name.as_bytes()).unwrap();
+        assert!(encoding.name().eq_ignore_ascii_case(name), "{line}");
+        for alias in labels {
+            assert_eq!(
+                encoding_rs::Encoding::for_label_no_replacement(alias.as_bytes()),
+                Some(encoding),
+                "{line}"
+            );
+        }
+    }
     for option in ["--encoding", "--output-encoding"] {
         let out = sect(&[option, "imaginary-encoding", "x"], b"x");
         check(&out, b"", 2);
@@ -247,6 +266,12 @@ fn lists_encoding_names_and_rejects_unknown_labels() {
                 "{}",
                 stderr(&out)
             );
+        }
+        if option == "--output-encoding" {
+            assert!(stderr(&out).contains("same"), "{}", stderr(&out));
+        }
+        for label in ["replacement", "iso-2022-kr"] {
+            check(&sect(&[option, label, "x"], b"x"), b"", 2);
         }
     }
 }
@@ -328,14 +353,13 @@ fn output_encoding_covers_headers_counts_and_separators() {
 }
 
 #[test]
-fn same_follows_each_selected_inputs_encoding() {
+fn same_uses_the_first_read_inputs_encoding_for_all_output() {
     let d = Dir::new("mixed-output");
     let a = d.file("a", &utf16("x", true));
     let b = d.file("b", &utf16("no selection\n", false));
     let c = d.file("c", &utf16("x again", true));
     let e = d.file("e", &utf16("x end\n", false));
-    let mut expected = utf16("x\nx again", true);
-    expected.extend(utf16("\nx end\n", false));
+    let expected = utf16("x\nx again\nx end\n", true);
     check(
         &sect(
             &[
@@ -352,6 +376,24 @@ fn same_follows_each_selected_inputs_encoding() {
         &expected,
         0,
     );
+    // A successfully read input sets the format even when nothing matched.
+    check(
+        &sect(
+            &["--output-encoding=same", "--no-filename", "x", &b, &a, &c],
+            b"",
+        ),
+        &utf16("x\nx again", false),
+        0,
+    );
+    let raw = d.file("raw", b"unselected \xe6\n");
+    check(
+        &sect(
+            &["--output-encoding=same", "--no-filename", "x", &raw, &e],
+            b"",
+        ),
+        b"x end\n",
+        0,
+    );
 }
 
 #[test]
@@ -364,6 +406,72 @@ fn stateful_output_resets_around_unmappable_characters_and_at_eof() {
         b"\x1b$BF|\x1b(B?\x1b$BK\\\x1b(B",
         0,
     );
+}
+
+#[test]
+fn same_preserves_raw_bytes_and_the_original_bom() {
+    for data in [&b"router \xe6\n"[..], b"\xef\xbb\xbfrouter \xe6\n"] {
+        check(&sect(&["--output-encoding=same", "^router"], data), data, 0);
+    }
+    for (name, little_endian) in [("utf-16le", true), ("utf-16be", false)] {
+        let data = utf16("router\r\n", little_endian);
+        check(
+            &sect(
+                &["--encoding", name, "--output-encoding=same", "^router"],
+                &data[2..],
+            ),
+            &data[2..],
+            0,
+        );
+    }
+}
+
+#[test]
+fn bom_exceptions_apply_to_named_encodings() {
+    for (name, little_endian) in [("utf-16", false), ("utf-16be", true)] {
+        let data = utf16("router\n", little_endian);
+        check(
+            &sect(&["--encoding", name, "^router$"], &data),
+            b"router\n",
+            0,
+        );
+        check(
+            &sect(
+                &["--encoding", name, "--output-encoding=same", "^router$"],
+                &data,
+            ),
+            &data,
+            0,
+        );
+    }
+    let data = b"\xef\xbb\xbf\xcf\xf0\xe8\xe2\xe5\xf2\n";
+    check(
+        &sect(&["--encoding=cp1251", "^Привет$"], data),
+        "Привет\n".as_bytes(),
+        0,
+    );
+    check(
+        &sect(
+            &["--encoding=cp1251", "--output-encoding=same", "^Привет$"],
+            data,
+        ),
+        data,
+        0,
+    );
+}
+
+#[test]
+fn cisco_compilation_errors_show_the_original_patterns() {
+    for (pattern, detail) in [
+        (r"_\p{Foo}", "Unicode property not found"),
+        ("_x{1000000000}", "exceeded limit"),
+    ] {
+        let out = sect(&["--cisco", "-e", "okay", "-e", pattern], b"");
+        check(&out, b"", 2);
+        let err = stderr(&out);
+        assert!(err.contains(pattern) && err.contains(detail), "{err}");
+        assert!(!err.contains(r"[\x20,{}()]"), "{err}");
+    }
 }
 
 #[test]
@@ -646,4 +754,16 @@ fn file_names_are_printed_as_bytes() {
     let mut want = path.as_os_str().as_bytes().to_vec();
     want.extend_from_slice(format!(":1\n{other}:1\n").as_bytes());
     check(&out, &want, 0);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_sect"))
+        .args(["-c", "--output-encoding=same", "x"])
+        .arg(&path)
+        .arg(&other)
+        .output()
+        .unwrap();
+    check(
+        &out,
+        format!("{}:1\n{other}:1\n", path.to_string_lossy()).as_bytes(),
+        0,
+    );
 }
