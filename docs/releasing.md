@@ -90,10 +90,11 @@ Do the steps in this order. Steps 3 and 6 need tokens: create them yourself and 
    ```sh
    gh secret set WINGET_TOKEN --repo simnv/sect --env release
    komac token update
+   gh repo fork microsoft/winget-pkgs --clone=false --default-branch-only
    komac submit --yes /tmp/sect-manifests/winget/manifests/s/simnv/sect/0.1.0
    ```
 
-   Komac makes a fork of `microsoft/winget-pkgs` and opens a pull request. When the pull request is merged, turn on the release job:
+   `komac submit` needs the fork `simnv/winget-pkgs` (only `komac new` and `komac update` make it). It opens a pull request from the fork. The validation pipeline installs the package on a Windows test machine (30 minutes to a few hours); then a moderator merges it. When the pull request is merged, turn on the release job:
 
    ```sh
    gh variable set WINGET_ENABLED --body true --repo simnv/sect
