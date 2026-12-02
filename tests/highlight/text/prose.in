@@ -1,0 +1,4 @@
+On 2026-12-02, the link was active at 12:30:45.
+See (https://example.com/a_(b)?page=2) or https://[2001:db8::1]/guide.
+The label was 'example' and the message was "say \"hello\"".
+Don't use 999.0.2.1 or 2001:::1. Set retry-count=3 and disk.free=1.5GiB.

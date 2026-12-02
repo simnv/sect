@@ -1,0 +1,5 @@
+Port   Status   Peer                    Hardware           Speed   MTU
+Gi0/1  [state-up]up[/]       [address]192.0.2.1/24[/]            [mac]02:00:5e:10:00:01[/]  [number]10G[/]     [number]1500[/]
+Gi0/2  [state-down]down[/]     [address]198.51.100.4[/]            [mac]02-00-5e-10-00-02[/]  [number]100M[/]    [number]9000[/]
+Gi0/3  [state-down]disabled[/] [address]2001:db8:0:1::/64[/]       [mac]0200.5e10.0003[/]     [number]1Gbps[/]   [number]1500[/]
+Gi0/4  [state-up]enabled[/]  [address]::ffff:203.0.113.5/128[/]  [mac]02:00:5e:10:00:04[/]  [number]2.5G[/]    [number]1500[/]

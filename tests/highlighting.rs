@@ -292,11 +292,18 @@ fn cli_flags_and_format_precedence() {
         input,
     );
     assert_eq!(strip_sgr(&forced), strip_sgr(&structured));
-    // The JSON scanner is a stub in issue 01. The explicit text scanner
-    // sees INFO, but it does not change the mode or the selection.
-    let log = Theme::DARK.style(Class::LogInfo);
-    assert!(!structured.windows(log.len()).any(|w| w == log));
-    assert!(forced.windows(log.len()).any(|w| w == log));
+    // The text scanner treats the quoted key as a string.
+    let key_as_string = [Theme::DARK.style(Class::String), b"\"INFO\""].concat();
+    assert!(
+        !structured
+            .windows(key_as_string.len())
+            .any(|w| w == key_as_string)
+    );
+    assert!(
+        forced
+            .windows(key_as_string.len())
+            .any(|w| w == key_as_string)
+    );
 
     let themed = ok(
         &[

@@ -1,0 +1,5 @@
+Port   Status   Peer                    Hardware           Speed   MTU
+Gi0/1  up       192.0.2.1/24            02:00:5e:10:00:01  10G     1500
+Gi0/2  down     198.51.100.4            02-00-5e-10-00-02  100M    9000
+Gi0/3  disabled 2001:db8:0:1::/64       0200.5e10.0003     1Gbps   1500
+Gi0/4  enabled  ::ffff:203.0.113.5/128  02:00:5e:10:00:04  2.5G    1500

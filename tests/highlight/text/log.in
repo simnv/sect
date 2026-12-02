@@ -4,3 +4,7 @@ ERROR: failure
 DEBUG steps / trace
 FATAL and CRIT
 INFORMATION NO_ERROR 192.0.2.1
+Dec  2 08:04:09 example app[123]: WARN peer=2001:db8::1 age=12ms
+*Mar  1 00:00:01.123: %LINK-3-UPDOWN: Interface Gi0/1 changed state to down
+*Mar  1 00:00:01.124: %SYS-5-CONFIG_I: Configured by "example user"
+2026-12-02T08:04:09.250+05:00 TRACE latency=1.5ms status=ok
