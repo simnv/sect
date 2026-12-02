@@ -34,6 +34,28 @@ fn spans(syntax: Syntax, lines: &[&[u8]]) -> Vec<Vec<Span>> {
         .collect()
 }
 
+/// Join adjacent spans of the same class. The output is the same with or
+/// without the join, so a comparison must not depend on it.
+fn merged(lines: Vec<Vec<Span>>) -> Vec<Vec<Span>> {
+    lines
+        .into_iter()
+        .map(|line| {
+            let mut out: Vec<Span> = Vec::new();
+            for span in line {
+                match out.last_mut() {
+                    Some(last)
+                        if last.class == span.class && last.range.end == span.range.start =>
+                    {
+                        last.range.end = span.range.end;
+                    }
+                    _ => out.push(span),
+                }
+            }
+            out
+        })
+        .collect()
+}
+
 /// Spec 8: a line gets the same spans after `skip` as after a full scan.
 #[test]
 fn skipped_lines_give_the_same_context() {
@@ -81,7 +103,7 @@ fn fences_use_the_scanner_of_their_language() {
         }
         let body_lines = lines(&body);
         assert!(body_lines.iter().all(|l| !l.starts_with(b"```")));
-        let expected = spans(syntax, &body_lines);
+        let expected = merged(spans(syntax, &body_lines));
         for fence in [
             format!("```{name}\n"),
             format!("~~~ {} x\n", name.to_uppercase()),
@@ -89,7 +111,7 @@ fn fences_use_the_scanner_of_their_language() {
             let mut doc = fence.into_bytes();
             doc.extend_from_slice(&body);
             let doc_lines = lines(&doc);
-            let got = spans(Syntax::MARKDOWN, &doc_lines);
+            let got = merged(spans(Syntax::MARKDOWN, &doc_lines));
             assert_eq!(&got[1..], &expected[..], "{name}");
         }
     }
