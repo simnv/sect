@@ -1,0 +1,68 @@
+# Heading *one* with `code` #
+## C# notes
+###### Six
+####### Seven is text
+
+Setext title
+============
+
+Second title
+---
+
+A paragraph with *emphasis*, **strong**, ***both***, _under_ and __strong__.
+Intra_word_underscores stay text, and so does 2 * 3 * 4.
+Escaped \*stars\* and \`ticks\` stay text.
+A `code span`, a ``double `tick` span`` and an `unclosed tick.
+Nested **strong with *emphasis* inside** text.
+
+A [link](https://example.com/docs "Title"), an ![image](img/logo.png) and
+a [reference][ref], a [collapsed][] link and a [badge ![alt](b.svg)](https://example.org).
+An autolink <https://example.net/a?b=c>, a mail <admin@example.com>
+and a bare URL https://example.com/path_(one). Then text.
+An inline <!-- comment --> and <!-- unclosed comment.
+
+[ref]: https://example.com/ref "Reference title"
+[collapsed]: <https://example.com/c>
+
+- Item one
+- Item *two*
+  continued line
+  - Nested item
+    1. Ordered item
+    2) Other item
+- [ ] Open task
+- [x] Done task
+* Star item
++ Plus item
+
+1. First
+2. Second
+
+   Paragraph in the item.
+
+       Indented code in the item.
+
+> A quote with **strong** text.
+> > A nested quote.
+>
+> - A list in a quote.
+
+    indented *code* block
+    second line
+
+***
+- - -
+___
+
+| Name | Address |
+|:-----|--------:|
+| one  | `192.0.2.1` |
+| two  | 198.51.100.7 \| escaped |
+
+<!-- A comment block
+over *three*
+lines --> after
+
+Text after the comment.
+Line with trailing backslash\
+and hard break.

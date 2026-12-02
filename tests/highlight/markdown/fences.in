@@ -1,0 +1,72 @@
+# Fences
+
+A JSON fence:
+
+```json
+{
+  "name": "example",
+  "port": 8080,
+  "enabled": true,
+  "peers": ["192.0.2.10", null]
+}
+```
+
+An IOS fence:
+
+~~~ios title="router.cfg"
+!
+hostname Router
+interface GigabitEthernet0/1
+ description *uplink* to `core`
+ ip address 198.51.100.1 255.255.255.0
+ no shutdown
+!
+~~~
+
+An unknown language:
+
+```foo
+*not emphasis* and `not code`
+```
+
+A shell fence:
+
+```sh
+sect -e 'interface' ERROR router.cfg
+```
+
+A longer fence holds a short one:
+
+````markdown
+# Inner heading
+
+```json
+{"inner": true}
+```
+````
+
+1. A fence in a list item:
+
+   ```yaml
+   key: value
+   ```
+
+   Text in the item.
+
+> A fence in a quote:
+>
+> ```text
+> WARN quoted
+> ```
+>
+> Quote text.
+
+- An unclosed fence in a list item:
+
+  ```
+  code
+Outside text closes the item and the fence.
+
+```
+An unclosed fence at the end
+*code*
