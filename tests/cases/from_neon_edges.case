@@ -344,7 +344,7 @@ a
 a
 --- expected
 a
-=== unsupported format json returns exit code 2
+=== explicit json format on text input is a parse error
 --- args
 -f
 json
@@ -354,12 +354,11 @@ a
 --- expected
 --- status
 2
-=== unsupported option -V returns exit code 2
+=== value option is ignored in text mode
 --- args
 -V
 a
 --- input
 a
 --- expected
---- status
-2
+a

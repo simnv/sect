@@ -1,0 +1,112 @@
+Format detection of JSON and JSON Lines on stdin (spec 6).
+=== sniff selects JSON for a pretty document
+--- args
+port
+--- input
+{
+  "host": "a",
+  "port": 80
+}
+--- expected
+  "port": 80
+=== sniff selects JSON Lines for one value on each line
+--- args
+port
+--- input
+{"host":"a","port":80}
+{"host":"b"}
+{"port":81}
+--- expected
+"port":80
+"port":81
+=== a scalar is text
+--- args
+4
+--- input
+42
+--- expected
+42
+=== a log line with brackets is text
+--- args
+INFO
+--- input
+[INFO] started
+  detail
+--- expected
+[INFO] started
+  detail
+=== a truncated JSON document is text
+--- args
+a
+--- input
+{"a": 1,
+ "b": 2
+--- expected
+{"a": 1,
+ "b": 2
+=== format text reads JSON as text
+--- args
+-f
+text
+port
+--- input
+{
+  "port": 80
+}
+--- expected
+  "port": 80
+=== begin with auto format selects text
+--- args
+--begin
+host
+-e
+port
+--- input
+{
+  "host": "a",
+  "port": 80
+}
+--- expected
+  "port": 80
+=== explicit jsonl format
+--- args
+-f
+jsonl
+b
+--- input
+[1]
+{"b":2}
+--- expected
+"b":2
+=== explicit json format on JSON Lines input is a parse error after the first value
+--- args
+-f
+json
+a
+--- input
+{"a":1}
+{"a":2}
+--- expected
+"a":1
+--- status
+2
+=== yaml without an engine is text in auto mode
+--- args
+a
+--- input
+---
+a: 1
+b: 2
+--- expected
+a: 1
+=== cisco config stays text
+--- args
+-p
+shutdown
+--- input
+interface Gi0/1
+ shutdown
+!
+--- expected
+interface Gi0/1
+ shutdown

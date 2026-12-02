@@ -6,6 +6,7 @@
 //! `--exclude`), line numbers, file headers, the count and the buffered write.
 
 use std::io::{self, Write};
+use std::ops::Range;
 
 use crate::lines::{content, count_lf, count_lines, line_end};
 use crate::matcher::Matcher;
@@ -310,6 +311,40 @@ impl<W: Write> Sink<W> {
         }
     }
 
+    /// True if the output has color (structured mode colors its hits).
+    #[inline]
+    pub fn colors(&self) -> bool {
+        self.out.color
+    }
+
+    /// Outputs exactly one complete line as [`Sink::line`] does, with the
+    /// byte ranges `hits` (relative to the line) in color.
+    pub fn line_hits(
+        &mut self,
+        line: &[u8],
+        number: u64,
+        matched: bool,
+        hits: &[Range<usize>],
+    ) -> io::Result<()> {
+        if self.out.stop || !self.keeps(content(line)) {
+            return Ok(());
+        }
+        if self.files_with_matches {
+            return self.out.mark_file_matched();
+        }
+        match self.count {
+            Some(Count::Sections) => Ok(()),
+            Some(Count::Lines) => {
+                self.out.n += 1;
+                Ok(())
+            }
+            None => {
+                let numbers = self.numbers.then_some((number, matched));
+                self.out.line_spans(line, numbers, hits)
+            }
+        }
+    }
+
     /// Called after each input chunk.
     #[inline]
     pub fn chunk_done(&mut self) -> io::Result<()> {
@@ -379,6 +414,28 @@ impl<W: Write> Output<W> {
         self.begin()?;
         self.w.write_all(bytes)?;
         self.ends_lf = bytes.last() == Some(&b'\n');
+        self.n += 1;
+        if self.line_buffered {
+            self.w.flush()?;
+        }
+        Ok(())
+    }
+
+    fn line_spans(
+        &mut self,
+        line: &[u8],
+        number: Option<(u64, bool)>,
+        hits: &[Range<usize>],
+    ) -> io::Result<()> {
+        self.begin()?;
+        if let Some((n, matched)) = number {
+            let mut buf = [0u8; 21];
+            let digits = number_digits(&mut buf[..20], n);
+            buf[20] = if matched { b':' } else { b'-' };
+            self.w.write_all(&buf[20 - digits..])?;
+        }
+        crate::color::write_spans_line(&mut self.w, line, hits)?;
+        self.ends_lf = line.last() == Some(&b'\n');
         self.n += 1;
         if self.line_buffered {
             self.w.flush()?;

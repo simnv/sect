@@ -1,0 +1,814 @@
+//! Structured mode: the format of each input, the conversion to UTF-8, the
+//! engine run and the output (spec sections 6 and 7).
+//!
+//! [`Structured::route`] decides the format of one input: `-f`, then the
+//! extension, then a sniff ([`detect`]). A text input goes back to the
+//! caller with the sniffed bytes in front of the rest, so nothing is lost
+//! (stdin included). A structured input is read here:
+//!
+//! - JSON, TOML, XML: the whole document is read (a plain read to the end),
+//!   converted to UTF-8 if its byte-order mark, `--encoding` or (XML) the
+//!   `encoding` of its declaration names another encoding, given to the
+//!   engine, and the [`Emitter`] writes the members through the sink.
+//! - JSON Lines: read in chunks of complete lines with constant memory;
+//!   each line is one document. With a prefilter (and no `--strict`), only
+//!   the lines that hold a literal or an escape go to the engine.
+//!
+//! The [`Prefilter`] skips the engine for a document that cannot match.
+//! Without `--strict` a skipped document is not parsed, so its syntax
+//! errors are not reported. With `--strict` it is parsed with a query that
+//! matches nothing, which gives the same result as a run without prefilter.
+
+use std::io::{self, Read, Write};
+use std::path::Path;
+
+use encoding_rs::{Decoder, Encoding, UTF_8, UTF_16BE, UTF_16LE};
+use memchr::memrchr;
+
+use crate::cli::{Config, Format};
+use crate::detect::{self, Kind, SNIFF_LEN, Sniff};
+use crate::emit::{Emitter, LineCursor};
+use crate::format::{Query, Scope, Selection};
+use crate::lines::{content, line_end};
+use crate::matcher::{MatchOptions, Matcher, Target};
+use crate::prefilter::Prefilter;
+use crate::sink::Sink;
+use crate::text::{self, Select};
+
+/// The chunk size of JSON Lines input.
+const CHUNK: usize = 256 * 1024;
+
+/// A reader that never reads again after it returned end of input (a
+/// terminal can give more input after an end of file).
+pub(crate) struct Fused<R> {
+    inner: R,
+    eof: bool,
+}
+
+impl<R: Read> Read for Fused<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.eof || buf.is_empty() {
+            return Ok(0);
+        }
+        let n = self.inner.read(buf)?;
+        self.eof = n == 0;
+        Ok(n)
+    }
+
+    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        if self.eof {
+            return Ok(0);
+        }
+        // The reader of a file reserves its size at once.
+        let n = self.inner.read_to_end(buf)?;
+        self.eof = true;
+        Ok(n)
+    }
+}
+
+/// What the caller does with an input.
+pub(crate) enum Route<'p, R> {
+    /// Text mode: read this source (the sniffed bytes, then the rest).
+    Text(io::Chain<&'p [u8], Fused<R>>),
+    /// Structured mode is done with the input.
+    Done(Result<(), text::Error>),
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Text,
+    Auto,
+    Fixed(Kind),
+}
+
+/// Structured mode for all inputs of one run.
+pub(crate) struct Structured<'c> {
+    cfg: &'c Config,
+    mode: Mode,
+    /// Compiled on the first structured input.
+    matcher: Option<Matcher>,
+    prefilter: Option<Prefilter>,
+    ready: bool,
+    /// A parse error (or another structured-mode error) was reported.
+    pub(crate) failed: bool,
+    /// Build the prefilter (tests turn it off for a reference run).
+    use_prefilter: bool,
+    /// The reported errors, for tests.
+    #[cfg(test)]
+    messages: Vec<String>,
+    emitter: Emitter,
+    doc: Vec<u8>,
+    decoded: String,
+    chunk: Vec<u8>,
+    scratch: Vec<u8>,
+    window: String,
+}
+
+impl<'c> Structured<'c> {
+    pub(crate) fn new(cfg: &'c Config) -> Structured<'c> {
+        let range = cfg.begin.is_some() || cfg.until.is_some();
+        let mode = if cfg.patterns.is_empty() {
+            // No section pattern: all lines pass, as in text mode.
+            Mode::Text
+        } else {
+            match cfg.format {
+                Format::Text => Mode::Text,
+                Format::Auto if range => Mode::Text,
+                Format::Auto => Mode::Auto,
+                Format::Json => Mode::Fixed(Kind::Json),
+                Format::Jsonl => Mode::Fixed(Kind::Jsonl),
+                Format::Toml => Mode::Fixed(Kind::Toml),
+                Format::Xml => Mode::Fixed(Kind::Xml),
+            }
+        };
+        Structured {
+            cfg,
+            mode,
+            matcher: None,
+            prefilter: None,
+            ready: false,
+            failed: false,
+            use_prefilter: true,
+            #[cfg(test)]
+            messages: Vec::new(),
+            emitter: Emitter::default(),
+            doc: Vec::new(),
+            decoded: String::new(),
+            chunk: Vec::new(),
+            scratch: Vec::new(),
+            window: String::new(),
+        }
+    }
+
+    /// Decides the format of one input and processes a structured one.
+    /// `path` is `None` for stdin. `prefix` holds the bytes of the input
+    /// that the caller read already; it can grow by the sniff.
+    pub(crate) fn route<'p, R: Read, W: Write>(
+        &mut self,
+        path: Option<&Path>,
+        label: &[u8],
+        source: R,
+        prefix: &'p mut Vec<u8>,
+        sink: &mut Sink<W>,
+        select_output: &impl Fn(&mut W, &'static Encoding),
+    ) -> Route<'p, R> {
+        let mut source = Fused {
+            inner: source,
+            eof: false,
+        };
+        let kind = match self.mode {
+            Mode::Text => None,
+            Mode::Fixed(kind) => Some(kind),
+            Mode::Auto => match path.and_then(detect::by_extension) {
+                Some(Kind::Yaml) => None,
+                Some(kind) => Some(kind),
+                None => match self.sniff(&mut source, prefix) {
+                    Ok(kind) => kind,
+                    Err(e) => return Route::Done(Err(text::Error::Input(e))),
+                },
+            },
+        };
+        match kind {
+            None => {
+                let prefix: &'p Vec<u8> = prefix;
+                Route::Text(prefix.as_slice().chain(source))
+            }
+            Some(kind) => {
+                Route::Done(self.process(kind, label, prefix, source, sink, select_output))
+            }
+        }
+    }
+
+    /// Reads at most [`SNIFF_LEN`] bytes into `prefix`, only while the
+    /// evidence is open.
+    fn sniff<R: Read>(
+        &mut self,
+        source: &mut Fused<R>,
+        prefix: &mut Vec<u8>,
+    ) -> io::Result<Option<Kind>> {
+        loop {
+            let full = prefix.len() >= SNIFF_LEN;
+            if !(bom_open(prefix) && !source.eof && !full) {
+                let (encoding, skip) = input_encoding(prefix, self.cfg.encoding);
+                let window: &[u8] = match encoding {
+                    None => &prefix[skip..],
+                    Some(e) => {
+                        let mut decoder = e.new_decoder_without_bom_handling();
+                        decode_into(&mut decoder, &prefix[skip..], &mut self.window, source.eof);
+                        self.window.as_bytes()
+                    }
+                };
+                match detect::sniff(window, source.eof, full) {
+                    Sniff::Text | Sniff::Format(Kind::Yaml) => return Ok(None),
+                    Sniff::Format(kind) => return Ok(Some(kind)),
+                    Sniff::More if source.eof || full => return Ok(None),
+                    Sniff::More => {}
+                }
+            }
+            read_some(source, prefix, SNIFF_LEN)?;
+        }
+    }
+
+    /// Compiles the value matcher and the prefilter.
+    fn prepare(&mut self) -> Result<(), String> {
+        if self.ready {
+            return Ok(());
+        }
+        let cfg = self.cfg;
+        let patterns: Vec<String> = if cfg.cisco {
+            cfg.patterns
+                .iter()
+                .map(|p| crate::cisco::translate(p))
+                .collect::<Result<_, _>>()?
+        } else {
+            cfg.patterns.clone()
+        };
+        let opts = MatchOptions {
+            ignore_case: cfg.ignore_case,
+            fixed: cfg.fixed_strings,
+        };
+        self.matcher = Some(Matcher::with_target(&patterns, opts, Target::Values)?);
+        if self.use_prefilter {
+            self.prefilter = Prefilter::new(&patterns, opts);
+        }
+        self.ready = true;
+        Ok(())
+    }
+
+    fn process<R: Read, W: Write>(
+        &mut self,
+        kind: Kind,
+        label: &[u8],
+        prefix: &mut Vec<u8>,
+        mut source: Fused<R>,
+        sink: &mut Sink<W>,
+        select_output: &impl Fn(&mut W, &'static Encoding),
+    ) -> Result<(), text::Error> {
+        if let Err(msg) = self.prepare() {
+            crate::report(&[msg.as_bytes()]);
+            self.failed = true;
+            return Ok(());
+        }
+        // Enough bytes for a byte-order mark.
+        while prefix.len() < 4 && !source.eof {
+            read_some(&mut source, prefix, 4).map_err(text::Error::Input)?;
+        }
+        if kind == Kind::Jsonl {
+            self.stream(label, prefix, source, sink, select_output)
+        } else {
+            self.whole(kind, label, prefix, source, sink, select_output)
+        }
+    }
+
+    /// JSON, TOML, XML: one document, read to the end.
+    fn whole<R: Read, W: Write>(
+        &mut self,
+        kind: Kind,
+        label: &[u8],
+        prefix: &[u8],
+        mut source: Fused<R>,
+        sink: &mut Sink<W>,
+        select_output: &impl Fn(&mut W, &'static Encoding),
+    ) -> Result<(), text::Error> {
+        let mut doc = std::mem::take(&mut self.doc);
+        doc.clear();
+        doc.extend_from_slice(prefix);
+        let read = source.read_to_end(&mut doc);
+        let result = read.map_err(text::Error::Input).and_then(|_| {
+            let (mut encoding, skip) = input_encoding(&doc, self.cfg.encoding);
+            if kind == Kind::Xml && encoding.is_none() && skip == 0 && self.cfg.encoding.is_none() {
+                encoding = xml_declared(&doc).map_err(|msg| {
+                    text::Error::Input(io::Error::new(io::ErrorKind::InvalidData, msg))
+                })?;
+            }
+            select_output(sink.writer_mut(), encoding.unwrap_or(UTF_8));
+            let Some(encoding) = encoding else {
+                return self
+                    .document(kind, &doc[skip..], label, sink)
+                    .map_err(text::Error::Output);
+            };
+            let mut body = &doc[skip..];
+            let incomplete = is_utf16(encoding) && body.len() % 2 == 1;
+            if incomplete {
+                body = &body[..body.len() - 1];
+            }
+            let mut decoded = std::mem::take(&mut self.decoded);
+            decode_into(
+                &mut encoding.new_decoder_without_bom_handling(),
+                body,
+                &mut decoded,
+                true,
+            );
+            let result = self.document(kind, decoded.as_bytes(), label, sink);
+            self.decoded = decoded;
+            result.map_err(text::Error::Output)?;
+            if incomplete {
+                sink.flush().map_err(text::Error::Output)?;
+                return Err(incomplete_utf16());
+            }
+            Ok(())
+        });
+        self.doc = doc;
+        result
+    }
+
+    /// Runs the engine on one UTF-8 document and writes its output.
+    fn document<W: Write>(
+        &mut self,
+        kind: Kind,
+        doc: &[u8],
+        label: &[u8],
+        sink: &mut Sink<W>,
+    ) -> io::Result<()> {
+        let selection = self.select(kind, doc);
+        self.output(kind, doc, &selection, label, 1, sink)?;
+        sink.chunk_done()
+    }
+
+    /// The engine result for one document; the prefilter can skip it.
+    fn select(&mut self, kind: Kind, doc: &[u8]) -> Selection {
+        if doc
+            .iter()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            return Selection::default();
+        }
+        let candidate = self
+            .prefilter
+            .as_ref()
+            .is_none_or(|p| p.may_match(kind, doc, &mut self.scratch));
+        if !candidate && !self.cfg.strict {
+            return Selection::default();
+        }
+        let matcher = self.matcher.as_ref().expect("prepared");
+        let test = |text: &[u8]| matcher.is_match(text);
+        let never = |_: &[u8]| false;
+        let query = Query {
+            is_match: if candidate { &test } else { &never },
+            keys: !self.cfg.values_only,
+            values: !self.cfg.keys_only,
+            scope: match self.cfg.select {
+                Select::Own => Scope::Own,
+                Select::Parent(n) => Scope::Parent(u32::from(n)),
+                Select::Top => Scope::Top,
+            },
+        };
+        match kind {
+            Kind::Json | Kind::Jsonl => crate::json::select(doc, &query),
+            Kind::Toml => crate::toml::select(doc, &query),
+            Kind::Xml => crate::xml::select(doc, &query),
+            Kind::Yaml => unreachable!("YAML has no engine yet"),
+        }
+    }
+
+    /// Writes the output of one document and reports its parse error.
+    /// `doc` can end with the line ending after the document (JSON Lines).
+    fn output<W: Write>(
+        &mut self,
+        kind: Kind,
+        doc: &[u8],
+        selection: &Selection,
+        label: &[u8],
+        first_line: u64,
+        sink: &mut Sink<W>,
+    ) -> io::Result<()> {
+        let comments = kind == Kind::Toml;
+        let upto = match &selection.error {
+            None => doc.len(),
+            Some(e) => memrchr(b'\n', &doc[..e.offset]).map_or(0, |i| i + 1),
+        };
+        if self.cfg.invert {
+            self.emitter
+                .inverted(doc, &selection.members, comments, upto, first_line, sink)?;
+        } else {
+            self.emitter.selected(
+                doc,
+                &selection.members,
+                &selection.hits,
+                comments,
+                first_line,
+                sink,
+            )?;
+        }
+        if let Some(e) = &selection.error {
+            sink.flush()?;
+            let before = &doc[..e.offset];
+            let start = memrchr(b'\n', before).map_or(0, |i| i + 1);
+            let line = first_line + crate::emit::count_lf(before);
+            // The column counts characters, not bytes.
+            let column = 1 + before[start..]
+                .iter()
+                .filter(|&&b| !(0x80..0xc0).contains(&b))
+                .count();
+            let name = if kind == Kind::Jsonl {
+                "JSON"
+            } else {
+                kind.name()
+            };
+            let text = format!(
+                ":{line}:{column}: invalid {name}: {} (use -f text to read it as text)",
+                e.message
+            );
+            #[cfg(not(test))]
+            crate::report(&[label, text.as_bytes()]);
+            #[cfg(test)]
+            self.messages
+                .push(format!("{}{text}", String::from_utf8_lossy(label)));
+            self.failed = true;
+        }
+        Ok(())
+    }
+
+    /// JSON Lines: each line is one document.
+    fn stream<R: Read, W: Write>(
+        &mut self,
+        label: &[u8],
+        prefix: &[u8],
+        source: Fused<R>,
+        sink: &mut Sink<W>,
+        select_output: &impl Fn(&mut W, &'static Encoding),
+    ) -> Result<(), text::Error> {
+        let (encoding, skip) = input_encoding(prefix, self.cfg.encoding);
+        select_output(sink.writer_mut(), encoding.unwrap_or(UTF_8));
+        let reader = (&prefix[skip..]).chain(source);
+        match encoding {
+            None => self.records(label, reader, sink),
+            Some(encoding) => {
+                let mut reader = Decoding::new(encoding, reader);
+                self.records(label, &mut reader, sink)?;
+                if reader.incomplete {
+                    sink.flush().map_err(text::Error::Output)?;
+                    return Err(incomplete_utf16());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn records<R: Read, W: Write>(
+        &mut self,
+        label: &[u8],
+        mut reader: R,
+        sink: &mut Sink<W>,
+    ) -> Result<(), text::Error> {
+        let mut buf = std::mem::take(&mut self.chunk);
+        if buf.len() < CHUNK {
+            buf.resize(CHUNK, 0);
+        }
+        let result = (|| {
+            let mut filled = 0;
+            let mut scan_from = 0;
+            let mut line = 1;
+            let mut eof = false;
+            loop {
+                match reader.read(&mut buf[filled..]) {
+                    Ok(0) => eof = true,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(text::Error::Input(e)),
+                }
+                let end = if eof {
+                    filled
+                } else {
+                    memrchr(b'\n', &buf[scan_from..filled]).map_or(0, |i| scan_from + i + 1)
+                };
+                if end > 0 {
+                    line = self
+                        .chunk_records(label, &buf[..end], line, sink)
+                        .map_err(text::Error::Output)?;
+                    if sink.should_stop() {
+                        return Ok(());
+                    }
+                    buf.copy_within(end..filled, 0);
+                    filled -= end;
+                }
+                if eof {
+                    return Ok(());
+                }
+                scan_from = filled;
+                if filled == buf.len() {
+                    // One line is longer than the buffer.
+                    buf.resize(buf.len() * 2, 0);
+                }
+            }
+        })();
+        self.chunk = buf;
+        result
+    }
+
+    /// Processes the complete lines of one chunk. `first_line` is the line
+    /// number of `chunk[0]`. Returns the line number after the chunk.
+    fn chunk_records<W: Write>(
+        &mut self,
+        label: &[u8],
+        chunk: &[u8],
+        first_line: u64,
+        sink: &mut Sink<W>,
+    ) -> io::Result<u64> {
+        let fast = self.prefilter.is_some() && !self.cfg.strict;
+        let invert = self.cfg.invert;
+        let mut lines = LineCursor::new(first_line);
+        // -v: the start of the lines that are output unchanged.
+        let mut kept = 0;
+        let mut literal: Option<Option<usize>> = None;
+        let mut escape: Option<Option<usize>> = None;
+        let mut pos = 0;
+        while pos < chunk.len() {
+            let start = if fast {
+                let p = self.prefilter.as_ref().expect("fast path");
+                let next = |cache: &mut Option<Option<usize>>,
+                            find: &dyn Fn(usize) -> Option<usize>| {
+                    match *cache {
+                        Some(Some(at)) if at >= pos => Some(at),
+                        Some(None) => None,
+                        _ => {
+                            let at = find(pos);
+                            *cache = Some(at);
+                            at
+                        }
+                    }
+                };
+                let a = next(&mut literal, &|from| p.find_literal(chunk, from));
+                let b = next(&mut escape, &|from| p.find_json_escape(chunk, from));
+                let Some(at) = a.into_iter().chain(b).min() else {
+                    break;
+                };
+                memrchr(b'\n', &chunk[pos..at]).map_or(pos, |i| pos + i + 1)
+            } else {
+                pos
+            };
+            let end = line_end(chunk, start);
+            pos = end;
+            let selection = self.select(Kind::Jsonl, content(&chunk[start..end]));
+            if selection.members.is_empty() && selection.error.is_none() {
+                continue;
+            }
+            if invert {
+                if kept < start {
+                    let number = lines.line_at(chunk, kept);
+                    sink.lines(&chunk[kept..start], number, false)?;
+                }
+                kept = end;
+            }
+            let number = lines.line_at(chunk, start);
+            self.output(
+                Kind::Jsonl,
+                &chunk[start..end],
+                &selection,
+                label,
+                number,
+                sink,
+            )?;
+            if sink.should_stop() {
+                return Ok(0);
+            }
+        }
+        if invert && kept < chunk.len() {
+            let number = lines.line_at(chunk, kept);
+            sink.lines(&chunk[kept..], number, false)?;
+        }
+        sink.chunk_done()?;
+        Ok(lines.line_at(chunk, chunk.len()))
+    }
+}
+
+/// True if `prefix` is a proper start of a byte-order mark.
+fn bom_open(prefix: &[u8]) -> bool {
+    matches!(prefix, [] | [0xef] | [0xef, 0xbb] | [0xff] | [0xfe])
+}
+
+/// Reads once into `buf`, up to `limit` bytes in total.
+fn read_some<R: Read>(source: &mut Fused<R>, buf: &mut Vec<u8>, limit: usize) -> io::Result<()> {
+    let old = buf.len();
+    buf.resize(limit.max(old + 1), 0);
+    let result = loop {
+        match source.read(&mut buf[old..]) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            other => break other,
+        }
+    };
+    buf.truncate(old + *result.as_ref().unwrap_or(&0));
+    result.map(|_| ())
+}
+
+fn is_utf16(encoding: &Encoding) -> bool {
+    encoding == UTF_16LE || encoding == UTF_16BE
+}
+
+fn incomplete_utf16() -> text::Error {
+    text::Error::Input(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "incomplete UTF-16 code unit at end of input",
+    ))
+}
+
+/// The encoding to convert from (`None`: UTF-8, no conversion) and the
+/// length of the byte-order mark to skip (spec 5.1).
+fn input_encoding(
+    bytes: &[u8],
+    forced: Option<&'static Encoding>,
+) -> (Option<&'static Encoding>, usize) {
+    let bom = Encoding::for_bom(bytes);
+    match forced {
+        None => match bom {
+            Some((e, n)) if e == UTF_8 => (None, n),
+            Some((e, n)) => (Some(e), n),
+            None => (None, 0),
+        },
+        Some(f) if f == UTF_8 => match bom {
+            Some((e, n)) if e == UTF_8 => (None, n),
+            _ => (None, 0),
+        },
+        // A UTF-16 mark of either byte order wins over a named UTF-16.
+        Some(f) if is_utf16(f) => match bom {
+            Some((e, n)) if is_utf16(e) => (Some(e), n),
+            _ => (Some(f), 0),
+        },
+        // A UTF-8 mark is skipped when a legacy encoding is named.
+        Some(f) => match bom {
+            Some((e, n)) if e == UTF_8 => (Some(f), n),
+            _ => (Some(f), 0),
+        },
+    }
+}
+
+/// The encoding that the XML declaration names, if it is not UTF-8. A
+/// UTF-16 name is ignored: the declaration was read as ASCII.
+fn xml_declared(doc: &[u8]) -> Result<Option<&'static Encoding>, String> {
+    let Some(rest) = doc.strip_prefix(b"<?xml") else {
+        return Ok(None);
+    };
+    let end = memchr::memmem::find(rest, b"?>").unwrap_or(rest.len().min(256));
+    let decl = &rest[..end];
+    let Some(at) = memchr::memmem::find(decl, b"encoding") else {
+        return Ok(None);
+    };
+    let mut value = decl[at + 8..].trim_ascii_start();
+    let Some(after) = value.strip_prefix(b"=") else {
+        return Ok(None);
+    };
+    value = after.trim_ascii_start();
+    let Some(&quote) = value.first().filter(|&&q| q == b'"' || q == b'\'') else {
+        return Ok(None);
+    };
+    let Some(close) = memchr::memchr(quote, &value[1..]) else {
+        return Ok(None);
+    };
+    let label = &value[1..1 + close];
+    match Encoding::for_label(label) {
+        Some(e) if e == UTF_8 || is_utf16(e) => Ok(None),
+        Some(e) => Ok(Some(e)),
+        None => Err(format!(
+            "unknown encoding '{}' in the XML declaration (use --encoding)",
+            String::from_utf8_lossy(label)
+        )),
+    }
+}
+
+/// Decodes `src` into `out` (cleared first).
+fn decode_into(decoder: &mut Decoder, src: &[u8], out: &mut String, last: bool) {
+    out.clear();
+    let need = decoder
+        .max_utf8_buffer_length(src.len())
+        .unwrap_or(src.len() * 3 + 16);
+    out.reserve(need);
+    let (_, read, _) = decoder.decode_to_string(src, out, last);
+    debug_assert_eq!(read, src.len());
+}
+
+/// A reader that converts its source to UTF-8.
+struct Decoding<R> {
+    decoder: Decoder,
+    source: R,
+    raw: Vec<u8>,
+    out: String,
+    at: usize,
+    eof: bool,
+    /// Bytes read, for the UTF-16 completeness check.
+    total: u64,
+    utf16: bool,
+    /// The input ended inside a UTF-16 code unit.
+    incomplete: bool,
+}
+
+impl<R: Read> Decoding<R> {
+    fn new(encoding: &'static Encoding, source: R) -> Decoding<R> {
+        Decoding {
+            decoder: encoding.new_decoder_without_bom_handling(),
+            source,
+            raw: vec![0; 64 * 1024],
+            out: String::new(),
+            at: 0,
+            eof: false,
+            total: 0,
+            utf16: is_utf16(encoding),
+            incomplete: false,
+        }
+    }
+}
+
+impl<R: Read> Read for Decoding<R> {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        while self.at == self.out.len() {
+            if self.eof {
+                return Ok(0);
+            }
+            let n = loop {
+                match self.source.read(&mut self.raw) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    other => break other?,
+                }
+            };
+            self.total += n as u64;
+            self.eof = n == 0;
+            let mut src = &self.raw[..n];
+            if self.eof && self.utf16 && self.total % 2 == 1 {
+                // Only an incomplete unit at the end is an error (spec
+                // 5.1); drop it instead of making U+FFFD.
+                self.incomplete = true;
+                src = &[];
+            }
+            decode_into(
+                &mut self.decoder,
+                src,
+                &mut self.out,
+                self.eof && !self.incomplete,
+            );
+            self.at = 0;
+        }
+        let n = dst.len().min(self.out.len() - self.at);
+        dst[..n].copy_from_slice(&self.out.as_bytes()[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+#[path = "structured_property.rs"]
+mod property;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodings() {
+        use encoding_rs::WINDOWS_1251;
+        assert_eq!(input_encoding(b"{}", None), (None, 0));
+        assert_eq!(input_encoding(b"\xef\xbb\xbf{}", None), (None, 3));
+        assert_eq!(input_encoding(b"\xff\xfe{\0", None), (Some(UTF_16LE), 2));
+        assert_eq!(
+            input_encoding(b"\xfe\xff\0{", Some(UTF_16LE)),
+            (Some(UTF_16BE), 2)
+        );
+        assert_eq!(input_encoding(b"{\0", Some(UTF_16LE)), (Some(UTF_16LE), 0));
+        assert_eq!(
+            input_encoding(b"\xef\xbb\xbf{", Some(WINDOWS_1251)),
+            (Some(WINDOWS_1251), 3)
+        );
+        assert_eq!(
+            input_encoding(b"\xff\xfe", Some(WINDOWS_1251)),
+            (Some(WINDOWS_1251), 0)
+        );
+        assert_eq!(input_encoding(b"\xff\xfe", Some(UTF_8)), (None, 0));
+    }
+
+    #[test]
+    fn xml_declaration() {
+        use encoding_rs::WINDOWS_1251;
+        assert_eq!(xml_declared(b"<a/>"), Ok(None));
+        assert_eq!(xml_declared(b"<?xml version=\"1.0\"?><a/>"), Ok(None));
+        assert_eq!(
+            xml_declared(b"<?xml version='1.0' encoding = 'windows-1251'?>"),
+            Ok(Some(WINDOWS_1251))
+        );
+        assert_eq!(
+            xml_declared(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>"),
+            Ok(None)
+        );
+        assert_eq!(
+            xml_declared(b"<?xml version=\"1.0\" encoding=\"utf-16\"?>"),
+            Ok(None)
+        );
+        assert!(xml_declared(b"<?xml version=\"1.0\" encoding=\"nope\"?>").is_err());
+    }
+
+    #[test]
+    fn decoding_reader_splits_anywhere() {
+        let text = "{\"k\":\"Привет\"}\n".repeat(5000);
+        let mut raw = vec![0xff, 0xfe];
+        for unit in text.encode_utf16() {
+            raw.extend_from_slice(&unit.to_le_bytes());
+        }
+        let mut reader = Decoding::new(UTF_16LE, &raw[2..]);
+        let mut out = String::new();
+        reader.read_to_string(&mut out).unwrap();
+        assert_eq!(out, text);
+        assert!(!reader.incomplete);
+        let mut reader = Decoding::new(UTF_16LE, &raw[2..raw.len() - 1]);
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        assert!(reader.incomplete);
+        assert_eq!(out, text.as_bytes()[..text.len() - 1]);
+    }
+}

@@ -110,7 +110,7 @@ a
 b
 --- expected
 b
-=== structured format is not supported yet
+=== explicit json format on text input is a parse error
 --- args
 -f
 json

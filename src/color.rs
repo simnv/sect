@@ -129,6 +129,30 @@ pub fn write_highlighted_line(
     }
 }
 
+/// Writes `line` with the byte ranges `spans` (sorted, not overlapping,
+/// relative to the line) in bold red. Color stops at the line ending.
+pub fn write_spans_line(
+    w: &mut impl Write,
+    line: &[u8],
+    spans: &[std::ops::Range<usize>],
+) -> io::Result<()> {
+    let c = content(line);
+    let mut pos = 0;
+    for span in spans {
+        let start = span.start.max(pos);
+        let end = span.end.min(c.len());
+        if start >= end {
+            continue;
+        }
+        w.write_all(&c[pos..start])?;
+        w.write_all(BOLD_RED)?;
+        w.write_all(&c[start..end])?;
+        w.write_all(RESET)?;
+        pos = end;
+    }
+    w.write_all(&line[pos..])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,6 +227,16 @@ mod tests {
         out.clear();
         write_highlighted_line(&mut out, b"   \n", &blank_re, false).unwrap();
         assert_eq!(out, b"\x1b[1;31m   \x1b[0m\n");
+    }
+
+    #[test]
+    fn spans_stop_at_the_line_ending() {
+        let mut out = Vec::new();
+        write_spans_line(&mut out, b"ab cd\r\n", &[0..1, 3..7]).unwrap();
+        assert_eq!(out, b"\x1b[1;31ma\x1b[0mb \x1b[1;31mcd\x1b[0m\r\n");
+        out.clear();
+        write_spans_line(&mut out, b"ab", &[]).unwrap();
+        assert_eq!(out, b"ab");
     }
 
     #[test]

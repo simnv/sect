@@ -10,12 +10,16 @@
 mod cisco;
 pub mod cli;
 pub mod color;
+mod detect;
+mod emit;
 mod encoding;
 pub mod format;
 pub mod json;
 pub mod lines;
 pub mod matcher;
+mod prefilter;
 pub mod sink;
+mod structured;
 pub mod text;
 pub mod toml;
 pub mod walk;
@@ -24,7 +28,7 @@ pub mod xml;
 use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -67,7 +71,7 @@ fn print(text: &str) -> u8 {
 }
 
 /// Writes `sect: PARTS...` and LF to stderr. A failed write is ignored.
-fn report(parts: &[&[u8]]) {
+pub(crate) fn report(parts: &[&[u8]]) {
     let mut err = io::stderr().lock();
     let mut line = b"sect: ".to_vec();
     for part in parts {
@@ -163,6 +167,7 @@ fn execute(cfg: &Config) -> u8 {
         highlight,
         highlight_skip_blank,
     };
+    let structured = structured::Structured::new(cfg);
     let text = Text::new(TextOptions {
         section: section.as_ref(),
         select: cfg.select,
@@ -181,6 +186,7 @@ fn execute(cfg: &Config) -> u8 {
                 implicit_cwd,
                 Sink::new(output, sink_options),
                 text,
+                structured,
                 |_, _| {},
                 |_| Ok(()),
             )
@@ -194,6 +200,7 @@ fn execute(cfg: &Config) -> u8 {
                 implicit_cwd,
                 Sink::new(output, sink_options),
                 text,
+                structured,
                 |_, _| {},
                 |_| Ok(()),
             )
@@ -209,6 +216,7 @@ fn execute(cfg: &Config) -> u8 {
                 implicit_cwd,
                 Sink::new(output, sink_options),
                 text,
+                structured,
                 encoding::Writer::select,
                 encoding::Writer::finish,
             )
@@ -224,6 +232,7 @@ fn execute(cfg: &Config) -> u8 {
                 implicit_cwd,
                 Sink::new(output, sink_options),
                 text,
+                structured,
                 encoding::Writer::select,
                 encoding::Writer::finish,
             )
@@ -233,12 +242,14 @@ fn execute(cfg: &Config) -> u8 {
 
 /// Processes all input operands (walking directories when `cfg.recursive` is
 /// set) and returns the exit code.
+#[allow(clippy::too_many_arguments)]
 fn execute_inputs<W: Write>(
     cfg: &Config,
     inputs: &[&OsStr],
     implicit_cwd: bool,
     mut sink: Sink<W>,
     mut text: Text<'_>,
+    mut structured: structured::Structured<'_>,
     select_output: impl Fn(&mut W, &'static encoding_rs::Encoding),
     finish_output: impl FnOnce(&mut W) -> io::Result<()>,
 ) -> u8 {
@@ -249,18 +260,34 @@ fn execute_inputs<W: Write>(
     let mut stdin_encoding = encoding::Input::default();
     let mut file_rest = Vec::new();
     let mut walk_rest = Vec::new();
+    let mut stdin_prefix = Vec::new();
+    let mut file_prefix = Vec::new();
     for &input in inputs {
         if input == "-" {
             let lbl = label(input);
             sink.start_file(&lbl);
-            match stdin_encoding.process(
-                io::stdin().lock(),
-                cfg.encoding,
-                &mut stdin_rest,
-                &mut text,
+            let stdin = io::stdin().lock();
+            let routed = structured.route(
+                None,
+                &lbl,
+                stdin,
+                &mut stdin_prefix,
                 &mut sink,
                 &select_output,
-            ) {
+            );
+            let result = match routed {
+                structured::Route::Text(source) => stdin_encoding.process(
+                    source,
+                    cfg.encoding,
+                    &mut stdin_rest,
+                    &mut text,
+                    &mut sink,
+                    &select_output,
+                ),
+                structured::Route::Done(result) => result,
+            };
+            stdin_prefix.clear();
+            match result {
                 Ok(()) => {}
                 Err(text::Error::Input(e)) => {
                     report(&[&lbl, b": ", message(&e).as_bytes()]);
@@ -327,15 +354,25 @@ fn execute_inputs<W: Write>(
                             continue;
                         }
                         sink.start_file(&flbl);
-                        let source = io::Cursor::new(file_rest.as_slice()).chain(file);
-                        let result = encoding::Input::default().process(
-                            source,
-                            cfg.encoding,
-                            &mut walk_rest,
-                            &mut text,
+                        let routed = structured.route(
+                            Some(&path),
+                            &flbl,
+                            file,
+                            &mut file_rest,
                             &mut sink,
                             &select_output,
                         );
+                        let result = match routed {
+                            structured::Route::Text(source) => encoding::Input::default().process(
+                                source,
+                                cfg.encoding,
+                                &mut walk_rest,
+                                &mut text,
+                                &mut sink,
+                                &select_output,
+                            ),
+                            structured::Route::Done(result) => result,
+                        };
                         walk_rest.clear();
                         file_rest.clear();
                         match result {
@@ -361,14 +398,27 @@ fn execute_inputs<W: Write>(
         let result = match open(input) {
             Ok(file) => {
                 sink.start_file(&lbl);
-                let result = encoding::Input::default().process(
+                let path = Path::new(input);
+                let routed = structured.route(
+                    Some(path),
+                    &lbl,
                     file,
-                    cfg.encoding,
-                    &mut file_rest,
-                    &mut text,
+                    &mut file_prefix,
                     &mut sink,
                     &select_output,
                 );
+                let result = match routed {
+                    structured::Route::Text(source) => encoding::Input::default().process(
+                        source,
+                        cfg.encoding,
+                        &mut file_rest,
+                        &mut text,
+                        &mut sink,
+                        &select_output,
+                    ),
+                    structured::Route::Done(result) => result,
+                };
+                file_prefix.clear();
                 file_rest.clear();
                 result
             }
@@ -396,7 +446,7 @@ fn execute_inputs<W: Write>(
     if let Err(e) = finish_output(sink.writer_mut()).and_then(|()| sink.flush()) {
         return output_error(&e);
     }
-    if any_error {
+    if any_error || structured.failed {
         2
     } else if any_selected {
         0
