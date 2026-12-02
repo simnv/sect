@@ -16,9 +16,9 @@
 //! is in the output.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
-use crate::yaml::{self, Events, Props, Role, ScalarRef, Text};
+use crate::yaml::{self, EventParser, Events, Props, Role, ScalarRef, Text};
 
 use super::{Fields, Keep, MAX_DEPTH, Number, TOO_DEEP, Value};
 
@@ -36,22 +36,27 @@ const COLLECTION_KEY: &str =
 const CORE: &str = "tag:yaml.org,2002:";
 
 /// The converted documents of a stream, in input order (documents without
-/// output are left out), then the conversion error if there is one.
+/// output are left out), each one or its conversion error. The parse runs
+/// one document at a time: a document is converted when the caller asks
+/// for it, and released when the caller drops it.
 pub(super) struct Stream<'a, 's> {
-    docs: std::vec::IntoIter<Value<'a>>,
-    error: Option<Failure>,
+    parser: EventParser<'a, Converter<'a, 's>>,
     /// The input has more than one document.
     pub(super) multiple: bool,
-    keep: std::marker::PhantomData<Keep<'s>>,
 }
 
 impl<'a> Iterator for Stream<'a, '_> {
     type Item = std::result::Result<Value<'a>, Failure>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        match self.docs.next() {
-            Some(doc) => Some(Ok(doc)),
-            None => self.error.take().map(Err),
+        loop {
+            if let Some(doc) = self.parser.events().ready.pop_front() {
+                return Some(doc);
+            }
+            if !self.parser.resume() {
+                // A conversion error in a document that a syntax error ends.
+                return self.parser.events().failed.take().map(Err);
+            }
         }
     }
 }
@@ -78,11 +83,15 @@ impl From<Failure> for super::Error {
 /// error that the engine found; the document that it ends gives no output.
 pub(super) fn prune<'a, 's>(doc: &'a [u8], keep: Keep<'s>, error: bool) -> Stream<'a, 's> {
     // Only an alias in the output needs an anchored node that is not in the
-    // output: find them first, if there is an alias at all.
-    let needed = if memchr::memchr(b'*', doc).is_some() {
+    // output: find them first, if there is an alias at all. The same pass
+    // counts the documents, if there can be more than one.
+    let scan = memchr::memchr(b'*', doc).is_some()
+        || memchr::memmem::find(doc, b"---").is_some()
+        || memchr::memmem::find(doc, b"...").is_some();
+    let (needed, documents) = if scan {
         needed_anchors(doc, keep)
     } else {
-        Vec::new()
+        (Vec::new(), 1)
     };
     let converter = Converter {
         input: doc,
@@ -96,19 +105,15 @@ pub(super) fn prune<'a, 's>(doc: &'a [u8], keep: Keep<'s>, error: bool) -> Strea
         store: HashMap::new(),
         prefixes: Vec::new(),
         root: None,
-        docs: Vec::new(),
-        documents: 0,
+        ready: VecDeque::new(),
         copied: (0, 0),
-        copy_at: 0,
+        at: 0,
         buf: Vec::new(),
         failed: None,
     };
-    let (converter, _) = yaml::events(doc, converter);
     Stream {
-        docs: converter.docs.into_iter(),
-        error: converter.failed,
-        multiple: converter.documents > 1,
-        keep: std::marker::PhantomData,
+        parser: EventParser::new(doc, converter),
+        multiple: documents > 1,
     }
 }
 
@@ -168,7 +173,12 @@ fn kept(keep: Keep<'_>, members: &[bool], role: Role, start: usize, collection: 
 
 struct Scan<'a, 'k> {
     keep: Keep<'k>,
-    members: Vec<bool>,
+    /// For each open member: is it kept, and the anchored node of its key
+    /// alias while it is not known to be needed.
+    members: Vec<(bool, Option<usize>)>,
+    /// The open members with a key alias that is not yet needed.
+    pending: usize,
+    documents: usize,
     names: HashMap<&'a [u8], usize>,
     /// For each anchored node (by its number in the stream): its source
     /// range (the end is `usize::MAX` while it is open).
@@ -193,16 +203,30 @@ impl<'a> Scan<'a, '_> {
 
 impl<'a> Events<'a> for Scan<'a, '_> {
     fn document_start(&mut self) {
+        self.documents += 1;
         self.names.clear();
         self.members.clear();
+        self.pending = 0;
         self.open.clear();
     }
     fn member_open(&mut self, start: usize) {
         let kept = !self.members.is_empty() && self.keep.at(start);
-        self.members.push(kept);
+        // A kept member puts the pairs around it in the output: their key
+        // aliases are needed.
+        if kept && self.pending > 0 {
+            for (_, key) in &mut self.members {
+                if let Some(id) = key.take() {
+                    self.needed[id] = true;
+                }
+            }
+            self.pending = 0;
+        }
+        self.members.push((kept, None));
     }
     fn member_close(&mut self) {
-        self.members.pop();
+        if let Some((_, Some(_))) = self.members.pop() {
+            self.pending -= 1;
+        }
     }
     fn collection_start(&mut self, _: Role, _: bool, props: Props<'a>, start: usize) {
         let id = self.bind(props, start, usize::MAX);
@@ -222,10 +246,19 @@ impl<'a> Events<'a> for Scan<'a, '_> {
     }
     fn alias(&mut self, role: Role, name: &'a [u8], span: std::ops::Range<usize>) {
         let id = self.names.get(name).copied();
-        // A key alias is needed if its entry is in the output: keep it.
-        let out = role == Role::Key || kept(self.keep, &self.members, role, span.start, false);
-        if let (true, Some(id)) = (out, id) {
-            self.needed[id] = true;
+        let kept = self.members.last().is_some_and(|m| m.0);
+        if let Some(id) = id {
+            if kept {
+                self.needed[id] = true;
+            } else if role == Role::Key
+                && let Some(member) = self.members.last_mut()
+            {
+                // A key alias is needed if its pair gets output: if a member
+                // inside the pair is kept.
+                if member.1.replace(id).is_none() {
+                    self.pending += 1;
+                }
+            }
         }
         self.aliases.push((span.start, id));
     }
@@ -233,11 +266,13 @@ impl<'a> Events<'a> for Scan<'a, '_> {
 
 /// For each anchored node of the stream: does the output need it? An alias
 /// in the output needs its anchored node, and so do the aliases inside a
-/// needed anchored node.
-fn needed_anchors(doc: &[u8], keep: Keep<'_>) -> Vec<bool> {
+/// needed anchored node. Also the number of documents.
+fn needed_anchors(doc: &[u8], keep: Keep<'_>) -> (Vec<bool>, usize) {
     let scan = Scan {
         keep,
         members: Vec::new(),
+        pending: 0,
+        documents: 0,
         names: HashMap::new(),
         spans: Vec::new(),
         open: Vec::new(),
@@ -249,6 +284,7 @@ fn needed_anchors(doc: &[u8], keep: Keep<'_>) -> Vec<bool> {
         spans,
         aliases,
         mut needed,
+        documents,
         ..
     } = scan;
     let mut work: Vec<usize> = (0..needed.len()).filter(|&i| needed[i]).collect();
@@ -276,7 +312,7 @@ fn needed_anchors(doc: &[u8], keep: Keep<'_>) -> Vec<bool> {
             i = find(&mut next, i + 1);
         }
     }
-    needed
+    (needed, documents)
 }
 
 // ---------------------------------------------------------------------------
@@ -308,8 +344,10 @@ impl<'a> Acc<'a> {
 #[derive(Clone, Copy)]
 enum Key<'a> {
     None,
-    Scalar(ScalarRef<'a>),
-    Empty,
+    /// A scalar key and its tag.
+    Scalar(ScalarRef<'a>, Option<&'a [u8]>),
+    /// An empty key and its tag.
+    Empty(Option<&'a [u8]>),
     /// An alias key: its anchored node, and the alias position.
     Alias(Option<usize>, usize),
     /// A collection key, at its position.
@@ -357,13 +395,13 @@ struct Converter<'a, 'k> {
     /// The `%TAG` directives of the document.
     prefixes: Vec<(&'a [u8], &'a [u8])>,
     root: Option<Value<'a>>,
-    docs: Vec<Value<'a>>,
-    /// The documents of the input.
-    documents: usize,
+    /// The converted documents (or their errors) that the caller has not
+    /// taken yet; the parse pauses while there is one.
+    ready: VecDeque<std::result::Result<Value<'a>, Failure>>,
     /// The nodes and the bytes that aliases copied in this document.
     copied: (usize, usize),
-    /// The position of the alias that is copied.
-    copy_at: usize,
+    /// The position of the node or alias that is converted (for errors).
+    at: usize,
     buf: Vec<u8>,
     failed: Option<Failure>,
 }
@@ -462,7 +500,8 @@ impl<'a> Converter<'a, '_> {
     /// Checks the depth of a value that is given to the open collection.
     fn deep(&mut self) -> bool {
         if self.frames.len() >= MAX_DEPTH {
-            self.fail(None, TOO_DEEP);
+            let at = self.at;
+            self.fail(Some(at), TOO_DEEP);
             return true;
         }
         false
@@ -471,8 +510,22 @@ impl<'a> Converter<'a, '_> {
     /// The text of the key of the current entry of the innermost mapping.
     fn key_text(&mut self, key: Key<'a>) -> Option<String> {
         let text = match key {
-            Key::Scalar(s) => self.text(s).into_owned(),
-            Key::Empty | Key::None => String::new(),
+            // A core tag on a key in the output must fit, as for a value.
+            Key::Scalar(s, tag) => {
+                let text = self.text(s);
+                if tag.is_some() {
+                    self.at = s.span().start;
+                    self.typed(text.clone(), s.plain(), tag)?;
+                }
+                text.into_owned()
+            }
+            Key::Empty(tag) => {
+                if tag.is_some() {
+                    self.typed(Cow::Borrowed(""), true, tag)?;
+                }
+                String::new()
+            }
+            Key::None => String::new(),
             Key::Alias(id, at) => match id.and_then(|id| self.store.get(&id)) {
                 Some(Stored {
                     text: Some(text), ..
@@ -591,12 +644,13 @@ impl<'a> Converter<'a, '_> {
     /// `depth`: the depth of the place of the copy.
     fn copy(&mut self, value: &Value<'a>, depth: usize) -> Option<Value<'a>> {
         if depth > MAX_DEPTH {
-            self.fail(None, TOO_DEEP);
+            let at = self.at;
+            self.fail(Some(at), TOO_DEEP);
             return None;
         }
         self.copied.0 += 1;
         if self.copied.0 > MAX_COPIED_NODES || self.copied.1 > MAX_COPIED_BYTES {
-            let at = self.copy_at;
+            let at = self.at;
             self.fail(Some(at), TOO_LARGE);
             return None;
         }
@@ -635,7 +689,10 @@ impl<'a> Converter<'a, '_> {
 
 impl<'a> Events<'a> for Converter<'a, '_> {
     fn document_start(&mut self) {
-        self.documents += 1;
+        // A conversion error of a document that a syntax error ended.
+        if let Some(failure) = self.failed.take() {
+            self.ready.push_back(Err(failure));
+        }
         self.names.clear();
         self.store.clear();
         self.prefixes.clear();
@@ -650,17 +707,23 @@ impl<'a> Events<'a> for Converter<'a, '_> {
     }
 
     fn document_end(&mut self, marked: bool) {
-        // The document that a syntax error ends is not complete.
         let root = self.root.take();
-        if self.failed.is_none()
-            && (marked || !self.error)
+        // The error of this document; the next documents are converted.
+        if let Some(failure) = self.failed.take() {
+            self.ready.push_back(Err(failure));
+        } else if (marked || !self.error)
             && let Some(root) = root
         {
-            self.docs.push(root);
+            // (The document that a syntax error ends is not complete.)
+            self.ready.push_back(Ok(root));
         }
         // Release the anchored nodes of the document.
         self.store.clear();
         self.names.clear();
+    }
+
+    fn pause(&self) -> bool {
+        !self.ready.is_empty()
     }
 
     fn member_open(&mut self, start: usize) {
@@ -712,12 +775,15 @@ impl<'a> Events<'a> for Converter<'a, '_> {
         if self.failed.is_some() {
             return;
         }
+        self.at = frame.start;
         let out = match frame.out {
             Some(acc) => Some(acc.value()),
             None => frame.keep.then(|| Acc::new(frame.map).value()),
         };
         let mut rec = frame.rec.map(Acc::value);
-        if let (Some(id), Some(value)) = (frame.anchor, rec.take()) {
+        if let Some(id) = frame.anchor
+            && let Some(value) = rec.take()
+        {
             if self.recording() {
                 rec = self.copy(&value, self.frames.len());
                 if rec.is_none() {
@@ -755,13 +821,14 @@ impl<'a> Events<'a> for Converter<'a, '_> {
                     },
                 );
             }
-            self.set_key(Key::Scalar(scalar));
+            self.set_key(Key::Scalar(scalar, props.tag));
             return;
         }
         let kept = self.kept(role, scalar.span().start, false);
         if !kept && !self.recording() && anchor.is_none() {
             return;
         }
+        self.at = scalar.span().start;
         let text = self.text(scalar);
         if let Some(value) = self.typed(text.clone(), scalar.plain(), props.tag) {
             self.leaf(role, kept, anchor, value, text);
@@ -783,9 +850,10 @@ impl<'a> Events<'a> for Converter<'a, '_> {
                     let text = Some(Cow::Borrowed(""));
                     self.store.insert(id, Stored { value, text });
                 }
-                self.set_key(Key::Empty);
+                self.set_key(Key::Empty(props.tag));
             }
             _ => {
+                self.at = at;
                 let kept = self.kept(role, at, false);
                 if (kept || self.recording() || anchor.is_some())
                     && let Some(value) = self.typed(Cow::Borrowed(""), true, props.tag)
@@ -814,7 +882,7 @@ impl<'a> Events<'a> for Converter<'a, '_> {
             self.fail(Some(span.start), OWN_NODE);
             return;
         };
-        self.copy_at = span.start;
+        self.at = span.start;
         let depth = self.frames.len();
         let out = if kept {
             self.copy(&stored.value, depth)
@@ -1154,6 +1222,66 @@ mod tests {
         assert_eq!(ok("ok: 1\n\u{1}", "ok"), Vec::<String>::new());
     }
 
+    /// Each document separately: the error of one document, or its value.
+    fn each(input: &str, pattern: &str) -> Vec<String> {
+        let is_match = |b: &[u8]| b == pattern.as_bytes() || pattern == ".";
+        let selection = select(input.as_bytes(), &is_match, true);
+        let keep = Keep {
+            members: &selection.members,
+            invert: false,
+        };
+        prune(input.as_bytes(), keep, false)
+            .map(|doc| match doc {
+                Ok(v) => dump(&v),
+                Err(f) => format!("error at {:?}: {}", f.offset, f.message),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn final_review_reproducers() {
+        // B1: a copied anchor keeps its nested collections.
+        assert_eq!(
+            ok("a: &a {inside: [1, 2], after: 3}\nb: *a\n", "b"),
+            ["{\"b\":{\"inside\":[1,2],\"after\":3}}"]
+        );
+        assert_eq!(ok("a: &a [[1, 2], 3]\nb: *a\n", "b"), ["{\"b\":[[1,2],3]}"]);
+        assert_eq!(
+            ok("a: &a {x: {y: [z, &b [w]]}}\nb: *a\nc: *b\n", "b"),
+            ["{\"b\":{\"x\":{\"y\":[\"z\",[\"w\"]]}}}"]
+        );
+        // M2: an error of one document does not stop the later documents.
+        let docs = each("a: yes\n---\nb: !!int nope\n---\nc: yes\n", ".");
+        assert_eq!(docs.len(), 3, "{docs:?}");
+        assert_eq!(docs[0], "{\"a\":\"yes\"}");
+        assert!(docs[1].starts_with("error at Some(14)"), "{docs:?}");
+        assert_eq!(docs[2], "{\"c\":\"yes\"}");
+        // M3: a core tag on a key in the output must fit.
+        let docs = each("!!int abc: kept\n", "kept");
+        assert_eq!(docs.len(), 1);
+        assert!(docs[0].starts_with("error at Some(0)"), "{docs:?}");
+        assert_eq!(ok("!!int 012: kept\n", "kept"), ["{\"012\":\"kept\"}"]);
+        assert_eq!(ok("!!int abc: no\nk: v\n", "k"), ["{\"k\":\"v\"}"]);
+        // M4: a tag outside the core schema on a collection is dropped.
+        assert_eq!(ok("v: !local []\n", "v"), ["{\"v\":[]}"]);
+        assert_eq!(ok("v: !local {a: 1}\n", "v"), ["{\"v\":{\"a\":1}}"]);
+        assert_eq!(ok("v: !local 12\n", "v"), ["{\"v\":\"12\"}"]);
+        // M13: an alias key in an omitted pair is not resolved.
+        let deep = format!(
+            "base: &a {}x{}\n? *a\n: unused\nwanted: yes\n",
+            "[".repeat(130),
+            "]".repeat(130)
+        );
+        assert_eq!(ok(&deep, "wanted"), ["{\"wanted\":\"yes\"}"]);
+        // ... but it is when the pair is in the output.
+        assert_eq!(ok("a: &k x\n*k : v\n", "v"), ["{\"x\":\"v\"}"]);
+        assert_eq!(ok("a: &k x\n*k : {w: v}\n", "w"), ["{\"x\":{\"w\":\"v\"}}"]);
+        // m2: the depth error has a position.
+        let deep = format!("k: {}x{}\n", "[".repeat(130), "]".repeat(130));
+        let docs = each(&deep, "x");
+        assert!(docs[0].starts_with("error at Some("), "{docs:?}");
+    }
+
     #[test]
     fn aliases_merge_keys_and_tags() {
         assert_eq!(
@@ -1218,10 +1346,19 @@ mod tests {
         assert!(run(&deep, "x").unwrap_err().contains("deeply"));
     }
 
+    /// The cases of the YAML test suite. The corpus is in the repository,
+    /// not in the published crate: without it, the cases are none.
     fn suite() -> Vec<(String, bool, Vec<u8>)> {
-        let data = include_bytes!("../../tests/data/yaml-test-suite.txt");
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/yaml-test-suite.txt"
+        );
+        let Ok(data) = std::fs::read(path) else {
+            eprintln!("{path} is not here: the suite cases are skipped");
+            return Vec::new();
+        };
         // No input has a CR: undo a CRLF conversion of the checkout.
-        let text = String::from_utf8_lossy(data).replace("\r\n", "\n");
+        let text = String::from_utf8_lossy(&data).replace("\r\n", "\n");
         let mut rest = text.as_str();
         let mut cases = Vec::new();
         while let Some((line, after)) = rest.split_once('\n') {
@@ -1300,6 +1437,9 @@ mod tests {
     #[test]
     fn damaged_inputs_do_not_panic() {
         let cases = suite();
+        if cases.is_empty() {
+            return;
+        }
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = move || {
             state ^= state << 13;

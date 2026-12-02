@@ -84,15 +84,63 @@ pub fn select(input: &[u8], query: &Query<'_>) -> Selection {
 /// parser and decoded text as [`select`]. The error is the one that
 /// [`select`] reports; the events stop there.
 pub(crate) fn events<'a, E: Events<'a>>(input: &'a [u8], events: E) -> (E, Option<FormatError>) {
-    let never = |_: &[u8]| false;
-    let query = Query {
-        is_match: &never,
-        keys: false,
-        values: false,
-        scope: Scope::Own,
-    };
-    let (selection, events) = run(input, &query, events);
-    (events, selection.error)
+    let mut parser = EventParser::new(input, events);
+    while parser.resume() {}
+    let error = parser.error.take();
+    (parser.parser.sel.ev, error)
+}
+
+fn never(_: &[u8]) -> bool {
+    false
+}
+
+/// A parse that gives its events in steps: [`EventParser::resume`] runs
+/// until the sink asks for a pause ([`Events::pause`]) or the input ends.
+pub(crate) struct EventParser<'a, E> {
+    parser: Parser<'a, 'static, E>,
+    done: bool,
+    error: Option<FormatError>,
+}
+
+impl<'a, E: Events<'a>> EventParser<'a, E> {
+    pub fn new(input: &'a [u8], events: E) -> Self {
+        let query = Query {
+            is_match: &never,
+            keys: false,
+            values: false,
+            scope: Scope::Own,
+        };
+        EventParser {
+            parser: parser(input, query, events),
+            done: false,
+            error: None,
+        }
+    }
+
+    /// Runs the parse until the sink asks for a pause (true) or the input
+    /// ends (false; [`Self::error`] then tells if it ends at an error).
+    pub fn resume(&mut self) -> bool {
+        if self.done {
+            return false;
+        }
+        match self.parser.run() {
+            Ok(()) if self.parser.state != State::End => return true,
+            Ok(()) => {}
+            Err(e) => {
+                let e = self.parser.cause(e);
+                self.error = Some(FormatError {
+                    offset: e.offset,
+                    message: e.msg.to_string(),
+                });
+            }
+        }
+        self.done = true;
+        false
+    }
+
+    pub fn events(&mut self) -> &mut E {
+        &mut self.parser.sel.ev
+    }
 }
 
 /// The place of a node in its parent.
@@ -180,6 +228,10 @@ pub(crate) trait Events<'a> {
     fn empty(&mut self, _role: Role, _props: Props<'a>, _at: usize) {}
     /// An alias: the anchor name (without `*`) and the token range.
     fn alias(&mut self, _role: Role, _name: &'a [u8], _span: Range<usize>) {}
+    /// Stops the parse before its next step ([`EventParser::resume`]).
+    fn pause(&self) -> bool {
+        false
+    }
 }
 
 /// No events: [`select`].
@@ -188,46 +240,14 @@ struct NoEvents;
 impl Events<'_> for NoEvents {}
 
 fn run<'a, E: Events<'a>>(input: &'a [u8], query: &Query<'_>, ev: E) -> (Selection, E) {
-    // YAML is Unicode text. The parser stops at the first byte that is not
-    // UTF-8, so the members before it are still found.
-    let (mut valid, mut bad) = match std::str::from_utf8(input) {
-        Ok(_) => (usize::MAX, "invalid UTF-8"),
-        Err(e) => (e.valid_up_to(), "invalid UTF-8"),
+    let query = Query {
+        is_match: query.is_match,
+        keys: query.keys,
+        values: query.values,
+        scope: query.scope,
     };
-    if let Some(i) = first_prohibited(&input[..valid.min(input.len())]) {
-        (valid, bad) = (i, "a character that YAML does not allow");
-    }
-    let mut parser = Parser {
-        sc: Scanner::new(input),
-        input,
-        valid,
-        bad,
-        state: State::ImplicitDocumentStart,
-        states: Vec::new(),
-        handles: Vec::new(),
-        anchors: HashSet::new(),
-        sel: Selector {
-            query,
-            input,
-            open: Vec::new(),
-            members: Vec::new(),
-            hits: Vec::new(),
-            last_end: 0,
-            tail: (NONE, NONE, 0),
-            buf: Vec::new(),
-            ev,
-        },
-    };
-    // A scanner error with tokens in the queue comes after these tokens: it
-    // is the cause, also if the parser stops at one of them.
-    let error = parser.run().err().map(|e| match parser.sc.pending_error() {
-        Some(p) if p.offset <= valid => p,
-        Some(_) => Error {
-            offset: valid,
-            msg: bad,
-        },
-        None => e,
-    });
+    let mut parser = parser(input, query, ev);
+    let error = parser.run().err().map(|e| parser.cause(e));
     let Selector {
         mut members,
         mut hits,
@@ -253,6 +273,39 @@ fn run<'a, E: Events<'a>>(input: &'a [u8], query: &Query<'_>, ev: E) -> (Selecti
         }),
     };
     (selection, ev)
+}
+
+fn parser<'a, 'q, E: Events<'a>>(input: &'a [u8], query: Query<'q>, ev: E) -> Parser<'a, 'q, E> {
+    // YAML is Unicode text. The parser stops at the first byte that is not
+    // UTF-8, so the members before it are still found.
+    let (mut valid, mut bad) = match std::str::from_utf8(input) {
+        Ok(_) => (usize::MAX, "invalid UTF-8"),
+        Err(e) => (e.valid_up_to(), "invalid UTF-8"),
+    };
+    if let Some(i) = first_prohibited(&input[..valid.min(input.len())]) {
+        (valid, bad) = (i, "a character that YAML does not allow");
+    }
+    Parser {
+        sc: Scanner::new(input),
+        input,
+        valid,
+        bad,
+        state: State::ImplicitDocumentStart,
+        states: Vec::new(),
+        handles: Vec::new(),
+        anchors: HashSet::new(),
+        sel: Selector {
+            query,
+            input,
+            open: Vec::new(),
+            members: Vec::new(),
+            hits: Vec::new(),
+            last_end: 0,
+            tail: (NONE, NONE, 0),
+            buf: Vec::new(),
+            ev,
+        },
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -291,7 +344,7 @@ struct Open {
 
 /// Collects the result while the parser runs.
 struct Selector<'a, 'q, E> {
-    query: &'q Query<'q>,
+    query: Query<'q>,
     input: &'a [u8],
     /// The open members, outermost first. Index 0 is the root node of the
     /// current document.
@@ -451,8 +504,24 @@ struct Parser<'a, 'q, E> {
 }
 
 impl<'a, E: Events<'a>> Parser<'a, '_, E> {
+    /// A scanner error with tokens in the queue comes after these tokens:
+    /// it is the cause, also if the parser stops at one of them.
+    fn cause(&self, e: Error) -> Error {
+        match self.sc.pending_error() {
+            Some(p) if p.offset <= self.valid => p,
+            Some(_) => Error {
+                offset: self.valid,
+                msg: self.bad,
+            },
+            None => e,
+        }
+    }
+
     fn run(&mut self) -> Result<()> {
         loop {
+            if self.sel.ev.pause() {
+                return Ok(());
+            }
             match self.state {
                 State::End => return Ok(()),
                 State::ImplicitDocumentStart => self.document_start(true)?,
@@ -736,7 +805,7 @@ impl<'a, E: Events<'a>> Parser<'a, '_, E> {
         let start = self.sel.open.last().map_or(0, |m| m.start);
         let at = self.sel.last_end.max(start);
         self.sel.ev.empty(role, props, at);
-        let q = self.sel.query;
+        let q = &self.sel.query;
         if role == Role::Root || !(if role == Role::Key { q.keys } else { q.values }) {
             return;
         }
@@ -747,11 +816,12 @@ impl<'a, E: Events<'a>> Parser<'a, '_, E> {
 
     /// Tests a scalar or an alias token.
     fn scalar(&mut self, role: Role, t: Token) {
-        let q = self.sel.query;
+        let q = &self.sel.query;
         if !(if role == Role::Key { q.keys } else { q.values }) {
             return;
         }
-        if (q.is_match)(decode(self.input, t, &mut self.sel.buf)) {
+        let is_match = q.is_match;
+        if is_match(decode(self.input, t, &mut self.sel.buf)) {
             self.sel.hit(t.start..t.end);
         }
     }
