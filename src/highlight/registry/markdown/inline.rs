@@ -435,26 +435,6 @@ impl Inline {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn link_pass_visits_each_opening_bracket_once() {
-        let unit = b"[[nested](inner)](outer) [next][ref] ";
-        let count = 2_048;
-        let text = unit.repeat(count);
-        let mut inline = Inline::default();
-        let mut paint = vec![None; text.len()];
-        inline.scan(&text, 0, Options { emphasis: true, pipes: false }, &mut paint);
-        assert_eq!(paint[1], Some(Class::Link));
-        assert_eq!(paint[9], Some(Class::Link));
-        assert_eq!(paint[26], Some(Class::Link));
-        assert_eq!(paint[0], Some(Class::Punctuation));
-        assert!(inline.link_visits <= 5 * count, "{} link visits", inline.link_visits);
-    }
-}
-
 /// The end of a bare `http://` or `https://` URL (a GFM extension).
 fn url(text: &[u8], from: usize, at: usize) -> Option<usize> {
     if at > from && !matches!(text[at - 1], b' ' | b'\t' | b'(' | b'*' | b'_' | b'~') {
@@ -485,4 +465,24 @@ fn url(text: &[u8], from: usize, at: usize) -> Option<usize> {
         end -= 1;
     }
     (end > at + scheme).then_some(end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_pass_visits_each_opening_bracket_once() {
+        let unit = b"[[nested](inner)](outer) [next][ref] ";
+        let count = 2_048;
+        let text = unit.repeat(count);
+        let mut inline = Inline::default();
+        let mut paint = vec![None; text.len()];
+        inline.scan(&text, 0, Options { emphasis: true, pipes: false }, &mut paint);
+        assert_eq!(paint[1], Some(Class::Link));
+        assert_eq!(paint[9], Some(Class::Link));
+        assert_eq!(paint[26], Some(Class::Link));
+        assert_eq!(paint[0], Some(Class::Punctuation));
+        assert!(inline.link_visits <= 5 * count, "{} link visits", inline.link_visits);
+    }
 }
