@@ -28,11 +28,13 @@ pub(super) fn address(token: &[u8]) -> bool {
         })
 }
 
-/// Check a colon, dash or Cisco dotted MAC address.
+/// Check a colon or dash MAC address, a Cisco dotted MAC address
+/// (`0000.5e00.5301`) or a Huawei and H3C dashed MAC address
+/// (`0000-5e00-5301`).
 pub(super) fn mac(token: &[u8]) -> bool {
     let (group, sep) = match token {
         [_, _, sep @ (b':' | b'-'), ..] if token.len() == 17 => (2, *sep),
-        [_, _, _, _, b'.', ..] if token.len() == 14 => (4, b'.'),
+        [_, _, _, _, sep @ (b'.' | b'-'), ..] if token.len() == 14 => (4, *sep),
         _ => return false,
     };
     token.iter().enumerate().all(|(i, b)| {
