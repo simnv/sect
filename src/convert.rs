@@ -2,12 +2,16 @@
 //! deliberately separate from the byte-exact emitter and never matches text.
 
 mod json;
+mod output;
 mod serialize;
 mod toml;
 mod xml;
 
 use std::borrow::Cow;
+use std::io::{self, Write};
 use std::ops::Range;
+
+use encoding_rs::Encoding;
 
 use crate::cli::OutputFormat;
 use crate::detect::Kind;
@@ -42,42 +46,125 @@ struct Keep<'a> {
     invert: bool,
 }
 
-impl Keep<'_> {
+impl<'a> Keep<'a> {
     fn at(self, pos: usize) -> bool {
-        let next = self.members.partition_point(|span| span.end <= pos);
-        let selected = self.members.get(next).is_some_and(|span| span.start <= pos);
+        let selected = self.next(pos).is_some_and(|span| span.start <= pos);
         selected != self.invert
+    }
+
+    fn next(self, pos: usize) -> Option<&'a Range<usize>> {
+        let index = self.members.partition_point(|span| span.end <= pos);
+        self.members.get(index)
     }
 }
 
-pub(crate) fn document(
+pub(crate) enum Error {
+    Message(String),
+    Located { offset: usize, message: String },
+}
+
+pub(crate) struct Document<'a>(Body<'a>);
+
+enum Body<'a> {
+    Tree(Value<'a>),
+    CompleteJson(&'a [u8]),
+}
+
+pub(crate) struct Output {
+    pub(crate) format: OutputFormat,
+    pub(crate) stream: bool,
+    pub(crate) pretty: bool,
+    pub(crate) encoding: Option<&'static Encoding>,
+    pub(crate) line_buffered: bool,
+}
+
+impl Document<'_> {
+    pub(crate) fn validate(&self, format: OutputFormat) -> std::result::Result<(), Error> {
+        match &self.0 {
+            Body::Tree(value) => serialize::validate(value, format).map_err(Error::Message),
+            Body::CompleteJson(_) => Ok(()),
+        }
+    }
+
+    pub(crate) fn write(self, out: &mut dyn Write, options: Output) -> io::Result<()> {
+        let mut out = output::Writer::new(out, &options);
+        match self.0 {
+            Body::Tree(value) => serialize::write(
+                &value,
+                options.format,
+                options.stream,
+                options.pretty,
+                &mut out,
+            ),
+            Body::CompleteJson(source) => {
+                json::write_complete(source, options.pretty && !options.stream, &mut out)
+            }
+        }
+    }
+}
+
+pub(crate) fn document<'a>(
     kind: Kind,
-    doc: &[u8],
+    doc: &'a [u8],
     selection: &Selection,
     invert: bool,
     format: OutputFormat,
-    pretty: bool,
-) -> Result<Option<Vec<u8>>> {
-    if (!invert && selection.members.is_empty())
-        || (invert && selection.error.is_some())
+) -> std::result::Result<Option<Document<'a>>, Error> {
+    if matches!(kind, Kind::Json | Kind::Jsonl) && selection.error.is_none() {
+        json::check_surrogates(doc)?;
+    }
+    if (!invert && selection.members.is_empty() && kind != Kind::Toml)
+        || selection.error.is_some()
         || doc.iter().all(u8::is_ascii_whitespace)
     {
         return Ok(None);
     }
-    // On a syntax error, use the valid prefix to recover completed selections,
-    // and close their open containers in the converted document.
-    let end = selection.error.as_ref().map_or(doc.len(), |e| e.offset);
+    if matches!(kind, Kind::Json | Kind::Jsonl)
+        && format == OutputFormat::Json
+        && invert
+        && selection.members.is_empty()
+    {
+        return json::complete(doc).map(|doc| Some(Document(Body::CompleteJson(doc))));
+    }
     let keep = Keep {
         members: &selection.members,
         invert,
     };
     let value = match kind {
-        Kind::Json | Kind::Jsonl => json::prune(&doc[..end], keep)?,
-        Kind::Toml => toml::prune(&doc[..end], keep, selection.error.is_some())?,
-        Kind::Xml => xml::prune(&doc[..end], keep)?,
-        Kind::Yaml => return Err("YAML input is not supported yet".into()),
+        Kind::Json | Kind::Jsonl => json::prune(doc, keep).map_err(Error::Message)?,
+        Kind::Toml => toml::prune(doc, keep).map_err(|error| Error::Located {
+            offset: error.offset,
+            message: error.message,
+        })?,
+        Kind::Xml => xml::prune(doc, keep).map_err(Error::Message)?,
+        Kind::Yaml => return Err(Error::Message("YAML input is not supported yet".into())),
     };
-    value
-        .map(|value| serialize::document(&value, format, kind == Kind::Jsonl, pretty))
-        .transpose()
+    Ok(value.map(|value| Document(Body::Tree(value))))
+}
+
+/// The ordinary sniff can fall back to text from a malformed candidate.
+/// Conversion reports its parser diagnostic for a recognizable opener.
+pub(crate) fn malformed_candidate(window: &[u8]) -> Option<Kind> {
+    let start = window.iter().position(|b| !b.is_ascii_whitespace())?;
+    let rest = &window[start..];
+    match rest {
+        [b'{' | b'"', ..] => Some(Kind::Json),
+        [b'[', tail @ ..] if json_array_candidate(tail.trim_ascii_start()) => Some(Kind::Json),
+        [b'<', b'!', ..] if rest.starts_with(b"<!DOCTYPE") => Some(Kind::Xml),
+        [b'<', b, ..]
+            if b.is_ascii_alphabetic() || *b >= 0x80 || matches!(b, b'_' | b':' | b'?') =>
+        {
+            Some(Kind::Xml)
+        }
+        _ => None,
+    }
+}
+
+fn json_array_candidate(tail: &[u8]) -> bool {
+    matches!(
+        tail,
+        [] | [b'{' | b'[' | b'"' | b'-' | b'0'..=b'9' | b']', ..]
+    ) || [b"true".as_slice(), b"false", b"null"]
+        .iter()
+        .any(|literal| tail.starts_with(literal) || literal.starts_with(tail))
 }

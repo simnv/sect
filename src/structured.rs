@@ -102,6 +102,8 @@ pub(crate) struct Structured<'c> {
     matcher: Option<Matcher>,
     prefilter: Option<Prefilter>,
     ready: bool,
+    converted_any: bool,
+    conversion_encoding: Option<&'static Encoding>,
     /// A parse error (or another structured-mode error) was reported.
     pub(crate) failed: bool,
     /// Build the prefilter (tests turn it off for a reference run).
@@ -141,6 +143,8 @@ impl<'c> Structured<'c> {
             matcher: None,
             prefilter: None,
             ready: false,
+            converted_any: false,
+            conversion_encoding: None,
             failed: false,
             use_prefilter: true,
             #[cfg(test)]
@@ -220,7 +224,7 @@ impl<'c> Structured<'c> {
         if self.cfg.output.is_some() {
             return Route::Done(Err(text::Error::Input(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "--output (-o) requires structured input",
+                "--output (-o) requires structured input (use -f FMT to specify the input format)",
             ))));
         }
         Route::Text(prefix.chain(source))
@@ -246,7 +250,14 @@ impl<'c> Structured<'c> {
                     }
                 };
                 match detect::sniff(window, source.eof, full) {
-                    Sniff::Text | Sniff::Format(Kind::Yaml) => return Ok(None),
+                    Sniff::Text => {
+                        return Ok(if self.converting() {
+                            crate::convert::malformed_candidate(window)
+                        } else {
+                            None
+                        });
+                    }
+                    Sniff::Format(Kind::Yaml) => return Ok(None),
                     Sniff::Format(kind) => return Ok(Some(kind)),
                     Sniff::More if source.eof || full => return Ok(None),
                     Sniff::More => {}
@@ -340,14 +351,21 @@ impl<'c> Structured<'c> {
             return Some(self.stream(label, doc, source, sink, select_output));
         }
         let converting = self.converting();
-        let strict = self.cfg.strict || (converting && self.cfg.invert);
+        let strict = self.cfg.strict || converting;
         let selection = self.select(kind, text, strict);
-        let result = if origin == Origin::Sniff && selection.error.is_some() {
+        let result = if origin == Origin::Sniff && selection.error.is_some() && !converting {
             None
         } else {
             select_output(sink.writer_mut(), info);
+            if converting {
+                self.select_conversion_encoding(info);
+            }
             let written = if converting {
-                self.output_converted(kind, text, &selection, label, 1, sink)
+                if incomplete {
+                    Ok(())
+                } else {
+                    self.output_converted(kind, text, &selection, label, 1, sink)
+                }
             } else {
                 self.output(kind, text, &selection, label, 1, sink)
             }
@@ -373,6 +391,16 @@ impl<'c> Structured<'c> {
 
     fn converting(&self) -> bool {
         self.cfg.output.is_some() && !self.cfg.count && !self.cfg.files_with_matches
+    }
+
+    fn select_conversion_encoding(&mut self, input: InputEncoding) {
+        if self.conversion_encoding.is_none() {
+            self.conversion_encoding = match self.cfg.output_encoding {
+                Some(crate::cli::OutputEncoding::Named(encoding)) => Some(encoding),
+                Some(crate::cli::OutputEncoding::Same) => Some(input.encoding()),
+                None => None,
+            };
+        }
     }
 
     /// The engine result for one document; the prefilter can skip it
@@ -469,26 +497,67 @@ impl<'c> Structured<'c> {
     ) -> io::Result<()> {
         let format = self.cfg.output.expect("conversion was requested");
         let pretty = self.cfg.pretty.unwrap_or_else(|| sink.interactive());
-        match crate::convert::document(kind, doc, selection, self.cfg.invert, format, pretty) {
-            Ok(Some(out)) => {
-                if kind == Kind::Jsonl && format == OutputFormat::Toml && sink.started_file_output()
-                {
-                    // TOML has no multi-document reader. Delimit each
-                    // standalone document with a reserved comment line.
-                    sink.lines(b"# ---\n", 0, false)?;
+        let document = crate::convert::document(kind, doc, selection, self.cfg.invert, format)
+            .and_then(|document| {
+                let Some(document) = document else {
+                    return Ok(None);
+                };
+                if format == OutputFormat::Toml && self.converted_any {
+                    return Err(crate::convert::Error::Message(
+                        "TOML output accepts only one document (use -o json or -o yaml)".into(),
+                    ));
                 }
-                if self.cfg.line_buffered {
-                    for line in out.split_inclusive(|&byte| byte == b'\n') {
-                        sink.lines(line, 0, false)?;
+                document.validate(format)?;
+                Ok(Some(document))
+            });
+        match document {
+            Ok(Some(document)) => {
+                if format == OutputFormat::Yaml && sink.converted_header() {
+                    let name = String::from_utf8_lossy(label).replace(
+                        |ch: char| {
+                            ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}' | '\u{feff}')
+                        },
+                        " ",
+                    );
+                    writeln!(sink.writer_mut(), "# ==> {name} <==")?;
+                    if self.cfg.line_buffered {
+                        sink.flush()?;
                     }
-                } else {
-                    sink.lines(&out, 0, false)?;
                 }
+                document.write(
+                    sink.writer_mut(),
+                    crate::convert::Output {
+                        format,
+                        stream: kind == Kind::Jsonl
+                            || self.cfg.files.len() > 1
+                            || self.cfg.recursive,
+                        pretty,
+                        encoding: self.conversion_encoding,
+                        line_buffered: self.cfg.line_buffered,
+                    },
+                )?;
+                sink.converted_document();
+                self.converted_any = true;
             }
             Ok(None) => {}
-            Err(msg) => {
+            Err(error) => {
                 sink.flush()?;
-                crate::report(&[label, b": ", msg.as_bytes()]);
+                match error {
+                    crate::convert::Error::Message(msg) => {
+                        crate::report(&[label, b": ", msg.as_bytes()])
+                    }
+                    crate::convert::Error::Located { offset, message } => {
+                        let before = &doc[..offset];
+                        let start = memrchr(b'\n', before).map_or(0, |i| i + 1);
+                        let line = first_line + crate::emit::count_lf(before);
+                        let column = 1 + before[start..]
+                            .iter()
+                            .filter(|&&b| !(0x80..0xc0).contains(&b))
+                            .count();
+                        let msg = format!(":{line}:{column}: {message}");
+                        crate::report(&[label, msg.as_bytes()]);
+                    }
+                }
                 self.failed = true;
             }
         }
@@ -544,6 +613,9 @@ impl<'c> Structured<'c> {
     ) -> Result<(), text::Error> {
         let info = InputEncoding::of(self.cfg.encoding, prefix);
         select_output(sink.writer_mut(), info);
+        if self.converting() {
+            self.select_conversion_encoding(info);
+        }
         let (encoding, skip) = convert(info);
         let reader = (&prefix[skip..]).chain(source);
         match encoding {
@@ -703,7 +775,7 @@ impl<'c> Structured<'c> {
     ) -> io::Result<u64> {
         for doc in chunk.split_inclusive(|&byte| byte == b'\n') {
             let doc = content(doc);
-            let selection = self.select(Kind::Jsonl, doc, self.cfg.strict || self.cfg.invert);
+            let selection = self.select(Kind::Jsonl, doc, true);
             self.output_converted(Kind::Jsonl, doc, &selection, label, line, sink)?;
             line += 1;
         }

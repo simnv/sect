@@ -157,8 +157,15 @@ impl<W: Write> Sink<W> {
         self.flush_chunks
     }
 
-    pub(crate) fn started_file_output(&self) -> bool {
-        !self.out.fresh
+    pub(crate) fn converted_header(&self) -> bool {
+        self.out.fresh && self.out.headers
+    }
+
+    /// Converted output bypasses line formatting and can count as a
+    /// document even when the serializer writes no bytes (empty TOML).
+    pub(crate) fn converted_document(&mut self) {
+        self.out.fresh = false;
+        self.out.n += 1;
     }
 
     /// True if `-c` counts output lines.

@@ -32,7 +32,9 @@ toml
 --- input
 {"skip":0,"keep":{"z":2,"a":3}}
 --- expected
-keep = { z = 2, a = 3 }
+[keep]
+z = 2
+a = 3
 === jsonl to json
 --- args
 -f
@@ -76,8 +78,8 @@ toml
 {"keep":3,"skip":0}
 --- expected
 keep = 2
-# ---
-keep = 3
+--- status
+2
 === toml to json
 --- args
 -f
@@ -119,7 +121,8 @@ toml
 skip = 0
 keep = [2, 3]
 --- expected
-srv = { keep = [2, 3] }
+[srv]
+keep = [2, 3]
 === xml to json
 --- args
 -f
@@ -155,4 +158,7 @@ toml
 --- input
 <r><skip/><keep a="v">two</keep></r>
 --- expected
-r = { keep = { "@a" = "v", "#text" = "two" } }
+[r]
+[r.keep]
+"@a" = "v"
+"#text" = "two"

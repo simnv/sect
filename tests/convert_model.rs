@@ -206,6 +206,126 @@ fn toml_output_errors_explain_what_is_not_representable() {
 }
 
 #[test]
+fn conversion_errors_explain_paths_positions_and_input_format() {
+    let incorrect = [
+        (vec!["-o", "json", "a"], "a = 1", "-f FMT"),
+        (vec!["-o", "json", "a"], "[table]\na=1", "-f FMT"),
+        (vec!["-o", "json", "a"], "\"unclosed", "invalid JSON"),
+        (
+            vec!["-o", "json", "a"],
+            "{\"a\": 1, oops}",
+            "1:10: invalid JSON",
+        ),
+        (vec!["-o", "json", "a"], "<a><b></a>", "invalid XML"),
+        (
+            vec!["-f", "toml", "-o", "json", "hit"],
+            "hit=1\n[a]\n[a]",
+            ":3:1:",
+        ),
+        (
+            vec!["-f", "json", "-o", "toml", "keep"],
+            r#"{"keep":[0,{"x":null}]}"#,
+            "$.keep[1].x",
+        ),
+    ];
+    for (args, input, diagnostic) in incorrect {
+        let out = sect(&args, input.as_bytes());
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.contains(diagnostic),
+            "{diagnostic:?} not in {error:?}"
+        );
+    }
+}
+
+#[test]
+fn converted_xml_normalizes_cdata_line_endings_without_trimming_its_ends() {
+    let out = sect(
+        &["-f", "xml", "-o", "json", "-k", "^x$"],
+        b"<x><![CDATA[  \r\n]]></x>",
+    );
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"{\"x\":\"  \\n\"}\n");
+}
+
+#[test]
+fn encoded_json_and_yaml_escape_only_unrepresentable_characters() {
+    let input = r#"{"é日":"é日🌰"}"#.as_bytes();
+    for (format, expected) in [
+        ("json", "{\"é\\u65e5\":\"é\\u65e5\\ud83c\\udf30\"}\n"),
+        ("yaml", "\"é\\u65e5\": \"é\\u65e5\\U0001f330\"\n"),
+    ] {
+        let out = sect(
+            &["-f", "json", "-o", format, "--output-encoding=latin1", "."],
+            input,
+        );
+        assert_eq!(out.status.code(), Some(0), "{format}");
+        let latin1: Vec<_> = expected.chars().map(|ch| ch as u8).collect();
+        assert_eq!(out.stdout, latin1, "{format}");
+    }
+}
+
+#[test]
+fn converted_files_have_format_specific_stream_framing() {
+    let dir = std::env::temp_dir().join(format!("sect-convert-files-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    struct Clean(std::path::PathBuf);
+    impl Drop for Clean {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _clean = Clean(dir.clone());
+    std::fs::write(dir.join("a.json"), b"{\"hit\":1}").unwrap();
+    std::fs::write(dir.join("b.json"), b"{\"hit\":2}").unwrap();
+    let run = |options: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sect"))
+            .current_dir(&dir)
+            .args(options)
+            .args(["hit", "a.json", "b.json"])
+            .output()
+            .unwrap()
+    };
+    let out = run(&["-o", "json", "--pretty"]);
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"{\"hit\":1}\n{\"hit\":2}\n");
+    let out = run(&["-o", "yaml", "--color=always"]);
+    assert!(out.status.success());
+    assert_eq!(
+        out.stdout,
+        b"# ==> a.json <==\n---\nhit: 1\n# ==> b.json <==\n---\nhit: 2\n"
+    );
+    let out = run(&["-o", "yaml", "--no-filename"]);
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"---\nhit: 1\n---\nhit: 2\n");
+    let out = run(&["-o", "toml"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.stdout, b"hit = 1\n");
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("b.json") && error.contains("-o json") && error.contains("-o yaml"),
+        "{error}"
+    );
+}
+
+#[test]
+fn second_toml_document_is_rejected_before_output_value_validation() {
+    let out = sect(
+        &["-f", "jsonl", "-o", "toml", "^hit$"],
+        b"{\"hit\":1}\n{\"hit\":null}\n",
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.stdout, b"hit = 1\n");
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("-o json") && error.contains("-o yaml"),
+        "{error}"
+    );
+}
+
+#[test]
 fn deeply_nested_conversion_reports_an_error_without_overflowing() {
     let doc = format!("{}1{}", "[".repeat(10_000), "]".repeat(10_000));
     let out = sect(&["-f", "json", "-o", "json", "1"], doc.as_bytes());

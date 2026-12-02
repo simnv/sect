@@ -1,0 +1,282 @@
+=== omit deep JSON array before the hit
+--- args
+-f
+json
+-o
+json
+-k
+^hit$
+--- input
+{"skip":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[0]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],"hit":1}
+--- expected
+{"hit":1}
+=== omit deep TOML array before the hit
+--- args
+-f
+toml
+-o
+json
+-k
+^hit$
+--- input
+skip=[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[0]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]
+hit=1
+--- expected
+{"hit":1}
+=== omit deep XML branch before the hit
+--- args
+-f
+xml
+-o
+json
+-k
+^hit$
+--- input
+<r><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip><skip>0</skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip></skip><hit>1</hit></r>
+--- expected
+{"r":{"hit":"1"}}
+=== mixed XML keeps whitespace CDATA and inherited xml space
+--- args
+-f
+xml
+-o
+json
+-k
+^r$
+--- input
+<r xml:space="preserve"><a> a <b/> b </a><x><![CDATA[
+  z  ]]></x><y xml:space="default"> x<!-- c --> y </y><z/></r>
+--- expected
+{"r":{"@xml:space":"preserve","a":{"#text":" a  b ","b":""},"x":"\n  z  ","y":{"@xml:space":"default","#text":"x y"},"z":""}}
+=== YAML numbers resolve in both schemas
+--- args
+-f
+toml
+-o
+yaml
+-k
+^(large|small|oct|hex|bin|zero|exp)$
+--- input
+large=1E400
+small=5e-2
+oct=0o755
+hex=0xDEAD_beef
+bin=0b1101
+zero=-0
+exp=1.20e3
+--- expected
+large: 1.0E+400
+small: 5.0e-2
+oct: 493
+hex: 3735928559
+bin: 13
+zero: -0
+exp: 1.20e+3
+=== TOML sections follow scalars and arrays of tables expand
+--- args
+-f
+json
+-o
+toml
+-v
+never
+--- input
+{"table":{"inner":{},"n":1},"scalar":2,"rows":[{"n":1},{"n":2}],"mix":[{},1]}
+--- expected
+scalar = 2
+mix = [{}, 1]
+[table]
+n = 1
+[table.inner]
+[[rows]]
+n = 1
+[[rows]]
+n = 2
+=== inverted empty TOML still counts as a document
+--- args
+-f
+json
+-v
+-o
+toml
+^a$
+--- input
+{"a":1}
+--- expected
+=== malformed unselected JSON Lines records still report an error
+--- args
+-f
+jsonl
+-o
+json
+--fixed-strings
+hit
+--- input
+{"hit":1}
+{"miss":!}
+{"hit":2}
+--- expected
+{"hit":1}
+{"hit":2}
+--- status
+2
+=== JSON autodetection reports malformed structured input
+--- args
+-o
+json
+a
+--- input
+{"a": 1, oops}
+--- expected
+--- status
+2
+=== valid surrogate pair and literal replacement character are retained
+--- args
+-f
+json
+-o
+json
+-k
+^hit$
+--- input
+{"hit":"🌰�\ud83c\udf30","drop":"safe"}
+--- expected
+{"hit":"🌰�🌰"}
+=== unpaired surrogates are errors outside the selection too
+--- args
+-f
+json
+-o
+json
+-k
+^absent$
+--- input
+{"drop":"\ud800"}
+--- expected
+--- status
+2
+=== wholly omitted inverted deep JSON array is skipped
+--- args
+-f
+json
+-o
+json
+-v
+-k
+^drop$
+--- input
+{"keep":1,"drop":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[0]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}
+--- expected
+{"keep":1}
+=== redefining a TOML table is an error even in an omitted table
+--- args
+-f
+toml
+-o
+json
+-k
+^hit$
+--- input
+hit=1
+[a]
+[a]
+--- expected
+--- status
+2
+=== duplicate inline TOML keys are rejected even when omitted
+--- args
+-f
+toml
+-o
+json
+-k
+^hit$
+--- input
+hit=1
+bad=[{ a=1,a=2 }]
+--- expected
+--- status
+2
+=== implicit TOML headers can become explicit once and inline tables are closed
+--- args
+-f
+toml
+-o
+json
+-v
+never
+--- input
+[a.b]
+x=1
+[a]
+y=2
+--- expected
+{"a":{"b":{"x":1},"y":2}}
+=== TOML cannot extend a closed inline table
+--- args
+-f
+toml
+-o
+json
+-k
+^hit$
+--- input
+hit=1
+bad={}
+bad.x=2
+--- expected
+--- status
+2
+=== TOML cannot turn a dotted key table into a header
+--- args
+-f
+toml
+-o
+json
+-k
+^hit$
+--- input
+hit=1
+a.b=1
+[a]
+--- expected
+--- status
+2
+=== TOML YAML nonfinite spellings work in both schemas
+--- args
+-f
+toml
+-o
+yaml
+-v
+never
+--- input
+a=+inf
+b=-inf
+c=-nan
+--- expected
+a: .inf
+b: -.inf
+c: .nan
+=== fully retained JSON replays nested and empty values through the pretty formatter
+--- args
+-f
+json
+-v
+-o
+json
+--pretty
+^absent$
+--- input
+ { "first": [{   }, { "1": "hé:llo" }], "zero": -0, "last": [ ] }
+--- expected
+{
+  "first": [
+    {},
+    {
+      "1": "hé:llo"
+    }
+  ],
+  "zero": -0,
+  "last": []
+}

@@ -48,7 +48,7 @@ json
 {"z":1,"a":3,"z":2,"X":0}
 --- expected
 {"z":1,"a":3,"z":2}
-=== normalize lone surrogates but keep valid pairs
+=== refuse lone surrogates in selected JSON strings
 --- args
 -f
 json
@@ -58,7 +58,8 @@ json
 --- input
 {"keep":{"\uD800":"\uD800\ud83c\udf30"}}
 --- expected
-{"keep":{"�":"�🌰"}}
+--- status
+2
 === retain exact JSON number text
 --- args
 -f
@@ -223,7 +224,7 @@ json
 --- input
 <r><n>no</n><m>yes</m><n>yes</n></r>
 --- expected
-{"r":{"n":[{"#text":"yes"}],"m":{"#text":"yes"}}}
+{"r":{"n":["yes"],"m":"yes"}}
 === invert prunes from source structure without byte surgery
 --- args
 -f
@@ -371,7 +372,7 @@ json
 --- expected
 {"keep":2}
 {"keep":3}
-=== JSON syntax error still prints complete selections with original paths
+=== JSON syntax error emits no document
 --- args
 -f
 json
@@ -381,10 +382,9 @@ json
 --- input
 {"a":{"keep":2,"bad":@
 --- expected
-{"a":{"keep":2}}
 --- status
 2
-=== TOML syntax error still prints complete selections
+=== TOML syntax error emits no document
 --- args
 -f
 toml
@@ -396,10 +396,9 @@ json
 keep=2
 bad=
 --- expected
-{"a":{"keep":2}}
 --- status
 2
-=== XML syntax error still prints closed selections and open ancestors
+=== XML syntax error emits no document
 --- args
 -f
 xml
@@ -409,7 +408,6 @@ json
 --- input
 <r><keep/><bad><
 --- expected
-{"r":{"keep":{}}}
 --- status
 2
 === detected structured input
@@ -572,7 +570,7 @@ json
 --- input
 <r attr="x"><n><gone/></n><n><keep/><gone/></n></r>
 --- expected
-{"r":{"@attr":"x","n":[{},{"keep":{}}]}}
+{"r":{"@attr":"x","n":[{},{"keep":""}]}}
 === TOML invert removes exactly the selected array-of-tables epoch
 --- args
 -f
@@ -610,7 +608,6 @@ json
 {"keep":1,"bad":@}
 {"keep":2}
 --- expected
-{"keep":1}
 {"keep":2}
 --- status
 2
@@ -625,7 +622,7 @@ toml
 {"drop":null,"keep":true,"other":{"drop":null}}
 --- expected
 keep = true
-=== TOML record separator cannot occur inside a serialized string
+=== a second TOML document is an error
 --- args
 -f
 jsonl
@@ -637,5 +634,5 @@ toml
 {"keep":2}
 --- expected
 keep = "first\n# ---\nlast"
-# ---
-keep = 2
+--- status
+2
