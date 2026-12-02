@@ -2,9 +2,22 @@
 name = "sect-cli"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 description = "Cisco-style `section` filter for text, JSON, YAML, TOML and XML"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/OWNER/sect"
+readme = "README.md"
+keywords = ["cli", "grep", "section", "cisco", "filter"]
+categories = ["command-line-utilities", "text-processing", "parsing"]
 publish = false
+include = [
+    "/Cargo.toml",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/src/**",
+]
 
 [lib]
 name = "sect_cli"
@@ -44,4 +57,12 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
+
+[package.metadata.dist]
+dist = true
 
