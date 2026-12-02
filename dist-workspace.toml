@@ -17,7 +17,7 @@ include = ["THIRD-PARTY-NOTICES"]
 # The installers to generate for each app
 installers = ["shell", "powershell", "homebrew"]
 # A GitHub repo to push Homebrew formulas to
-tap = "OWNER/homebrew-tap"
+tap = "simnv/homebrew-tap"
 # Target platforms to build apps for (Rust target-triple syntax)
 targets = [
     "aarch64-apple-darwin",

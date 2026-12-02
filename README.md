@@ -9,19 +9,19 @@ Every package installs two identical binaries: `sect` and `section`.
 ### Shell installer (Linux and macOS)
 
 ```sh
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/OWNER/sect/releases/latest/download/sect-cli-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/simnv/sect/releases/latest/download/sect-cli-installer.sh | sh
 ```
 
 ### PowerShell installer (Windows)
 
 ```powershell
-powershell -ExecutionPolicy Bypass -c "irm https://github.com/OWNER/sect/releases/latest/download/sect-cli-installer.ps1 | iex"
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/simnv/sect/releases/latest/download/sect-cli-installer.ps1 | iex"
 ```
 
 ### Homebrew (macOS and Linux)
 
 ```sh
-brew install OWNER/tap/sect
+brew install simnv/tap/sect
 ```
 
 ### Scoop (Windows)
@@ -30,7 +30,7 @@ A Scoop manifest template lives at [`packaging/scoop/sect.json`](packaging/scoop
 
 ### Pre-built archives
 
-Download release archives for Linux (`x86_64` and `aarch64` musl), macOS (`arm64` and `x86_64`), and Windows (`x86_64` MSVC) from `https://github.com/OWNER/sect/releases`.
+Download release archives for Linux (`x86_64` and `aarch64` musl), macOS (`arm64` and `x86_64`), and Windows (`x86_64` MSVC) from `https://github.com/simnv/sect/releases`.
 
 ### Cargo
 
