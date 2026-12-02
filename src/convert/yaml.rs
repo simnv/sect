@@ -1,7 +1,7 @@
 //! Replay YAML events one document at a time. Omitted values do not enter
 //! the graph unless an anchor needs them for alias resolution.
 
-use std::{borrow::Cow, collections::HashMap, ops::Range};
+use std::{borrow::Cow, collections::HashMap, io::BufReader, ops::Range};
 
 use libyaml_safer::{EventData, Parser, ScalarStyle};
 
@@ -161,18 +161,24 @@ fn has_multiple(input: &[u8]) -> bool {
 struct Events<'a> {
     input: &'a [u8],
     base: usize,
-    parser: Parser<&'a [u8]>,
+    parser: Parser<BufReader<&'a [u8]>>,
 }
 
 impl<'a> Events<'a> {
     fn new(input: &'a [u8]) -> Self {
-        let mut parser = Parser::new();
-        parser.set_input(input);
         Self {
             input,
             base: 0,
-            parser,
+            parser: Self::parser(input),
         }
+    }
+
+    fn parser(input: &'a [u8]) -> Parser<BufReader<&'a [u8]>> {
+        let mut parser = Parser::new();
+        // The scanner decodes the entire slice returned by fill_buf into
+        // chars. A bare &[u8] would make that a second copy of the input.
+        parser.set_input(BufReader::new(input));
+        parser
     }
 
     fn read(&mut self) -> libyaml_safer::Result<(libyaml_safer::Event, usize)> {
@@ -182,8 +188,7 @@ impl<'a> Events<'a> {
             // The input engine permits an implicit next document after
             // an explicit end. Start a fresh event parser at that boundary.
             self.base += event.end_mark.index as usize;
-            self.parser = Parser::new();
-            self.parser.set_input(&self.input[self.base..]);
+            self.parser = Self::parser(&self.input[self.base..]);
         }
         Ok((event, base))
     }
