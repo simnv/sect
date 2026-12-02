@@ -10,7 +10,7 @@ use crate::text::Select;
 
 pub use crate::encoding::OutputEncoding;
 
-/// Input format (`-f`). YAML has no engine yet: `-f yaml` is a usage error.
+/// Input format (`-f`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Format {
     #[default]
@@ -18,6 +18,7 @@ pub enum Format {
     Text,
     Json,
     Jsonl,
+    Yaml,
     Toml,
     Xml,
 }
@@ -147,8 +148,8 @@ Options:
   -n, --line-number      Prefix each line with its line number
       --tab-width N      Width of a tab for indentation, 1 to 255 (default 4)
       --line-buffered    Flush the output after each line
-  -f, --format FMT       Input format: auto (default), text, json, jsonl, toml
-                         or xml
+  -f, --format FMT       Input format: auto (default), text, json, jsonl, yaml,
+                         toml or xml
   -o, --output FMT       Convert selected structured members to json, yaml or toml
       --pretty           Indent JSON output by two spaces (default on a terminal)
       --compact          Use compact JSON output (always used for JSON Lines)
@@ -234,9 +235,7 @@ where
                     "jsonl" => Format::Jsonl,
                     "toml" => Format::Toml,
                     "xml" => Format::Xml,
-                    "yaml" => {
-                        return Err(format!("format '{value}' is not supported yet"));
-                    }
+                    "yaml" | "yml" => Format::Yaml,
                     _ => {
                         return Err(format!(
                             "invalid format '{value}': use auto, text, json, jsonl, yaml, toml or xml"
@@ -575,6 +574,8 @@ mod tests {
             ("text", Format::Text),
             ("json", Format::Json),
             ("jsonl", Format::Jsonl),
+            ("yaml", Format::Yaml),
+            ("yml", Format::Yaml),
             ("toml", Format::Toml),
             ("xml", Format::Xml),
         ] {
@@ -586,8 +587,6 @@ mod tests {
         assert!(c.values_only && !c.keys_only && !c.strict);
         // --begin and --until select text in auto mode.
         assert_eq!(run(&["--begin", "a", "x"]).format, Format::Auto);
-        let e = parse(["-f", "yaml", "x"]).unwrap_err();
-        assert!(e.contains("not supported yet"), "{e}");
     }
 
     #[test]
@@ -622,7 +621,6 @@ mod tests {
             &["--tab-width", "256", "p"],
             &["--help=x"],
             &["--version=1"],
-            &["-f", "yaml", "p"],
             &["-f", "csv", "p"],
             &["-k", "-V", "p"],
             &["-f", "json", "--begin", "x", "p"],

@@ -125,6 +125,17 @@ impl Node {
 
 #[test]
 fn random_json_paths_and_values_follow_engine_ranges() {
+    follow_engine_ranges("json");
+}
+
+/// JSON is YAML flow style: the same documents through the YAML engine and
+/// the YAML conversion.
+#[test]
+fn random_yaml_flow_paths_and_values_follow_engine_ranges() {
+    follow_engine_ranges("yaml");
+}
+
+fn follow_engine_ranges(format: &str) {
     let mut rng = Random(0x56c2_5a9a_7b1f_f28d);
     for i in 0..192 {
         let (source, root) = rng.document(5, 0);
@@ -135,7 +146,7 @@ fn random_json_paths_and_values_follow_engine_ranges() {
             _ => (Some("-t"), Scope::Top),
         };
         let invert = i % 8 >= 4;
-        let mut args = vec!["-f", "json", "-o", "json", "hit"];
+        let mut args = vec!["-f", format, "-o", "json", "hit"];
         args.extend(mode);
         if invert {
             args.push("-v");
@@ -146,7 +157,11 @@ fn random_json_paths_and_values_follow_engine_ranges() {
             values: true,
             scope,
         };
-        let selection = sect_cli::json::select(source.as_bytes(), &query);
+        let selection = if format == "yaml" {
+            sect_cli::yaml::select(source.as_bytes(), &query)
+        } else {
+            sect_cli::json::select(source.as_bytes(), &query)
+        };
         assert!(selection.error.is_none());
         let out = sect(&args, source.as_bytes());
         let context = || {

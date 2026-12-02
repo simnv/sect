@@ -86,9 +86,10 @@ fn extension_selects_the_format() {
     );
     let xml = d.file("pom.xml", b"<p>\n  <v>1</v>\n</p>\n");
     check(&sect(&["^v$", &xml], b""), b"  <v>1</v>\n", 0);
-    // YAML has no engine yet: text in auto mode.
     let yaml = d.file("a.yaml", b"a:\n  b: 1\nc: 2\n");
-    check(&sect(&["a", &yaml], b""), b"a:\n  b: 1\n", 0);
+    check(&sect(&["-p", "^b$", &yaml], b""), b"a:\n  b: 1\n", 0);
+    let yml = d.file("b.YML", b"a: [x, y]\n");
+    check(&sect(&["^y$", &yml], b""), b"y\n", 0);
     // An extension wins over the sniff: a broken .json file is an error
     // (here JSON Lines, so the error names line 2).
     let text = d.file("b.json", b"{\"port\": 1}\n{\"port\": 2\n");
@@ -373,6 +374,19 @@ fn strict_checks_every_record() {
         b"{\"a\":1}\n{\"x\":2}\nBAD\n{\"b\":3}\n",
     );
     check(&out, b"{\"a\":1}\n{\"b\":3}\n", 2);
+    // -l with a whole document: an error after the first selection is not
+    // reported without --strict.
+    let doc = b"{\"a\": \"hit\",\n\"b\": @}\n";
+    check(
+        &sect(&["-f", "json", "-l", "hit"], doc),
+        b"(standard input)\n",
+        0,
+    );
+    check(
+        &sect(&["-f", "json", "--strict", "-l", "hit"], doc),
+        b"(standard input)\n",
+        2,
+    );
     // Without --strict, filters alone pass the lines as text.
     let out = sect(&["-f", "xml", "--include", "."], b"<broken\n");
     check(&out, b"<broken\n", 0);
@@ -677,4 +691,114 @@ fn white_space_before_the_xml_declaration_is_text() {
         b"<?xml version=\"1.0\"?><r><needle/></r>\n",
         0,
     );
+}
+
+#[test]
+fn yaml_input() {
+    let d = Dir::new("yaml");
+    // Encodings as for the other formats: UTF-16 with and without a mark,
+    // a legacy encoding with --encoding.
+    let text = "имя:\n  ключ: значение\nb: 1\n";
+    let f = d.file("u16.yaml", &utf16(text, true, true));
+    check(
+        &sect(&["ключ", &f], b""),
+        "  ключ: значение\n".as_bytes(),
+        0,
+    );
+    let f = d.file("u16be.yaml", &utf16(text, false, false));
+    let out = sect(&["--encoding", "utf-16be", "-p", "ключ", &f], b"");
+    check(&out, "имя:\n  ключ: значение\n".as_bytes(), 0);
+    let (cp, _, _) = encoding_rs::WINDOWS_1251.encode(text);
+    let f = d.file("cp.yaml", &cp);
+    let out = sect(&["--encoding", "cp1251", "значение", &f], b"");
+    check(&out, "  ключ: значение\n".as_bytes(), 0);
+    let out = sect(
+        &[
+            "--output-encoding",
+            "same",
+            "--encoding",
+            "cp1251",
+            "значение",
+            &f,
+        ],
+        b"",
+    );
+    check(
+        &out,
+        &encoding_rs::WINDOWS_1251.encode("  ключ: значение\n").0,
+        0,
+    );
+    // CRLF: a member inside a line gets CR LF.
+    let f = d.file("crlf.yaml", b"a: [x, y]\r\nb:\r\n  c: 1\r\n");
+    check(&sect(&["^y$", &f], b""), b"y\r\n", 0);
+    check(&sect(&["^c$", &f], b""), b"  c: 1\r\n", 0);
+    // The sniff on stdin, and the fall-back to text for a wrong guess.
+    let stream = b"---\na: 1\n---\nb: needle\n";
+    check(&sect(&["needle"], stream), b"b: needle\n", 0);
+    check(&sect(&["-c", "^b$"], stream), b"1\n", 0);
+    check(
+        &sect(
+            &["needle"],
+            b"---\ntitle: x\n---\n# Heading\n\n- a\nneedle: [\n",
+        ),
+        b"needle: [\n",
+        0,
+    );
+    // With the extension the error stays.
+    let f = d.file("bad.yaml", b"a: 1\nb: [\n");
+    let out = sect(&["a", &f], b"");
+    check(&out, b"a: 1\n", 2);
+    assert!(
+        stderr(&out).contains("bad.yaml:3:1: invalid YAML"),
+        "{}",
+        stderr(&out)
+    );
+    // --strict checks each document, also after -l.
+    let f = d.file("docs.yaml", b"a: hit\n---\nb: [\n");
+    check(
+        &sect(&["-l", "hit", &f], b""),
+        format!("{f}\n").as_bytes(),
+        0,
+    );
+    check(
+        &sect(&["--strict", "-l", "hit", &f], b""),
+        format!("{f}\n").as_bytes(),
+        2,
+    );
+    // Without a literal of the pattern in it, a broken document is not
+    // parsed; with --strict it is.
+    check(&sect(&["zz", &f], b""), b"", 1);
+    check(&sect(&["--strict", "zz", &f], b""), b"", 2);
+    // Color on the hits only.
+    let out = Command::new(env!("CARGO_BIN_EXE_sect"))
+        .args(["--color", "always", "-f", "yaml", "^b$"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            c.stdin.take().unwrap().write_all(b"a:\n  b: bb\n")?;
+            c.wait_with_output()
+        })
+        .unwrap();
+    assert_eq!(out.stdout, b"  \x1b[1;31mb\x1b[0m: bb\n");
+    // -o with YAML input: aliases resolved.
+    let out = sect(
+        &["-f", "yaml", "-o", "json", "^u$"],
+        b"a: &x [1, 2]\nu: *x\n",
+    );
+    check(&out, b"{\"u\":[1,2]}\n", 0);
+    // Nested aliases that grow without limit are an error.
+    let mut laughs = String::from("a: &a [x, x, x, x, x, x, x, x, x, x]\n");
+    for i in 1..9u8 {
+        let (name, prev) = (char::from(b'a' + i), char::from(b'a' + i - 1));
+        let items = vec![format!("*{prev}"); 10].join(", ");
+        laughs.push_str(&format!("{name}: &{name} [{items}]\n"));
+    }
+    laughs.push_str("hit: *i\n");
+    let out = sect(
+        &["-f", "yaml", "-o", "json", "-k", "hit"],
+        laughs.as_bytes(),
+    );
+    check(&out, b"", 2);
+    assert!(stderr(&out).contains("too large"), "{}", stderr(&out));
 }

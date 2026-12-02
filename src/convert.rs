@@ -5,6 +5,7 @@ mod json;
 mod serialize;
 mod toml;
 mod xml;
+mod yaml;
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -32,6 +33,8 @@ enum Value<'a> {
 
 enum Number<'a> {
     Json(&'a str),
+    /// A YAML integer or float, as JSON number text.
+    Yaml(Cow<'a, str>),
     TomlFloat(&'a str),
     TomlInt(&'a str, toml_parser::decoder::IntegerRadix),
 }
@@ -75,7 +78,19 @@ pub(crate) fn document(
         Kind::Json | Kind::Jsonl => json::prune(&doc[..end], keep)?,
         Kind::Toml => toml::prune(&doc[..end], keep, selection.error.is_some())?,
         Kind::Xml => xml::prune(&doc[..end], keep)?,
-        Kind::Yaml => return Err("YAML input is not supported yet".into()),
+        Kind::Yaml => {
+            let docs = yaml::prune(&doc[..end], keep, selection.error.is_some())?;
+            let stream = docs.len() > 1;
+            let mut out = Vec::new();
+            for (i, value) in docs.iter().enumerate() {
+                if i > 0 && format == OutputFormat::Toml {
+                    // As for JSON Lines: TOML has no multi-document reader.
+                    out.extend_from_slice(b"# ---\n");
+                }
+                out.extend(serialize::document(value, format, stream, pretty)?);
+            }
+            return Ok((!docs.is_empty()).then_some(out));
+        }
     };
     value
         .map(|value| serialize::document(&value, format, kind == Kind::Jsonl, pretty))

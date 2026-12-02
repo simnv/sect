@@ -13,13 +13,18 @@
 //! - JSON: the whole input is one complete JSON value (an object, an array
 //!   or a scalar). An input longer than the window that is not JSON Lines
 //!   is text: a value that the window cuts is not evidence.
+//! - YAML: the input starts with a `---` line (or with a `%YAML` directive,
+//!   other directives and then a `---` line), and the first line after it
+//!   that is not blank and not a comment is a complete mapping line
+//!   (`key:` or `key: value`, also after `- `). A YAML file without `---`
+//!   (most configuration files) is found by its extension only.
 //!
 //! A wrong guess loses nothing: a whole document that the sniff selected
 //! and that does not parse is read again as text (see `structured`).
 //!
-//! Everything else is text: YAML and TOML are never sniffed (TOML overlaps
-//! INI files; YAML has no engine yet). The sniff needs more input only while
-//! the evidence is open, so `tail -f log | sect x` starts at once on text.
+//! Everything else is text: TOML is never sniffed (it overlaps INI files).
+//! The sniff needs more input only while the evidence is open, so
+//! `tail -f log | sect x` starts at once on text.
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -36,7 +41,6 @@ pub enum Kind {
     Jsonl,
     Toml,
     Xml,
-    /// No engine yet: text in `auto` mode.
     Yaml,
 }
 
@@ -92,6 +96,10 @@ pub fn sniff(window: &[u8], eof: bool, full: bool) -> Sniff {
         None if done => Sniff::Text,
         None => Sniff::More,
         Some(b'<') => xml(rest, done),
+        Some(b'-') if rest.starts_with(b"---") || (b"---".starts_with(rest) && !done) => {
+            yaml(rest, eof, done)
+        }
+        Some(b'%') => yaml(rest, eof, done),
         Some(b'{' | b'[') => json(rest, eof, done),
         Some(&b) if scalar_start(b) => json(rest, eof, done),
         Some(_) => Sniff::Text,
@@ -117,6 +125,123 @@ fn xml(rest: &[u8], done: bool) -> Sniff {
         Tag::No => Sniff::Text,
         Tag::Open => more,
     }
+}
+
+/// The YAML evidence: a `---` line (after a `%YAML` directive and other
+/// directives, if any), then a mapping line as the first line with content.
+fn yaml(rest: &[u8], eof: bool, done: bool) -> Sniff {
+    let more = if done { Sniff::Text } else { Sniff::More };
+    let mut lines = YamlLines { rest, eof };
+    let Some(first) = lines.next() else {
+        return more;
+    };
+    let mut marker = first;
+    if let Some(after) = first.strip_prefix(b"%YAML") {
+        if !after.first().is_some_and(|&b| b == b' ' || b == b'\t') {
+            return Sniff::Text;
+        }
+        loop {
+            let Some(line) = lines.next() else {
+                return more;
+            };
+            if !(is_blank_or_comment(line) || line.starts_with(b"%")) {
+                marker = line;
+                break;
+            }
+        }
+    }
+    let is_marker = marker
+        .strip_prefix(b"---")
+        .is_some_and(|after| matches!(after.first(), None | Some(b' ' | b'\t')));
+    if !is_marker {
+        return Sniff::Text;
+    }
+    loop {
+        let Some(line) = lines.next() else {
+            return more;
+        };
+        if !is_blank_or_comment(line) {
+            return if mapping_line(line) {
+                Sniff::Format(Kind::Yaml)
+            } else {
+                Sniff::Text
+            };
+        }
+    }
+}
+
+/// The complete lines of a window (the last one also without LF at the end
+/// of the input), without the line end.
+struct YamlLines<'a> {
+    rest: &'a [u8],
+    eof: bool,
+}
+
+impl<'a> Iterator for YamlLines<'a> {
+    type Item = &'a [u8];
+    fn next(&mut self) -> Option<&'a [u8]> {
+        let (line, rest) = match memchr::memchr(b'\n', self.rest) {
+            Some(i) => (&self.rest[..i], &self.rest[i + 1..]),
+            None if self.eof && !self.rest.is_empty() => (self.rest, &self.rest[..0]),
+            None => return None,
+        };
+        self.rest = rest;
+        Some(line.strip_suffix(b"\r").unwrap_or(line))
+    }
+}
+
+fn is_blank_or_comment(line: &[u8]) -> bool {
+    match line.iter().position(|&b| b != b' ' && b != b'\t') {
+        None => true,
+        Some(i) => line[i] == b'#',
+    }
+}
+
+/// `key:` or `key: value` with a plain or quoted key, after indentation
+/// and `- ` marks.
+fn mapping_line(line: &[u8]) -> bool {
+    let mut i = 0;
+    loop {
+        while line.get(i) == Some(&b' ') {
+            i += 1;
+        }
+        match line.get(i..i + 2) {
+            Some(b"- " | b"-\t") => i += 2,
+            _ => break,
+        }
+    }
+    let key_end = match line.get(i) {
+        Some(&q @ (b'"' | b'\'')) => {
+            let mut j = i + 1;
+            loop {
+                match line.get(j) {
+                    None => return false,
+                    Some(b'\\') if q == b'"' => j += 2,
+                    Some(&b) if b == q => break j + 1,
+                    Some(_) => j += 1,
+                }
+            }
+        }
+        Some(&b) if !b"-?:,[]{}#&*!|>'\"%@` \t".contains(&b) => {
+            let mut j = i;
+            loop {
+                match line.get(j) {
+                    None => return false,
+                    Some(b':') if matches!(line.get(j + 1), None | Some(b' ' | b'\t')) => break j,
+                    Some(b'#') if matches!(line[j - 1], b' ' | b'\t') => return false,
+                    Some(_) => j += 1,
+                }
+            }
+        }
+        _ => return false,
+    };
+    let mut j = key_end;
+    while matches!(line.get(j), Some(b' ' | b'\t')) {
+        j += 1;
+    }
+    j - i <= 1024
+        && line.get(j) == Some(&b':')
+        && matches!(line.get(j + 1), None | Some(b' ' | b'\t'))
 }
 
 fn name_start(b: u8) -> bool {
@@ -373,6 +498,35 @@ mod tests {
     }
 
     #[test]
+    fn yaml_needs_a_document_mark_and_a_mapping_line() {
+        let yaml = Sniff::Format(Kind::Yaml);
+        assert_eq!(at_eof("---\napiVersion: v1\nkind: Pod\n"), yaml);
+        assert_eq!(at_eof("---\r\n# c\r\n\r\n- hosts: all\r\n"), yaml);
+        assert_eq!(at_eof("%YAML 1.2\n%TAG ! tag:x,2000:\n---\na: 1"), yaml);
+        assert_eq!(at_eof("--- # doc\n\"quoted key\": [1]\n"), yaml);
+        assert_eq!(at_eof("---\n- - a:\n"), yaml);
+        assert_eq!(at_eof("\u{feff}---\nk: v\n"), yaml);
+        // Not evidence.
+        assert_eq!(at_eof("apiVersion: v1\nkind: Pod\n"), Sniff::Text);
+        assert_eq!(at_eof("---\n# Title\n\nSome text\n"), Sniff::Text);
+        assert_eq!(at_eof("---\n- item\n"), Sniff::Text);
+        assert_eq!(at_eof("----\na: 1\n"), Sniff::Text);
+        assert_eq!(at_eof("---\n"), Sniff::Text);
+        assert_eq!(at_eof("---\nhttp://x\n"), Sniff::Text);
+        assert_eq!(at_eof("---\na #: 1\n"), Sniff::Text);
+        assert_eq!(at_eof("%YAMLx\n---\na: 1\n"), Sniff::Text);
+        assert_eq!(at_eof("%YAML 1.2\na: 1\n"), Sniff::Text);
+        assert_eq!(at_eof("-- x\n"), Sniff::Text);
+        assert_eq!(at_eof("-1\n"), Sniff::Format(Kind::Json));
+        // Open evidence waits; a full window decides.
+        assert_eq!(sniff(b"--", false, false), Sniff::More);
+        assert_eq!(sniff(b"---\n", false, false), Sniff::More);
+        assert_eq!(sniff(b"---\nkey: va", false, false), Sniff::More);
+        assert_eq!(sniff(b"---\nkey: value\n", false, false), yaml);
+        assert_eq!(sniff(b"---\n", false, true), Sniff::Text);
+    }
+
+    #[test]
     fn json_lines_in_a_json_file() {
         assert!(json_lines_in_json(b"{\"a\":1}\n{\"b\":2}\n"));
         assert!(json_lines_in_json(b"\n 1\r\n\r\n2"));
@@ -468,7 +622,7 @@ mod tests {
             "",
             "\n\n",
             "!\nversion 15.2\ninterface Gi0/1\n",
-            "---\na: 1\n",
+            "a: 1\nb: 2\n",
             "a = 1\n[b]\n",
             "2024-01-01 12:00:00 INFO start\n",
             "Hello, world.\n",
