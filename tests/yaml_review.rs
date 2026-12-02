@@ -286,3 +286,28 @@ fn one_matcher_call_for_each_token_in_order() {
         ["a", "1", "b", "x", "y", "z", "q", "c", "t\n"]
     );
 }
+
+// Confirmation review N2: the parser error at a `---` line comes before a
+// later scanner error, and it is the one reported.
+#[test]
+fn a_parser_error_before_a_later_scanner_error_is_reported() {
+    for doc in [
+        "- [a\n---\nz: 26\n",
+        "? [a\n---\nz: 26\n",
+        "? {a: 1\n---\nz: 26\n",
+        "[a\n---\nz: 26\n",
+    ] {
+        let s = exact(doc, "a", true, true, Scope::Own);
+        assert_eq!(
+            s.error.map(|e| e.offset),
+            Some(doc.find("---").unwrap()),
+            "{doc:?}"
+        );
+    }
+    // A scanner error after queued tokens still keeps the members before it.
+    let s = exact("[yes, @]", "yes", true, true, Scope::Own);
+    assert_eq!(
+        (s.members, s.error.map(|e| e.offset)),
+        (vec![1..4], Some(6))
+    );
+}

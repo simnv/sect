@@ -193,6 +193,29 @@ fn final_review_reproducers() {
 }
 
 #[test]
+fn confirm_review_reproducers() {
+    // N1: an anchored scalar after a conversion error.
+    let err = check(
+        &["-o", "json", "."],
+        "a: !!int x\nb: &p 1\n---\nc: &q 2\nd: *q\n",
+        "{\"c\":2,\"d\":2}\n",
+        2,
+    );
+    assert!(err.contains(":1:4: ") && !err.contains(":5:"), "{err}");
+    // N2: `---` after an open flow collection: the error at the marker,
+    // and the next document converts.
+    for input in [
+        "- [a\n---\nz: 26\n",
+        "? [a\n---\nz: 26\n",
+        "? {a: 1\n---\nz: 26\n",
+        "[a\n---\nz: 26\n",
+    ] {
+        let err = check(&["-o", "json", "-v", "zzzz"], input, "{\"z\":26}\n", 2);
+        assert!(err.contains(":2:1: "), "{input:?}: {err}");
+    }
+}
+
+#[test]
 fn nested_aliases_fail_fast_with_a_located_error() {
     let mut laughs = String::from("a: &a [x, x, x, x, x, x, x, x, x, x]\n");
     for i in 1..12u8 {
