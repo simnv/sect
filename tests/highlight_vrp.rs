@@ -401,6 +401,10 @@ impl Drop for TempFile {
 fn sect(args: &[&str], input: &[u8]) -> Vec<u8> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_sect"))
         .args(args)
+        // Theme::DARK: 24-bit sect-dark (spec 9.2 and 9.3).
+        .env("COLORTERM", "truecolor")
+        .env_remove("COLORFGBG")
+        .env_remove("SECT_THEME")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
