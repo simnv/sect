@@ -1,0 +1,238 @@
+JSON Lines whole records: -w, --whole (spec 7, user decision 2026-12-02).
+=== -w prints the complete record that holds a selection
+--- args
+-f
+jsonl
+-w
+hit
+--- input
+{"id": 1, "tags": ["a", "hit"], "n": {"x": 1}}
+{"id": 2, "tags": ["b"]}
+{"id": 3, "note": "hit"}
+--- expected
+{"id": 1, "tags": ["a", "hit"], "n": {"x": 1}}
+{"id": 3, "note": "hit"}
+=== a record with two hits prints one time
+--- args
+-f
+jsonl
+-w
+-e
+^a$
+-e
+^b$
+--- input
+{"x": "a", "y": ["b", "a"]}
+{"x": "c"}
+--- expected
+{"x": "a", "y": ["b", "a"]}
+=== the sniff finds JSON Lines
+--- args
+-w
+^2$
+--- input
+{"id": 1}
+{"id": 2}
+--- expected
+{"id": 2}
+=== -v -w prints the records with no selection
+--- args
+-f
+jsonl
+-v
+-w
+hit
+--- input
+{"id": 1, "tags": ["hit"]}
+{"id": 2, "tags": ["b"]}
+
+{"id": 3, "note": "hit"}
+{"id": 4}
+--- expected
+{"id": 2, "tags": ["b"]}
+
+{"id": 4}
+=== -c -w counts records
+--- args
+-f
+jsonl
+-c
+-w
+-e
+hit
+-e
+^b$
+--- input
+{"id": 1, "tags": ["hit", "b"]}
+{"id": 2, "tags": ["b"]}
+{"id": 3}
+--- expected
+2
+=== -c -v -w counts the records with no selection
+--- args
+-f
+jsonl
+-c
+-v
+-w
+hit
+--- input
+{"id": 1, "tags": ["hit"]}
+{"id": 2}
+{"id": 3}
+--- expected
+2
+=== -n numbers the record lines
+--- args
+-f
+jsonl
+-n
+-w
+hit
+--- input
+{"id": 1}
+{"id": 2, "a": "hit"}
+--- expected
+2:{"id": 2, "a": "hit"}
+=== -k restricts the match to keys
+--- args
+-f
+jsonl
+-k
+-w
+^name$
+--- input
+{"name": "x"}
+{"user": "name"}
+--- expected
+{"name": "x"}
+=== -V restricts the match to values
+--- args
+-f
+jsonl
+-V
+-w
+^name$
+--- input
+{"name": "x"}
+{"user": "name"}
+--- expected
+{"user": "name"}
+=== -t and -p select the same records
+--- args
+-f
+jsonl
+-t
+-w
+hit
+--- input
+{"a": {"b": ["hit"]}}
+{"a": {"b": ["miss"]}}
+--- expected
+{"a": {"b": ["hit"]}}
+=== --include filters the record lines
+--- args
+-f
+jsonl
+-w
+--include
+"id": 1
+-e
+hit
+--- input
+{"id": 1, "x": "hit"}
+{"id": 2, "x": "hit"}
+--- expected
+{"id": 1, "x": "hit"}
+=== -o json converts the complete record
+--- args
+-f
+jsonl
+-o
+json
+-w
+hit
+--- input
+{"id": 1, "tags": ["a", "hit"]}
+{"id": 2}
+--- expected
+{"id":1,"tags":["a","hit"]}
+=== -o json -v -w converts the records with no selection
+--- args
+-f
+jsonl
+-o
+json
+-v
+-w
+hit
+--- input
+{"id": 1, "tags": ["a", "hit"]}
+{"id": 2}
+--- expected
+{"id":2}
+=== a record with a syntax error is not printed whole
+--- args
+-f
+jsonl
+-w
+hit
+--- input
+{"id": 1, "x": "hit"}
+{"id": 2, "x": "hit", "y": @}
+{"id": 3, "x": "hit"}
+--- expected
+{"id": 1, "x": "hit"}
+{"id": 3, "x": "hit"}
+--- status
+2
+=== a record at the end without a line break gets LF
+--- args
+-f
+jsonl
+-w
+hit
+--- input
+{"id": 1, "x": "hit"}
+--- expected
+{"id": 1, "x": "hit"}
+=== -w with another format is a usage error
+--- args
+-f
+json
+-w
+hit
+--- input
+{"x": "hit"}
+--- expected
+--- status
+2
+=== -w with text is a usage error
+--- args
+-f
+text
+-w
+hit
+--- input
+hit
+--- expected
+--- status
+2
+=== in auto mode a JSON document is not JSON Lines: an error
+--- args
+-w
+hit
+--- input
+{"x": "hit"}
+--- expected
+--- status
+2
+=== in auto mode text is not JSON Lines: an error
+--- args
+-w
+hit
+--- input
+a hit here
+--- expected
+--- status
+2

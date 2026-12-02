@@ -344,6 +344,31 @@ impl Emitter {
         Ok(())
     }
 
+    /// Outputs one complete JSON Lines record (`-w`): `record` is its
+    /// line with the line ending, `hits` are offsets in it. A record at the
+    /// end of input with no line ending gets LF.
+    pub fn record<W: Write>(
+        &mut self,
+        record: &[u8],
+        hits: &[Range<usize>],
+        number: u64,
+        sink: &mut Sink<W>,
+    ) -> io::Result<()> {
+        sink.section();
+        if !sink.wants_lines() {
+            return Ok(());
+        }
+        let term: &[u8] = if record.ends_with(b"\n") { b"" } else { b"\n" };
+        if sink.plain() {
+            return sink.bulk_parts(&[record, term]);
+        }
+        self.spans.clear();
+        if sink.colors() {
+            self.spans.extend(hits.iter().cloned());
+        }
+        sink.line_parts(&[record, term], number, true, Some(&self.spans))
+    }
+
     /// Outputs `doc[..upto]` without the members (`-v`). `first_line` is the
     /// line number of `doc[0]`. `matched` is the `-n` mark of all lines.
     #[allow(clippy::too_many_arguments)]

@@ -482,6 +482,8 @@ fn prefilter_and_strict_keep_the_results() {
         cfg.values_only = !cfg.keys_only && rng.chance(15);
         // --cisco with -F is a usage error.
         cfg.cisco = !cfg.fixed_strings && rng.chance(10);
+        // -w: complete JSON Lines records.
+        cfg.whole_records = kind == Kind::Jsonl && rng.chance(30);
         let numbers = rng.chance(20);
         let reference = run(&cfg, numbers, &doc, false);
         let fast = run(&cfg, numbers, &doc, true);
@@ -495,7 +497,7 @@ fn prefilter_and_strict_keep_the_results() {
         };
         let context = || {
             format!(
-                "round {round}, {kind:?}, {:?}, invert {}, -l {}, cisco {}, keys {}, values {}, scope {:?}, case {}, fixed {}\n--- input\n{}",
+                "round {round}, {kind:?}, {:?}, invert {}, -l {}, cisco {}, keys {}, values {}, scope {:?}, case {}, fixed {}, whole {}\n--- input\n{}",
                 cfg.patterns,
                 cfg.invert,
                 cfg.files_with_matches,
@@ -505,6 +507,7 @@ fn prefilter_and_strict_keep_the_results() {
                 cfg.select,
                 cfg.ignore_case,
                 cfg.fixed_strings,
+                cfg.whole_records,
                 String::from_utf8_lossy(&doc)
             )
         };
