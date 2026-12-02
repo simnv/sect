@@ -157,6 +157,10 @@ impl<W: Write> Sink<W> {
         self.flush_chunks
     }
 
+    pub(crate) fn line_buffered(&self) -> bool {
+        self.out.line_buffered
+    }
+
     pub(crate) fn converted_header(&self) -> bool {
         self.out.fresh && self.out.headers
     }

@@ -9,12 +9,14 @@
 //!   indentation of the open section and pending blank lines, so memory is
 //!   constant. When no section is open, it scans the chunk for the next
 //!   matching line and skips all lines before it in one step.
+//! - [`PrefixStream`]: plain output for a literal prefix at column zero.
+//!   It scans the line ends once and joins adjacent output sections.
 //! - [`Blocks`]: `-p` and `-t`. It holds the current top-level block (spec
 //!   4.7), because a later line can select an earlier parent.
 
 use std::io::{self, Read, Write};
 
-use crate::lines::{content, count_lf, count_lines, indent, line_end};
+use crate::lines::{content, count_lf, count_lines, indent, is_blank, line_end};
 use crate::matcher::Matcher;
 use crate::sink::Sink;
 
@@ -217,6 +219,7 @@ struct Engine<'a> {
 
 enum Kind<'a> {
     All,
+    Prefix(PrefixStream<'a>),
     Stream(Stream<'a>),
     Blocks(Blocks<'a>),
 }
@@ -230,6 +233,20 @@ impl<'a> Engine<'a> {
                 let emit_selected = !opts.invert && sink.wants_lines();
                 let emit_other = opts.invert && sink.wants_lines();
                 match opts.select {
+                    Select::Own
+                        if emit_selected
+                            && sink.plain()
+                            && !sink.stop_on_section()
+                            && !sink.line_buffered()
+                            && let Some(prefix) = matcher.column_zero_prefix() =>
+                    {
+                        Kind::Prefix(PrefixStream {
+                            matcher,
+                            prefix,
+                            open: false,
+                            pending: Vec::new(),
+                        })
+                    }
                     Select::Own => Kind::Stream(Stream {
                         matcher,
                         tab: opts.tab_width,
@@ -280,6 +297,7 @@ impl<'a> Engine<'a> {
                 }
                 Ok(())
             }
+            Kind::Prefix(p) => p.chunk(chunk, sink),
             Kind::Stream(s) => s.chunk(chunk, &mut self.lineno, self.numbers, sink),
             Kind::Blocks(b) => b.chunk(chunk, &mut self.lineno, self.numbers, sink),
         }
@@ -287,10 +305,95 @@ impl<'a> Engine<'a> {
 
     fn finish<W: Write>(&mut self, sink: &mut Sink<W>) -> io::Result<()> {
         match &mut self.kind {
-            Kind::All => Ok(()),
+            Kind::All | Kind::Prefix(_) => Ok(()),
             Kind::Stream(s) => s.finish(sink),
             Kind::Blocks(b) => b.finish(sink),
         }
+    }
+}
+
+/// Plain output from column-zero sections. Only an indented, non-blank
+/// line can continue a section. A non-blank column-zero line closes it
+/// and starts another one if its prefix matches.
+struct PrefixStream<'a> {
+    matcher: &'a Matcher,
+    prefix: &'a [u8],
+    open: bool,
+    /// Blank lines at the end of earlier chunks. They are output only if
+    /// the first non-blank line continues the open section.
+    pending: Vec<u8>,
+}
+
+impl PrefixStream<'_> {
+    fn chunk<W: Write>(&mut self, chunk: &[u8], sink: &mut Sink<W>) -> io::Result<()> {
+        // Use the regex scan across long gaps instead of walking every
+        // line of a buffer with few or no hits.
+        const SCAN_AHEAD: usize = 512;
+        let mut search = self.matcher.lines(chunk, true);
+        let mut start = 0;
+        let last = chunk.last().filter(|&&b| b != b'\n').map(|_| chunk.len());
+        while start < chunk.len() {
+            if !self.open {
+                let Some(next) = search.find(start) else {
+                    break;
+                };
+                start = next;
+            }
+            // The confirmed output run. Blanks between keep and start are
+            // tentative until we see the next non-blank line.
+            let mut run = start;
+            let mut keep = start;
+            let base = start;
+            for end in memchr::memchr_iter(b'\n', &chunk[base..])
+                .map(|lf| base + lf + 1)
+                .chain(last)
+            {
+                let line = &chunk[start..end];
+                match line[0] {
+                    b' ' | b'\t' => {
+                        if self.open
+                            && match line.get(1) {
+                                None | Some(b' ' | b'\t' | b'\r' | b'\n') => {
+                                    !is_blank(content(line))
+                                }
+                                _ => true,
+                            }
+                        {
+                            if !self.pending.is_empty() {
+                                sink.lines(&self.pending, 0, false)?;
+                                self.pending.clear();
+                            }
+                            keep = end;
+                        }
+                    }
+                    b'\n' => {}
+                    b'\r' if line == b"\r\n" => {}
+                    _ => {
+                        self.open = line.starts_with(self.prefix);
+                        self.pending.clear();
+                        if self.open {
+                            if keep != start {
+                                sink.lines(&chunk[run..keep], 0, false)?;
+                                run = start;
+                            }
+                            keep = end;
+                        } else {
+                            sink.lines(&chunk[run..keep], 0, false)?;
+                            run = keep;
+                        }
+                    }
+                }
+                start = end;
+                if !self.open && end - keep >= SCAN_AHEAD {
+                    break;
+                }
+            }
+            sink.lines(&chunk[run..keep], 0, false)?;
+            if self.open {
+                self.pending.extend_from_slice(&chunk[keep..start]);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -541,6 +644,29 @@ impl Blocks<'_> {
                 // always a block start, and the blocks before it end there.
                 let stop = search.find(at).unwrap_or(chunk.len());
                 skip_until = stop;
+                // This span has no matches. When the open line is at
+                // column one and has a parent, more column-one lines are
+                // its siblings. They cannot end the block. Only the last
+                // one remains on the stack.
+                if stop - at >= 4096
+                    && !self.filtered
+                    && self.stack.len() >= 2
+                    && let Some(open) = self.stack.last_mut()
+                    && self.lines[*open].indent == 1
+                    && let Some(n) = one_space_siblings(&chunk[at..stop])
+                {
+                    self.lines.resize(
+                        self.lines.len() + n,
+                        BlockLine {
+                            indent: 1,
+                            flags: 0,
+                        },
+                    );
+                    *open = self.lines.len() - 1;
+                    *lineno += n as u64;
+                    at = stop;
+                    continue;
+                }
                 if let Some(top) = last_column0_line(chunk, at, stop)
                     && top > at
                 {
@@ -681,7 +807,33 @@ impl Blocks<'_> {
             self.drop_block();
             return Ok(());
         }
-        if self.tally {
+        if !self.invert
+            && !self.tally
+            && !sink.line_numbers()
+            && self.lines[0].flags & SELECTED != 0
+        {
+            // The root covers every non-blank line in the block. The walk
+            // would count one section and drop only the trailing blanks.
+            sink.section();
+            if self.emit {
+                let blanks = self
+                    .lines
+                    .iter()
+                    .rev()
+                    .take_while(|line| line.indent == BLANK)
+                    .count();
+                let end = if blanks == 0 {
+                    bytes.len()
+                } else {
+                    let unterminated = usize::from(bytes.last() != Some(&b'\n'));
+                    memchr::memrchr_iter(b'\n', bytes)
+                        .nth(blanks - unterminated)
+                        .expect("a selected root precedes the trailing blank lines")
+                        + 1
+                };
+                sink.lines(&bytes[..end], self.first_lineno, false)?;
+            }
+        } else if self.tally {
             self.walk::<true, W>(bytes, sink)?;
         } else {
             self.walk::<false, W>(bytes, sink)?;
@@ -871,6 +1023,28 @@ fn count_kept(lines: &[BlockLine], filtered: bool) -> u64 {
     }
 }
 
+/// Count the lines if they are all complete, non-blank lines indented
+/// exactly one space. Leave other spans to the general parser.
+fn one_space_siblings(bytes: &[u8]) -> Option<usize> {
+    if bytes.last() != Some(&b'\n') {
+        return None;
+    }
+    let mut at = 0;
+    let mut n = 0;
+    for lf in memchr::memchr_iter(b'\n', bytes) {
+        let line = &bytes[at..lf];
+        let [b' ', second, ..] = line else {
+            return None;
+        };
+        if matches!(second, b' ' | b'\t') || (*second == b'\r' && line.len() == 2) {
+            return None;
+        }
+        at = lf + 1;
+        n += 1;
+    }
+    Some(n)
+}
+
 /// Start of the last column-0 non-blank line that starts in `from..=to`
 /// (`from` and `to` are line starts or the end of `chunk`).
 fn last_column0_line(chunk: &[u8], from: usize, to: usize) -> Option<usize> {
@@ -882,15 +1056,10 @@ fn last_column0_line(chunk: &[u8], from: usize, to: usize) -> Option<usize> {
     if column0(to) {
         return Some(to);
     }
-    let mut end = to;
-    while let Some(i) = memchr::memrchr(b'\n', &chunk[from..end]) {
-        let start = from + i + 1;
-        if start < to && column0(start) {
-            return Some(start);
-        }
-        end = from + i;
-    }
-    column0(from).then_some(from)
+    memchr::memrchr_iter(b'\n', &chunk[from..to])
+        .map(|i| from + i + 1)
+        .find(|&start| start < to && column0(start))
+        .or_else(|| column0(from).then_some(from))
 }
 
 #[cfg(test)]
@@ -911,6 +1080,172 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_prefix_sections_share_one_write() {
+        #[derive(Default)]
+        struct Writes(Vec<Vec<u8>>);
+        impl Write for Writes {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.push(bytes.to_vec());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let chunk = b"interface A\n child\ninterface B\r\n\tchild\ninterface C";
+        let pattern = "^interface";
+        let re = regex::bytes::Regex::new(pattern).unwrap();
+        let matcher = Matcher::new(&[pattern.into()], MatchOptions::default()).unwrap();
+        assert_eq!(
+            chunk
+                .split(|&b| b == b'\n')
+                .filter(|line| re.is_match(line))
+                .count(),
+            3
+        );
+        let mut writes = Writes::default();
+        let mut sink = Sink::new(&mut writes, SinkOptions::default());
+        let mut engine = Engine::new(&options(&matcher, Select::Own, false), &sink);
+        engine.chunk(chunk, &mut sink).unwrap();
+        engine.finish(&mut sink).unwrap();
+        assert!(sink.end_file().unwrap());
+        assert_eq!(writes.0, [chunk]);
+    }
+
+    fn run_chunks(
+        chunks: &[&[u8]],
+        pattern: &str,
+        select: Select,
+        sink_opts: SinkOptions,
+    ) -> (Vec<u8>, bool) {
+        let matcher = Matcher::new(&[pattern.into()], MatchOptions::default()).unwrap();
+        let mut out = Vec::new();
+        let mut sink = Sink::new(&mut out, sink_opts);
+        let mut engine = Engine::new(&options(&matcher, select, false), &sink);
+        for chunk in chunks {
+            engine.chunk(chunk, &mut sink).unwrap();
+        }
+        engine.finish(&mut sink).unwrap();
+        let matched = sink.end_file().unwrap();
+        (out, matched)
+    }
+
+    #[test]
+    fn prefix_stream_matches_regex_across_chunk_boundaries() {
+        let input = b"\n indented prelude\r\ninterface A\n\n \r\n\tindent\n\ninterface B\r\n\xFF\ninterface\r\n \r\r\n\r\ninterface C\n \n\t";
+        let want =
+            b"interface A\n\n \r\n\tindent\ninterface B\r\ninterface\r\n \r\r\ninterface C\n";
+        // The extra repetition forces the general regex engine but cannot
+        // change which lines match on single-line contents.
+        let regex_pattern = "^interface.*";
+        let re = regex::bytes::Regex::new(regex_pattern).unwrap();
+        assert_eq!(
+            input
+                .split_inclusive(|&b| b == b'\n')
+                .filter(|line| re.is_match(content(line)))
+                .count(),
+            4
+        );
+        let lines: Vec<_> = input.split_inclusive(|&b| b == b'\n').collect();
+        for i in 0..lines.len() {
+            for j in i..lines.len() {
+                let a = lines[..i].concat();
+                let b = lines[i..j].concat();
+                let c = lines[j..].concat();
+                let chunks = [&a[..], &b[..], &c[..]];
+                let fast = run_chunks(&chunks, "^interface", Select::Own, SinkOptions::default());
+                let reference =
+                    run_chunks(&chunks, regex_pattern, Select::Own, SinkOptions::default());
+                assert_eq!(fast, reference, "cuts at {i} and {j}");
+                assert_eq!(fast, (want.to_vec(), true));
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_stream_resumes_after_regex_gap_scan() {
+        let mut input = b"interface A\n child\n\nother\n".to_vec();
+        input.extend(b" no-match\n".repeat(200));
+        input.extend(b"interface Z\r\n child");
+        let chunks = [&input[..]];
+        let fast = run_chunks(&chunks, "^interface", Select::Own, SinkOptions::default());
+        let reference = run_chunks(&chunks, "^interface.*", Select::Own, SinkOptions::default());
+        assert_eq!(fast, reference);
+        assert_eq!(
+            fast,
+            (b"interface A\n child\ninterface Z\r\n child".to_vec(), true)
+        );
+    }
+
+    #[test]
+    fn selected_root_keeps_internal_blanks_only() {
+        let pattern = r"^  needle$";
+        let re = regex::bytes::Regex::new(pattern).unwrap();
+        let start = b" root\r\n  candidate\n\t \r\n";
+        let hit = b"  needle\r\n";
+        let trailing: &[&[u8]] = &[b"", b" \r\n", b" \r\n\t", b"\t"];
+        assert!(re.is_match(content(hit)));
+        let want = [start.as_slice(), hit.as_slice()].concat();
+        for select in [Select::Parent(1), Select::Top] {
+            for blanks in trailing {
+                let chunks = [b"\n".as_slice(), start, hit, blanks];
+                assert_eq!(
+                    run_chunks(&chunks, pattern, select, SinkOptions::default()),
+                    (want.clone(), true),
+                );
+                let count = SinkOptions {
+                    count: Some(Count::Sections),
+                    ..SinkOptions::default()
+                };
+                assert_eq!(
+                    run_chunks(&chunks, pattern, select, count),
+                    (b"1\n".to_vec(), true)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn batched_siblings_preserve_the_last_parent_and_its_line_number() {
+        let pattern = r"^  needle$";
+        let re = regex::bytes::Regex::new(pattern).unwrap();
+        let siblings = b" sibling\n".repeat(1000);
+        let chunks: &[&[u8]] = &[b"root\n first\n", &siblings, b"  needle\r\n"];
+        assert!(!re.is_match(b" sibling"));
+        assert!(re.is_match(content(chunks[2])));
+        let numbered = SinkOptions {
+            line_numbers: true,
+            ..SinkOptions::default()
+        };
+        assert_eq!(
+            run_chunks(chunks, pattern, Select::Parent(1), numbered),
+            (b"1002- sibling\n1003:  needle\r\n".to_vec(), true)
+        );
+        assert_eq!(
+            run_chunks(chunks, pattern, Select::Top, SinkOptions::default()),
+            (chunks.concat(), true)
+        );
+    }
+
+    #[test]
+    fn one_space_siblings_stop_at_the_first_other_line() {
+        let prefix: &[u8] = b" x\n \xFF\r\n \r\r\n";
+        let re = regex::bytes::Regex::new(r"(?-u)^ [^ \t]").unwrap();
+        for stop in [b"".as_slice(), b" \r\n", b"\ty\n", b"y\n", b"  y\n", b" y"] {
+            let bytes = [prefix, stop].concat();
+            let lines = bytes.split_inclusive(|&b| b == b'\n');
+            let all_siblings = lines
+                .clone()
+                .all(|l| l.ends_with(b"\n") && re.is_match(content(l)));
+            assert_eq!(
+                one_space_siblings(&bytes),
+                all_siblings.then(|| lines.count())
+            );
+        }
+    }
+
+    #[test]
     fn last_column0_line_finds_block_starts() {
         let c = b"a\n b\n\nc\n \r\n d\n\re\n";
         assert_eq!(last_column0_line(c, 0, c.len()), Some(14));
@@ -921,6 +1256,29 @@ mod tests {
         assert_eq!(last_column0_line(c, 2, 5), None);
         assert_eq!(last_column0_line(b"\r", 0, 0), Some(0));
         assert_eq!(last_column0_line(b"", 0, 0), None);
+    }
+
+    #[test]
+    fn reverse_block_skip_agrees_with_regex_on_line_starts() {
+        let chunk = b"\n indented\r\n\tindented\nroot\n\r\n\xff\nchild\n \n\r";
+        let column0 = regex::bytes::Regex::new(r"(?-u)^[^ \t]").unwrap();
+        let mut lines = Vec::new();
+        let mut offset = 0;
+        for line in chunk.split_inclusive(|&b| b == b'\n') {
+            lines.push((offset, column0.is_match(content(line))));
+            offset += line.len();
+        }
+        lines.push((offset, false));
+        for (i, &(from, _)) in lines.iter().enumerate() {
+            for (j, &(to, _)) in lines.iter().enumerate().skip(i) {
+                let expected = lines[i..=j].iter().rfind(|&&(_, hit)| hit).map(|p| p.0);
+                assert_eq!(
+                    last_column0_line(chunk, from, to),
+                    expected,
+                    "{from}..={to}"
+                );
+            }
+        }
     }
 
     /// Spec 4.3: under -p/-t, blank lines before the first block are not
