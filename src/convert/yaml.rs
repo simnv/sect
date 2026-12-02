@@ -1,31 +1,23 @@
-//! YAML input for conversion: the events of `libyaml-safer` over the prefix
-//! that the YAML engine validated, a tree of each document, then a pruned
-//! copy of it. Aliases are resolved (the anchored node is copied whole);
-//! merge keys (`<<`) are not expanded. Scalars get the types of the YAML
-//! 1.2 core schema.
+//! Replay YAML events one document at a time. Omitted values do not enter
+//! the graph unless an anchor needs them for alias resolution.
 
-use std::borrow::Cow;
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap, io::BufReader, ops::Range};
 
 use libyaml_safer::{EventData, Parser, ScalarStyle};
 
 use super::{Fields, Keep, MAX_DEPTH, Number, Result, TOO_DEEP, Value};
 
-/// The largest number of nodes that the aliases of one document copy: a
-/// guard against the exponential growth of nested aliases.
+/// Guard against the exponential growth of nested aliases.
 const MAX_NODES: usize = 1_000_000;
-
-/// The tag prefix of the YAML core schema (`!!`).
 const CORE: &str = "tag:yaml.org,2002:";
 
+type Id = usize;
+
 enum Node {
-    Map(Vec<(Node, Node)>, usize),
-    Seq(Vec<Node>, usize),
-    Scalar(Scalar, usize),
-    /// The place of an anchored node: its index in `Doc::anchored`.
-    Anchored(usize, usize),
-    /// An alias: the index of its anchored node.
-    Alias(usize, usize),
+    Map(Vec<(Id, Id)>),
+    Seq(Vec<Id>),
+    Scalar(Scalar),
+    Alias(Id),
 }
 
 struct Scalar {
@@ -34,324 +26,547 @@ struct Scalar {
     tag: Option<String>,
 }
 
-impl Node {
-    fn pos(&self) -> usize {
-        match *self {
-            Node::Map(_, pos)
-            | Node::Seq(_, pos)
-            | Node::Scalar(_, pos)
-            | Node::Anchored(_, pos)
-            | Node::Alias(_, pos) => pos,
+struct Entry {
+    node: Node,
+    span: Range<usize>,
+    anchored: bool,
+}
+
+/// Flat ownership permits skipping and dropping deeply nested input
+/// without recursing. Keys are held only while their values are read.
+#[derive(Default)]
+struct Arena {
+    entries: Vec<Option<Entry>>,
+    free: Vec<Id>,
+}
+
+impl Arena {
+    fn insert(&mut self, entry: Entry) -> Id {
+        if let Some(id) = self.free.pop() {
+            self.entries[id] = Some(entry);
+            id
+        } else {
+            let id = self.entries.len();
+            self.entries.push(Some(entry));
+            id
+        }
+    }
+
+    fn get(&self, id: Id) -> &Entry {
+        self.entries[id].as_ref().expect("retained YAML node")
+    }
+
+    fn remove_key(&mut self, id: Id) {
+        if self.get(id).anchored {
+            return;
+        }
+        let entry = self.entries[id].take().expect("retained YAML key");
+        self.free.push(id);
+        // Complex keys cannot be emitted, but their anchors are still
+        // available to aliases. Release everything else in their subtree.
+        let mut pending = Vec::new();
+        children(entry.node, &mut pending);
+        while let Some(id) = pending.pop() {
+            if !self.get(id).anchored {
+                let entry = self.entries[id].take().expect("retained YAML child");
+                self.free.push(id);
+                children(entry.node, &mut pending);
+            }
         }
     }
 }
 
-/// One document: its root and its anchored nodes, in the order of their
-/// anchors (an alias names the last anchor of its name before it).
+fn children(node: Node, out: &mut Vec<Id>) {
+    match node {
+        Node::Map(entries) => out.extend(entries.into_iter().flat_map(|(k, v)| [k, v])),
+        Node::Seq(items) => out.extend(items),
+        Node::Scalar(_) | Node::Alias(_) => {}
+    }
+}
+
 struct Doc {
-    root: Node,
-    anchored: Vec<Node>,
+    root: Option<Id>,
+    arena: Arena,
 }
 
-/// The pruned documents of the stream, in input order (documents without
-/// output are left out). `error`: the input ends at a syntax error that the
-/// engine found, so the last document can end inside a node.
-pub(super) fn prune<'a>(doc: &'a [u8], keep: Keep<'_>, error: bool) -> Result<Vec<Value<'a>>> {
-    let bom = if doc.starts_with(b"\xef\xbb\xbf") {
-        3
-    } else {
-        0
-    };
-    let docs = parse(&doc[bom..], bom, error)?;
-    let mut out = Vec::new();
-    for d in &docs {
-        let mut budget = MAX_NODES;
-        let mut conv = Converter {
-            doc: d,
+pub(super) struct Stream<'a, 's> {
+    replay: Replay<'a, 's>,
+    pub(super) multiple: bool,
+}
+
+impl<'a> Iterator for Stream<'a, '_> {
+    type Item = Result<Value<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let doc = match self.replay.next_doc() {
+                Ok(Some(doc)) => doc,
+                Ok(None) => return None,
+                Err(error) => return Some(Err(error)),
+            };
+            let mut converter = Converter {
+                arena: &doc.arena,
+                keep: self.replay.keep,
+                budget: MAX_NODES,
+            };
+            match converter.root(doc.root) {
+                Ok(Some(value)) => return Some(Ok(value)),
+                Ok(None) => {}
+                Err(error) => return Some(Err(error)),
+            }
+        }
+    }
+}
+
+pub(super) fn prune<'a, 's>(doc: &'a [u8], keep: Keep<'s>, error: bool) -> Stream<'a, 's> {
+    let input = doc.strip_prefix(b"\xef\xbb\xbf").unwrap_or(doc);
+    let offset = doc.len() - input.len();
+    Stream {
+        multiple: has_multiple(input),
+        replay: Replay {
+            events: Events::new(input),
             keep,
-            budget: &mut budget,
-        };
-        if let Some(value) = conv.root()? {
-            out.push(value);
-        }
+            offset,
+            end: doc.len(),
+            error,
+            done: false,
+        },
     }
-    Ok(out)
 }
 
-/// An open collection while the events are read.
-enum Open {
-    Map {
-        entries: Vec<(Node, Node)>,
-        key: Option<Node>,
-        pos: usize,
-        anchor: Option<String>,
-    },
-    Seq {
-        items: Vec<Node>,
-        pos: usize,
-        anchor: Option<String>,
-    },
-}
-
-fn parse(input: &[u8], offset: usize, error: bool) -> Result<Vec<Doc>> {
-    let mut parser = Parser::new();
-    parser.set_input(input);
-    let mut docs = Vec::new();
-    let mut open: Vec<Open> = Vec::new();
-    let mut anchored: Vec<Node> = Vec::new();
-    // The anchors of this document: name to the index in `anchored`.
-    let mut names: HashMap<String, usize> = HashMap::new();
-    loop {
-        let event = match parser.parse() {
-            Ok(event) => event,
-            // The engine reported this error: keep what is complete.
-            Err(_) if error => break,
-            Err(e) => return Err(format!("cannot convert YAML input: {e}")),
-        };
-        let pos = offset + usize::try_from(event.start_mark.index).unwrap_or(usize::MAX);
-        let node = match event.data {
-            EventData::StreamStart { .. } => continue,
+// A second YAML document needs an explicit start or a preceding explicit
+// end. Check the event count only if the byte scan finds a possible marker.
+// This also handles
+// markers that appear inside scalars or comments without treating them
+// as document boundaries.
+fn has_multiple(input: &[u8]) -> bool {
+    if memchr::memmem::find(input, b"---").is_none()
+        && memchr::memmem::find(input, b"...").is_none()
+    {
+        return false;
+    }
+    let mut events = Events::new(input);
+    let mut seen = false;
+    while let Ok((event, _)) = events.read() {
+        match event.data {
+            EventData::DocumentStart { .. } if seen => return true,
+            EventData::DocumentStart { .. } => seen = true,
             EventData::StreamEnd => break,
-            EventData::DocumentStart { .. } | EventData::DocumentEnd { .. } => continue,
-            EventData::Alias { anchor } => {
-                let Some(&index) = names.get(&anchor) else {
-                    return Err(format!(
-                        "cannot convert YAML input: unknown alias *{anchor}"
-                    ));
-                };
-                Node::Alias(index, pos)
-            }
-            EventData::Scalar {
-                anchor,
-                tag,
-                value,
-                style,
-                ..
-            } => {
-                let node = Node::Scalar(
-                    Scalar {
-                        value,
-                        plain: style == ScalarStyle::Plain,
-                        tag,
-                    },
-                    pos,
-                );
-                match anchor {
-                    Some(name) => anchor_node(&mut anchored, &mut names, name, node, pos),
-                    None => node,
-                }
-            }
-            EventData::SequenceStart { anchor, .. } => {
-                if open.len() > MAX_DEPTH {
-                    return Err(TOO_DEEP.into());
-                }
-                open.push(Open::Seq {
-                    items: Vec::new(),
-                    pos,
-                    anchor,
-                });
-                continue;
-            }
-            EventData::MappingStart { anchor, .. } => {
-                if open.len() > MAX_DEPTH {
-                    return Err(TOO_DEEP.into());
-                }
-                open.push(Open::Map {
-                    entries: Vec::new(),
-                    key: None,
-                    pos,
-                    anchor,
-                });
-                continue;
-            }
-            EventData::SequenceEnd | EventData::MappingEnd => {
-                let closed = open.pop().expect("balanced events");
-                let (node, anchor, pos) = close(closed);
-                match anchor {
-                    Some(name) => anchor_node(&mut anchored, &mut names, name, node, pos),
-                    None => node,
-                }
-            }
-        };
-        match open.last_mut() {
-            Some(Open::Seq { items, .. }) => items.push(node),
-            Some(Open::Map { entries, key, .. }) => match key.take() {
-                None => *key = Some(node),
-                Some(k) => entries.push((k, node)),
-            },
-            None => {
-                docs.push(Doc {
-                    root: node,
-                    anchored: std::mem::take(&mut anchored),
-                });
-                names.clear();
-            }
+            _ => {}
         }
     }
-    // After an error: close the open collections of the last document.
-    let mut done: Option<Node> = None;
-    while let Some(mut collection) = open.pop() {
-        if let Some(node) = done.take() {
-            match &mut collection {
-                Open::Seq { items, .. } => items.push(node),
-                Open::Map { entries, key, .. } => {
-                    if let Some(k) = key.take() {
-                        entries.push((k, node));
+    false
+}
+
+struct Events<'a> {
+    input: &'a [u8],
+    base: usize,
+    parser: Parser<BufReader<&'a [u8]>>,
+}
+
+impl<'a> Events<'a> {
+    fn new(input: &'a [u8]) -> Self {
+        Self {
+            input,
+            base: 0,
+            parser: Self::parser(input),
+        }
+    }
+
+    fn parser(input: &'a [u8]) -> Parser<BufReader<&'a [u8]>> {
+        let mut parser = Parser::new();
+        // The scanner decodes the entire slice returned by fill_buf into
+        // chars. A bare &[u8] would make that a second copy of the input.
+        parser.set_input(BufReader::new(input));
+        parser
+    }
+
+    fn read(&mut self) -> libyaml_safer::Result<(libyaml_safer::Event, usize)> {
+        let event = self.parser.parse()?;
+        let base = self.base;
+        if matches!(event.data, EventData::DocumentEnd { implicit: false }) {
+            // The input engine permits an implicit next document after
+            // an explicit end. Start a fresh event parser at that boundary.
+            self.base += event.end_mark.index as usize;
+            self.parser = Self::parser(&self.input[self.base..]);
+        }
+        Ok((event, base))
+    }
+}
+
+struct Replay<'a, 's> {
+    events: Events<'a>,
+    keep: Keep<'s>,
+    offset: usize,
+    end: usize,
+    error: bool,
+    done: bool,
+}
+
+enum Collection {
+    Map {
+        entries: Vec<(Id, Id)>,
+        key: Option<Id>,
+    },
+    Seq(Vec<Id>),
+}
+
+struct Open {
+    collection: Collection,
+    start: usize,
+    reserved: Option<Id>,
+    full: bool,
+    retained: bool,
+}
+
+impl Open {
+    fn finish(self) -> Option<Node> {
+        let nonempty = match &self.collection {
+            Collection::Map { entries, .. } => !entries.is_empty(),
+            Collection::Seq(items) => !items.is_empty(),
+        };
+        (self.retained || self.full || nonempty).then_some(match self.collection {
+            Collection::Map { entries, .. } => Node::Map(entries),
+            Collection::Seq(items) => Node::Seq(items),
+        })
+    }
+}
+
+impl Replay<'_, '_> {
+    fn next_doc(&mut self) -> Result<Option<Doc>> {
+        if self.done {
+            return Ok(None);
+        }
+        let mut arena = Arena::default();
+        let mut open: Vec<Open> = Vec::new();
+        let mut names = HashMap::new();
+        let mut root = None;
+
+        loop {
+            let (event, base) = match self.events.read() {
+                Ok(event) => event,
+                Err(err) => {
+                    self.done = true;
+                    if self.error {
+                        return Ok(None);
+                    }
+                    return Err(format!("cannot convert YAML input: {err}"));
+                }
+            };
+            let pos = self.offset + base + event.start_mark.index as usize;
+            let end = self.offset + base + event.end_mark.index as usize;
+            let sequence = matches!(event.data, EventData::SequenceStart { .. });
+            let full = open.last().is_some_and(|frame| frame.full);
+            let retained = match open.last().map(|frame| &frame.collection) {
+                Some(Collection::Map { key: None, .. }) => true,
+                Some(Collection::Map { key: Some(key), .. }) => {
+                    keep_entry(self.keep, arena.get(*key))
+                }
+                _ => self.keep.at(pos),
+            };
+            let child = match event.data {
+                EventData::StreamStart { .. } | EventData::DocumentStart { .. } => continue,
+                EventData::StreamEnd => {
+                    self.done = true;
+                    return Ok(None);
+                }
+                EventData::DocumentEnd { implicit } => {
+                    // EOF on a truncated prefix may synthesize an implicit
+                    // document end. It cannot certify the malformed document.
+                    if self.error && implicit && pos >= self.end {
+                        self.done = true;
+                        return Ok(None);
+                    }
+                    return Ok(Some(Doc { root, arena }));
+                }
+                EventData::Alias { anchor } => {
+                    let Some(&target) = names.get(&anchor) else {
+                        self.done = true;
+                        return Err(format!(
+                            "cannot convert YAML input: unknown alias *{anchor}"
+                        ));
+                    };
+                    (full || retained).then(|| {
+                        arena.insert(Entry {
+                            node: Node::Alias(target),
+                            span: pos..end,
+                            anchored: false,
+                        })
+                    })
+                }
+                EventData::Scalar {
+                    anchor,
+                    tag,
+                    value,
+                    style,
+                    ..
+                } => {
+                    if full || retained || anchor.is_some() {
+                        let node = Node::Scalar(Scalar {
+                            value,
+                            plain: style == ScalarStyle::Plain,
+                            tag,
+                        });
+                        Some(store(&mut arena, &mut names, node, pos..end, anchor))
+                    } else {
+                        None
                     }
                 }
+                EventData::SequenceStart { anchor, .. }
+                | EventData::MappingStart { anchor, .. } => {
+                    let collection = if sequence {
+                        Collection::Seq(Vec::new())
+                    } else {
+                        Collection::Map {
+                            entries: Vec::new(),
+                            key: None,
+                        }
+                    };
+                    // Bind the name before reading the collection. A
+                    // nested anchor may shadow it and must stay the latest
+                    // binding after this collection closes.
+                    let reserved = anchor.map(|anchor| {
+                        store(
+                            &mut arena,
+                            &mut names,
+                            Node::Seq(Vec::new()),
+                            pos..end,
+                            Some(anchor),
+                        )
+                    });
+                    open.push(Open {
+                        collection,
+                        start: pos,
+                        full: full || reserved.is_some(),
+                        reserved,
+                        retained: if open.is_empty() {
+                            self.keep.invert
+                        } else {
+                            retained
+                        },
+                    });
+                    continue;
+                }
+                EventData::SequenceEnd | EventData::MappingEnd => {
+                    let frame = open.pop().expect("balanced events");
+                    let reserved = frame.reserved;
+                    let span = frame.start..end;
+                    frame.finish().map(|node| {
+                        let entry = Entry {
+                            node,
+                            span,
+                            anchored: reserved.is_some(),
+                        };
+                        if let Some(id) = reserved {
+                            arena.entries[id] = Some(entry);
+                            id
+                        } else {
+                            arena.insert(entry)
+                        }
+                    })
+                }
+            };
+
+            match open.last_mut().map(|frame| &mut frame.collection) {
+                Some(Collection::Map { entries, key }) => {
+                    if let Some(key) = key.take() {
+                        if let Some(value) = child {
+                            entries.push((key, value));
+                        } else {
+                            arena.remove_key(key);
+                        }
+                    } else {
+                        *key =
+                            Some(child.expect("mapping keys are available until their value ends"));
+                    }
+                }
+                Some(Collection::Seq(items)) => items.extend(child),
+                None => root = child,
             }
         }
-        done = Some(close(collection).0);
-    }
-    if let Some(root) = done {
-        docs.push(Doc { root, anchored });
-    }
-    Ok(docs)
-}
-
-fn close(collection: Open) -> (Node, Option<String>, usize) {
-    match collection {
-        Open::Seq { items, pos, anchor } => (Node::Seq(items, pos), anchor, pos),
-        // A key with no value (cut by an error) is left out.
-        Open::Map {
-            entries,
-            pos,
-            anchor,
-            ..
-        } => (Node::Map(entries, pos), anchor, pos),
     }
 }
 
-/// Stores an anchored node; its place in the tree refers to it.
-fn anchor_node(
-    anchored: &mut Vec<Node>,
-    names: &mut HashMap<String, usize>,
-    name: String,
+/// Find the next independent document after a parser error. The markers
+/// must start a source line and end before anything but YAML separation.
+pub(super) fn restart(input: &[u8], error: usize) -> Option<usize> {
+    let mut at = memchr::memrchr2(b'\r', b'\n', &input[..error]).map_or(0, |i| i + 1);
+    let mut directives = None;
+    while at < input.len() {
+        let end = memchr::memchr2(b'\r', b'\n', &input[at..]).map_or(input.len(), |i| at + i);
+        let next = if input.get(end..end + 2) == Some(b"\r\n") {
+            end + 2
+        } else {
+            (end + 1).min(input.len())
+        };
+        if at >= error && at != 0 {
+            let line = input[at..end]
+                .strip_prefix(b"\xef\xbb\xbf")
+                .unwrap_or(&input[at..end]);
+            if let Some(after) = line.strip_prefix(b"---")
+                && after.first().is_none_or(|b| matches!(b, b' ' | b'\t'))
+            {
+                return Some(directives.unwrap_or(at));
+            }
+            if let Some(after) = line.strip_prefix(b"...") {
+                let rest = after.trim_ascii_start();
+                if rest.is_empty() || (rest.starts_with(b"#") && rest.len() != after.len()) {
+                    return (next < input.len()).then_some(next);
+                }
+            }
+            if line.starts_with(b"%YAML ") || line.starts_with(b"%TAG ") {
+                directives.get_or_insert(at);
+            } else if !line.trim_ascii_start().is_empty()
+                && !line.trim_ascii_start().starts_with(b"#")
+            {
+                directives = None;
+            }
+        }
+        at = next;
+    }
+    None
+}
+
+fn store(
+    arena: &mut Arena,
+    names: &mut HashMap<String, Id>,
     node: Node,
-    pos: usize,
-) -> Node {
-    let index = anchored.len();
-    anchored.push(node);
-    names.insert(name, index);
-    Node::Anchored(index, pos)
+    span: Range<usize>,
+    anchor: Option<String>,
+) -> Id {
+    let id = arena.insert(Entry {
+        node,
+        span,
+        anchored: anchor.is_some(),
+    });
+    if let Some(anchor) = anchor {
+        names.insert(anchor, id);
+    }
+    id
 }
 
-struct Converter<'d, 'k, 'b> {
-    doc: &'d Doc,
-    keep: Keep<'k>,
-    budget: &'b mut usize,
+fn keep_entry(keep: Keep<'_>, key: &Entry) -> bool {
+    keep.at(key.span.start)
+        || (!keep.invert
+            && matches!(key.node, Node::Map(_) | Node::Seq(_))
+            && keep
+                .next(key.span.start)
+                .is_some_and(|span| span.start < key.span.end))
 }
 
-impl<'d> Converter<'d, '_, '_> {
-    /// The node that an anchored place or an alias stands for.
-    fn target(&self, node: &'d Node) -> &'d Node {
-        match node {
-            Node::Anchored(index, _) | Node::Alias(index, _) => &self.doc.anchored[*index],
-            n => n,
+struct Converter<'d, 's> {
+    arena: &'d Arena,
+    keep: Keep<'s>,
+    budget: usize,
+}
+
+impl Converter<'_, '_> {
+    fn target(&self, id: Id) -> &Node {
+        match self.arena.get(id).node {
+            Node::Alias(target) => &self.arena.get(target).node,
+            ref node => node,
         }
     }
 
-    fn root<'a>(&mut self) -> Result<Option<Value<'a>>> {
-        let root = &self.doc.root;
-        match self.target(root) {
-            // An empty document has no value.
-            Node::Scalar(s, _) if s.plain && s.tag.is_none() && s.value.is_empty() => Ok(None),
-            // The root container is not a member: only a selection inside
-            // it (or -v) gives output.
-            Node::Map(..) | Node::Seq(..) => {
-                let keep = self.keep.invert;
-                self.node(root, keep, 0)
-            }
-            _ => {
-                let keep = self.keep.at(root.pos());
-                self.node(root, keep, 0)
-            }
-        }
+    fn root<'a>(&mut self, root: Option<Id>) -> Result<Option<Value<'a>>> {
+        let Some(root) = root else { return Ok(None) };
+        let keep = match self.target(root) {
+            Node::Scalar(s) if s.plain && s.tag.is_none() && s.value.is_empty() => return Ok(None),
+            Node::Map(_) | Node::Seq(_) => self.keep.invert,
+            _ => self.keep.at(self.arena.get(root).span.start),
+        };
+        self.node(root, keep, 0)
     }
 
-    fn spend(&mut self, depth: usize, copy: bool) -> Result<()> {
+    fn node<'a>(&mut self, id: Id, keep: bool, depth: usize) -> Result<Option<Value<'a>>> {
+        let entry = self.arena.get(id);
+        if !keep
+            && (self.keep.invert
+                || self
+                    .keep
+                    .next(entry.span.start)
+                    .is_none_or(|next| next.start >= entry.span.end))
+        {
+            return Ok(None);
+        }
         if depth > MAX_DEPTH {
             return Err(TOO_DEEP.into());
         }
-        if !copy {
-            return Ok(());
-        }
-        if *self.budget == 0 {
-            return Err(
-                "cannot convert YAML input: the aliases make a document that is too large".into(),
-            );
-        }
-        *self.budget -= 1;
-        Ok(())
-    }
 
-    /// The pruned value of a node at its place: `keep` if the place is
-    /// selected (or, with -v, not removed).
-    fn node<'a>(&mut self, node: &'d Node, keep: bool, depth: usize) -> Result<Option<Value<'a>>> {
-        self.spend(depth, false)?;
-        match node {
-            Node::Anchored(..) => self.node(self.target(node), keep, depth + 1),
-            // An alias is one token: no selection is inside it.
-            Node::Alias(..) => {
+        match &entry.node {
+            Node::Alias(target) => {
                 if keep {
-                    self.whole(node, depth).map(Some)
+                    self.whole(*target, depth).map(Some)
                 } else {
                     Ok(None)
                 }
             }
-            Node::Map(entries, _) => {
+            Node::Map(entries) => {
                 let mut fields: Fields<'a> = Vec::new();
-                for (k, v) in entries {
-                    let keep_entry = self.keep.at(k.pos());
-                    if let Some(value) = self.node(v, keep_entry, depth + 1)? {
-                        fields.push((self.key(k)?, value));
+                for &(key, value) in entries {
+                    let keep_entry = keep_entry(self.keep, self.arena.get(key));
+                    if let Some(value) = self.node(value, keep_entry, depth + 1)? {
+                        fields.push((self.key(key)?, value));
                     }
                 }
                 Ok((!fields.is_empty() || keep).then_some(Value::Object(fields)))
             }
-            Node::Seq(items, _) => {
+            Node::Seq(items) => {
                 let mut values = Vec::new();
-                for item in items {
-                    let keep_item = self.keep.at(item.pos());
-                    if let Some(value) = self.node(item, keep_item, depth + 1)? {
+                for &item in items {
+                    if let Some(value) = self.node(
+                        item,
+                        self.keep.at(self.arena.get(item).span.start),
+                        depth + 1,
+                    )? {
                         values.push(value);
                     }
                 }
                 Ok((!values.is_empty() || keep).then_some(Value::Array(values)))
             }
-            Node::Scalar(s, _) => Ok(keep.then(|| scalar(s))),
+            Node::Scalar(s) => Ok(keep.then(|| scalar(s))),
         }
     }
 
-    /// The whole value of a node, aliases resolved.
-    fn whole<'a>(&mut self, node: &'d Node, depth: usize) -> Result<Value<'a>> {
-        self.spend(depth, true)?;
+    fn whole<'a>(&mut self, id: Id, depth: usize) -> Result<Value<'a>> {
+        if depth > MAX_DEPTH {
+            return Err(TOO_DEEP.into());
+        }
+        if self.budget == 0 {
+            return Err(
+                "cannot convert YAML input: the aliases make a document that is too large".into(),
+            );
+        }
+        self.budget -= 1;
+        // Hold the arena separately so recursion can update only the budget.
+        let arena = self.arena;
+        let node = match arena.get(id).node {
+            Node::Alias(target) => &arena.get(target).node,
+            ref node => node,
+        };
         Ok(match node {
-            Node::Anchored(..) | Node::Alias(..) => {
-                return self.whole(self.target(node), depth + 1);
-            }
-            Node::Map(entries, _) => {
+            Node::Map(entries) => {
                 let mut fields = Vec::with_capacity(entries.len());
-                for (k, v) in entries {
-                    fields.push((self.key(k)?, self.whole(v, depth + 1)?));
+                for &(key, value) in entries {
+                    fields.push((self.key(key)?, self.whole(value, depth + 1)?));
                 }
                 Value::Object(fields)
             }
-            Node::Seq(items, _) => {
+            Node::Seq(items) => {
                 let mut values = Vec::with_capacity(items.len());
-                for item in items {
+                for &item in items {
                     values.push(self.whole(item, depth + 1)?);
                 }
                 Value::Array(values)
             }
-            Node::Scalar(s, _) => scalar(s),
+            Node::Scalar(s) => scalar(s),
+            Node::Alias(_) => unreachable!("an anchor identifies a value, not an alias"),
         })
     }
 
-    /// The text of a key: a scalar (also through an anchor or alias).
-    fn key(&self, node: &'d Node) -> Result<String> {
-        match self.target(node) {
-            Node::Scalar(s, _) => Ok(s.value.clone()),
+    fn key(&self, id: Id) -> Result<String> {
+        match self.target(id) {
+            Node::Scalar(s) => Ok(s.value.clone()),
             _ => Err("cannot convert YAML input: a key that is a collection".into()),
         }
     }

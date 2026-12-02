@@ -197,21 +197,39 @@ A format that is not implemented yet in the current milestone is processed as `t
 
 ## 8. Conversion (milestone 4)
 
-`-o json|yaml|toml` prints ONE merged document: a pruned copy of the input tree that contains each selected member at its original path. Comments are lost. All matches of one document are held in memory. For JSON Lines input, each input record gives one merged output record.
+Use `-o json|yaml|toml` to print a pruned copy of each selected input document. Selection uses the same members as section 7. A whole selected subtree is kept. Otherwise retain just the paths to selected members, with unselected siblings omitted. Arrays retain the relative order of the surviving items without holes. Objects retain input key order except where the TOML writer must move table sections below their parent table's values. Comments are not copied. YAML alias values are resolved within each input document.
 
-Rulings after the issue 08 reviews (details: `reports/08-review-fable.md`, sections "XML mapping", "TOML output style" and "Spec gaps"; the author writes the final rule text here):
+- With `-v`, remove the selected members and retain the other values. If an existing root container loses every member, print its empty form. If the root itself is selected and removed, print no document.
+- Exit 0 if at least one document was printed, 1 if none were printed, and 2 on error. An empty TOML document consists of zero bytes and still counts as a document. Other converted documents use LF and end with one LF.
+- A syntax error produces no converted document for the affected input document or record. Report the position and continue with subsequent documents. A recognizable malformed JSON or XML opener gets a parser diagnostic instead of falling back to text when `-o` is active. Explicit text is a usage error. If detection yields text, the diagnostic names `-f FMT`.
+- `-n`, `--include`, `--exclude`, `--begin` and `--until` cannot be used with `-o`. `-c` and `-l` retain their byte-exact behavior, including the absence of conversion errors. Converted data contains no color.
+- Output encoding follows section 5.1. In quoted JSON and YAML strings, characters that the selected output encoding cannot hold are emitted as Unicode escapes instead of `?`. JSON uses surrogate pairs for supplementary characters. An unpaired surrogate escape in a JSON string or key is a conversion error, even outside the selection.
 
-- A document or record with a syntax error gives no converted document: only the error and exit code 2. (The byte-exact mode keeps "print what was selected before the error".) With `-o`, a wrong sniff does not fall back to text: the error is reported with its position. `-o` on input that is detected as text is an error that names `-f FMT`.
-- More than one input document (several files, `-r`, JSON Lines records, YAML documents): one output document for each input document that has a selection. JSON: one compact value on each line. YAML: each document starts with `---`. TOML: one document only; a second one is an error that names `-o json` and `-o yaml`. File headers are never written into converted output; with YAML output a comment line `# ==> FILE <==` comes before each file's documents, and `--no-filename` removes it.
-- Exit code: 0 if a document was printed, 1 if none, 2 on error. With `-v`, a document whose members were all removed is printed as its empty root.
-- Converted output uses LF and ends with one LF.
-- XML mapping: an element with only text and no attributes is a plain string. Attributes are `@name`, text next to attributes or children is `#text`, repeated children are an array. White space in mixed content is kept as XML defines it (text runs are not joined without their spaces); line ends are normalized to LF.
-- TOML output style: tables are written with headers (`[server]`, `[server.tls]`, `[[items]]`), inline tables only inside arrays of mixed content.
-- Numbers keep their digits. YAML output writes numbers so that YAML 1.1 and 1.2 readers both read a number (`1e3` becomes `1.0e+3`; other radixes become decimal).
-- A lone surrogate escape in a JSON string is an error with `-o` (conversion does not change a value without a message).
-- A character that the output encoding cannot hold is written as an escape inside JSON and YAML strings.
-- TOML input that is semantically invalid (duplicate key, table defined two times) is an error with `-o`, with `FILE:LINE:COL`.
-- Cost: with no `-o`, the default path has no cost from the converter (speed equal to the commit before issue 08). `-o` memory is proportional to the document, not a multiple above 3 times; omitted values are skipped without recursion and without building them.
+### 8.1 Document streams
+
+A single JSON document is compact when piped and is indented by two spaces on a terminal. `--pretty` and `--compact` override this default, and the last of the two flags wins. These flags require `-o json`.
+
+For multiple input documents, including several operands, recursive input, JSON Lines records and YAML documents, print one output document per input document that survives the filter. JSON always uses one compact value per line in a stream, even with `--pretty`. YAML starts each stream document with `---`. Normal filename headers are never part of converted data. When filename labels would ordinarily be shown, YAML writes a comment `# ==> FILE <==` before each file's first output document. `--no-filename` suppresses that comment.
+
+TOML output holds only one document per run. A second output document is an error that names `-o json` and `-o yaml`. Any first document already written remains on stdout.
+
+### 8.2 XML mapping
+
+- The root object has one key, the name of the XML root element. An element with no attributes or child elements in the source is a string. With no text it is the empty string.
+- An element with an attribute or child element in the source is an object. Attributes come first as `@name`. Children and nonempty `#text` follow in order of first occurrence. An unselected ancestor retains only its selected child paths. Removing all children does not turn an object into a scalar.
+- A child name that occurs more than once under the same parent is an array, even when only one occurrence survives. All text and attribute values are strings. Names and namespace declarations are lexical, with no URI expansion.
+- Normalize XML line endings to LF and concatenate the direct text, references and CDATA in source order without trimming between runs. Unless inherited `xml:space` is `preserve`, trim ASCII space, tab, CR and LF from the outside of the joined text, without trimming into CDATA. This preserves significant mixed-content spaces but loses the positions of children within the text.
+- Decode predefined entities and character references. Preserve other named references permitted by a DOCTYPE as written. Drop comments, processing instructions, declarations and the DOCTYPE.
+
+### 8.3 TOML mapping and numbers
+
+TOML object fields become `[path]` tables, including empty objects. A nonempty array consisting only of objects becomes `[[path]]` tables. Other arrays are inline. An object inside such an array is an inline table. Within each table, write inline fields in input order, then header sections in input order. Strings are basic strings with escaped line breaks. A non-table root, null, a duplicate key or an integer outside the signed 64-bit range is not representable in TOML output and gives a conversion error with the key path. For TOML input, report duplicate and conflicting key or table definitions as errors with `FILE:LINE:COL`, including definitions outside the selection.
+
+JSON output preserves duplicate keys in order. YAML and TOML reject duplicate keys that would appear in output. Keep number digits without a floating-point round trip and keep the original spelling when the format supports it. For JSON and YAML, nondecimal integers become decimal and separators unsupported by the target are removed. A YAML float with an exponent has a decimal point in the mantissa and an explicit exponent sign, for example `1e3` becomes `1.0e+3`. This lets YAML 1.1 and 1.2 readers recognize it as a number. TOML dates and times remain native in TOML and use their source spelling as strings in JSON and YAML. TOML nonfinite floats keep their spelling as JSON strings and become `.inf`, `-.inf` or `.nan` in YAML.
+
+### 8.4 Cost
+
+The default path without `-o` must not allocate conversion state or lose throughput. Conversion emits the result as a stream rather than allocating a second serialized document. Omitted values are skipped without recursion and are not materialized. Reject nesting that exceeds the limit of the retained output, not the depth of an omitted sibling. Conversion memory should not exceed three times the size of the input document.
 
 ## 9. Quality and performance
 
