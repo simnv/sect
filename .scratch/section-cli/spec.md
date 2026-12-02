@@ -262,6 +262,15 @@ The default path without `-o` must not allocate conversion state or lose through
 - Start-up must stay small: prefer `lexopt` over `clap`.
 - Must build and pass tests on Linux, macOS and Windows.
 
+### 9.1 Security rulings (after `reports/14-security-astra.md` and `14-security-neon.md`)
+
+- Every engine stays linear in time, also on hostile input (deep flow keys, many errors in one stream, many tag handles, deep TOML array-table paths). A test for each case measures work (or time ratios) at two input sizes.
+- `-o` alias copies: each copied key, string and number is charged to the byte budget before the copy, with checked arithmetic. A copy that would pass the budget is a located error.
+- `0x` and `0o` integers: more than 1024 digits is a located conversion error.
+- Terminal safety: file names in headers, `FILE:COUNT` lines, `-l` lists and all diagnostics on stderr show control characters (C0, DEL, C1) as escapes (`\x1b`, `\u{9b}`). The selected content stays byte-exact (as in `grep` and `rg`); this is documented in the README. JSON and TOML output escape C1 controls, as YAML output does.
+- `-r` opens each file without following a symlink and without blocking on a special file, and reads it only when the opened handle is a regular file.
+- An XML declaration that names a WHATWG replacement encoding is an unknown encoding.
+
 ## 10. Milestones
 
 1. **M1** Text mode, the stages, recursion, color, encoding, `--cisco`.
