@@ -1,6 +1,6 @@
 # 09: Structured-mode integration
 
-Status: needs-triage
+Status: ready-for-agent
 Milestone: M2 / M3
 Blocked by: 01b, 02, 03, 05 (JSON engine); 06 and 07 plug in when they are merged
 
