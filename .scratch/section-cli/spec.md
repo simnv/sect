@@ -169,6 +169,16 @@ A format that is not implemented yet in the current milestone is processed as `t
   - A member inside a line is printed with the line ending of its source line (CR LF in a CRLF file); at the end of input without a line ending, LF.
   - A document or record that holds only white space is not an error and selects nothing, in all formats, with and without `--strict`.
   - `-l` stops reading an input at its first selection; without `--strict`, errors after that point are not reported.
+- Rulings after the final review (`reports/11-final-review-astra.md`):
+  - `-l` and reading: a JSON, YAML, TOML or XML input is one engine run, and it is read to its end before the file name is printed. Only JSON Lines and text stop at the first selection. This is an accepted limit.
+  - `-l` with line filters: a file qualifies only when a line stays after `--include` and `--exclude`. If no line stays, a syntax error of the input is reported and the exit code is 2.
+  - A tag outside the core schema on a mapping or sequence is dropped and the collection stays a collection. Only a scalar becomes a string.
+  - A conversion error of one YAML document does not stop the documents after it: the error is reported, the exit code is 2, and the later documents are printed.
+  - A core tag on a mapping key that stays in the output must fit its content, as for a value.
+  - An alias in a pair that is not in the output is not resolved, and it cannot cause an error.
+  - `-g` globs do not bring back hidden files or ignored files in a recursive walk.
+  - Converted output in an encoding that cannot hold a character of a quoted string or key (also a character that the encoder maps to a different ASCII character, such as U+00A5 in Shift_JIS) uses a `\u` escape in JSON and YAML; in TOML too where the string form permits it.
+  - Memory: with `-o`, a dense selection (for example `-v` on a complete document) can use more than 3 times the input size. This is an accepted limit. A YAML stream must release each converted document when it is printed.
   - With no section pattern (line filters only), structured input is passed as lines; an explicit structured format with `--strict` still validates.
   - Time and memory: selection of many members on one line is linear, and a member is not copied to add a line end or padding.
 - Rulings after the YAML integration reviews (details: `reports/09y-review-fable.md`, "Spec gaps"):
