@@ -1,0 +1,16 @@
+ExampleEOS#show running-config
+! device: ExampleEOS (example, EOS-4.32.0F)
+!
+hostname ExampleEOS
+management api http-commands
+ shutdown
+!
+interface Ethernet2
+ ip address 203.0.113.3/24
+!
+interface Ma1
+ description Example management
+!
+snmp-server community EXAMPLE RO
+end
+ExampleEOS#

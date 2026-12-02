@@ -1,0 +1,16 @@
+[comment]!Command: show running-config[/]
+[comment]!Time: Wed Dec 2 12:00:00 2026[/]
+
+[keyword]version[/] 10.4(3)
+[keyword]hostname[/] ExampleNX
+[keyword]feature[/] ospf
+[keyword]feature[/] interface-vlan
+
+[section]vlan[/] [number]10,20-24[/]
+
+[section]interface[/] [interface]Ethernet1/1[/]
+ [keyword]description[/] [string]Example peer[/]
+ [keyword]switchport[/] trunk allowed vlan [number]10,20-24[/]
+
+[section]interface[/] [interface]mgmt0[/]
+ [keyword]ip[/] address [address]192.0.2.10/24[/]

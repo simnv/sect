@@ -1,0 +1,14 @@
+ExampleRouter#show running-config
+Building configuration...
+
+Current configuration : 1234 bytes
+!
+hostname ExampleRouter
+interface Loopback0
+ ip address 203.0.113.1 255.255.255.255
+!
+interface Tunnel1
+ tunnel source Gi0/1
+ shutdown
+end
+ExampleRouter#

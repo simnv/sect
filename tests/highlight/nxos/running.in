@@ -1,0 +1,16 @@
+!Command: show running-config
+!Time: Wed Dec 2 12:00:00 2026
+
+version 10.4(3)
+hostname ExampleNX
+feature ospf
+feature interface-vlan
+
+vlan 10,20-24
+
+interface Ethernet1/1
+ description Example peer
+ switchport trunk allowed vlan 10,20-24
+
+interface mgmt0
+ ip address 192.0.2.10/24
