@@ -1,0 +1,6 @@
+2026-12-02T09:14:03Z INFO  api started on 0.0.0.0:8080
+2026-12-02T09:15:41Z WARN  slow request path=/orders duration=812ms
+2026-12-02T09:16:02Z ERROR payment failed order=1042 status=504
+    caused by: upstream timeout after 30s
+    upstream: https://pay.example.net/v1/charge
+2026-12-02T09:16:05Z INFO  retry scheduled order=1042 delay=5s
