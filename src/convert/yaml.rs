@@ -803,10 +803,12 @@ impl<'a> Events<'a> for Converter<'a, '_> {
     }
 
     fn scalar(&mut self, role: Role, props: Props<'a>, scalar: ScalarRef<'a>) {
+        // Bind first: the anchor numbers must stay those of pass 1, also
+        // after a conversion error.
+        let anchor = self.bind(props);
         if self.failed.is_some() {
             return;
         }
-        let anchor = self.bind(props);
         if role == Role::Key {
             if let Some(id) = anchor {
                 let text = self.text(scalar);
@@ -836,10 +838,10 @@ impl<'a> Events<'a> for Converter<'a, '_> {
     }
 
     fn empty(&mut self, role: Role, props: Props<'a>, at: usize) {
+        let anchor = self.bind(props);
         if self.failed.is_some() {
             return;
         }
-        let anchor = self.bind(props);
         match role {
             // An empty document has no value.
             Role::Root => {}
@@ -1280,6 +1282,19 @@ mod tests {
         let deep = format!("k: {}x{}\n", "[".repeat(130), "]".repeat(130));
         let docs = each(&deep, "x");
         assert!(docs[0].starts_with("error at Some("), "{docs:?}");
+    }
+
+    #[test]
+    fn confirm_review_reproducers() {
+        // N1: anchors after a conversion error keep the numbers of pass 1.
+        let docs = each("a: !!int x\nb: &p 1\n---\nc: &q 2\nd: *q\n", ".");
+        assert_eq!(docs.len(), 2, "{docs:?}");
+        assert!(docs[0].starts_with("error at Some(3)"), "{docs:?}");
+        assert_eq!(docs[1], "{\"c\":2,\"d\":2}");
+        // An anchored empty value after the error, too.
+        let docs = each("a: !!int x\nb: &p\nc: &r [1]\n---\nc: &q 2\nd: *q\n", ".");
+        assert_eq!(docs.len(), 2, "{docs:?}");
+        assert_eq!(docs[1], "{\"c\":2,\"d\":2}");
     }
 
     #[test]

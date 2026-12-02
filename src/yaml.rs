@@ -504,16 +504,22 @@ struct Parser<'a, 'q, E> {
 }
 
 impl<'a, E: Events<'a>> Parser<'a, '_, E> {
-    /// A scanner error with tokens in the queue comes after these tokens:
-    /// it is the cause, also if the parser stops at one of them.
+    /// The error of the parse: the first of the parser error `e` and the
+    /// scanner error that came after the queued tokens (if the parser has
+    /// not reached it).
     fn cause(&self, e: Error) -> Error {
-        match self.sc.pending_error() {
+        let pending = match self.sc.pending_error() {
             Some(p) if p.offset <= self.valid => p,
             Some(_) => Error {
                 offset: self.valid,
                 msg: self.bad,
             },
-            None => e,
+            None => return e,
+        };
+        if e.offset < pending.offset {
+            e
+        } else {
+            pending
         }
     }
 
