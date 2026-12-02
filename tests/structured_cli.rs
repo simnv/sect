@@ -619,3 +619,60 @@ fn many_members_on_one_line_take_linear_time() {
         start.elapsed()
     );
 }
+
+#[test]
+fn inline_member_gets_the_line_ending_of_its_line() {
+    // Review (Fable 7): CR LF in a CRLF file, LF at the end without one.
+    let dir = Dir::new("crlf");
+    let crlf = dir.file("crlf.json", b"{\r\n  \"b\": {\"needle\": 2}\r\n}");
+    check(&sect(&["needle", &crlf], b""), b"\"needle\": 2\r\n", 0);
+    let crlf = dir.file("end.json", b"{\r\n  \"b\": {\"x\": 1, \"needle\": 2}\r\n}");
+    check(&sect(&["needle", &crlf], b""), b"\"needle\": 2\r\n", 0);
+    let last = dir.file("last.json", b"{\"b\": {\"needle\": 2}}");
+    check(&sect(&["needle", &last], b""), b"\"needle\": 2\n", 0);
+    let lf = dir.file("lf.json", b"{\"b\": {\"needle\": 2}}\n");
+    check(&sect(&["needle", &lf], b""), b"\"needle\": 2\n", 0);
+    check(
+        &sect(&["-f", "jsonl", "needle"], b"{\"needle\": 2}\r\n"),
+        b"\"needle\": 2\r\n",
+        0,
+    );
+}
+
+#[test]
+fn json_file_with_json_lines_content() {
+    // Ruling: a complete value on the first line and a second value on a
+    // later line make a .json file JSON Lines.
+    let dir = Dir::new("jsonl-in-json");
+    let file = dir.file("r.json", b"{\"a\":1}\n\n{\"needle\":2}\n");
+    check(&sect(&["needle", &file], b""), b"\"needle\":2\n", 0);
+    let file = dir.file("bad.json", b"{\"a\":1}\nBAD\n");
+    let out = sect(&["a", &file], b"");
+    check(&out, b"\"a\":1\n", 2);
+    assert!(
+        stderr(&out).contains(":2:1: invalid JSON"),
+        "{}",
+        stderr(&out)
+    );
+    // A value over more lines is one document: the error stays.
+    let file = dir.file("pretty.json", b"{\n\"a\":1\n}\n{\"needle\":2}\n");
+    let out = sect(&["needle", &file], b"");
+    check(&out, b"", 2);
+    // A single value with trailing white space is still JSON.
+    let file = dir.file("one.json", b"{\"needle\":2}\n\n");
+    check(&sect(&["needle", &file], b""), b"\"needle\":2\n", 0);
+    // -f json does not change: the second value is an error.
+    let out = sect(&["-f", "json", "a"], b"{\"a\":1}\n{\"b\":2}\n");
+    check(&out, b"", 2);
+}
+
+#[test]
+fn white_space_before_the_xml_declaration_is_text() {
+    // Review (Fable 5): the engine rejects it, the sniff falls back.
+    let input = b"\n\n<?xml version=\"1.0\"?><r><needle/></r>\n";
+    check(
+        &sect(&["needle"], input),
+        b"<?xml version=\"1.0\"?><r><needle/></r>\n",
+        0,
+    );
+}

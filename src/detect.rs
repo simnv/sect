@@ -268,12 +268,31 @@ fn json(rest: &[u8], eof: bool, done: bool) -> Sniff {
             _ => Sniff::Text,
         };
     }
-    // A cut inside a line can split a token: check complete lines only.
-    let cut = memchr::memrchr(b'\n', rest).map_or(0, |i| i + 1);
-    if cut > 0 && parse(&rest[..cut]) == Parse::Invalid {
+    // A cut inside a line can split a token: a prefix of a valid value is
+    // never invalid, so an invalid start is text at once, also before the
+    // first line end (review: no wait on "[" with no line end).
+    if parse(rest) == Parse::Invalid {
         return Sniff::Text;
     }
     more
+}
+
+/// True if a whole JSON document (white space removed at the start) has a
+/// complete value on its first line and more than white space after that
+/// line: a `.json` file that holds JSON Lines.
+pub fn json_lines_in_json(text: &[u8]) -> bool {
+    let start = text
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .unwrap_or(text.len());
+    let rest = &text[start..];
+    let Some(lf) = memchr::memchr(b'\n', rest) else {
+        return false;
+    };
+    !rest[lf..]
+        .iter()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        && parse(&rest[..lf]) == Parse::Complete
 }
 
 /// True if `b` can start a JSON scalar.
@@ -330,6 +349,38 @@ mod tests {
         assert_eq!(at_eof("{ a }\n"), Sniff::Text);
         assert_eq!(at_eof("2024-01-01 start\n"), Sniff::Text);
         assert_eq!(at_eof("nullable\n"), Sniff::Text);
+    }
+
+    #[test]
+    fn a_prefix_of_json_waits_and_an_invalid_start_does_not() {
+        let line =
+            br#"{"a": [1, -2.5e+3, true, false, null], "b\u00e9\n": {"c": "d\"e"}, "f": []}"#;
+        for end in 1..line.len() {
+            assert_eq!(
+                sniff(&line[..end], false, false),
+                Sniff::More,
+                "{}",
+                String::from_utf8_lossy(&line[..end])
+            );
+        }
+        let pretty = b"[\n  {\"a\": 1},\n  {\"b\": \"x y\"}\n";
+        for end in 1..pretty.len() {
+            assert_eq!(sniff(&pretty[..end], false, false), Sniff::More);
+        }
+        assert_eq!(sniff(b"[needle no newline", false, false), Sniff::Text);
+        assert_eq!(sniff(b"{master:0", false, false), Sniff::Text);
+        assert_eq!(sniff(b"[1] x", false, false), Sniff::Text);
+    }
+
+    #[test]
+    fn json_lines_in_a_json_file() {
+        assert!(json_lines_in_json(b"{\"a\":1}\n{\"b\":2}\n"));
+        assert!(json_lines_in_json(b"\n 1\r\n\r\n2"));
+        assert!(json_lines_in_json(b"{\"a\":1}\nBAD\n"));
+        assert!(!json_lines_in_json(b"{\"a\":1}\n\n"));
+        assert!(!json_lines_in_json(b"{\"a\":1}"));
+        assert!(!json_lines_in_json(b"{\n\"a\":1\n}\n{}\n"));
+        assert!(!json_lines_in_json(b"[1,\n2]\n"));
     }
 
     #[test]

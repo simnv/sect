@@ -525,3 +525,26 @@ a
   },
   "z": 3
 }
+=== invert of the last member inside a line removes the comma on the line above
+--- args
+-v
+needle
+--- input
+{"a": 1,
+ "needle": 2}
+--- expected
+{"a": 1
+ }
+=== invert of the last pretty member removes the comma on the line above
+--- args
+-v
+needle
+--- input
+{
+  "a": 1,
+  "needle": 2
+}
+--- expected
+{
+  "a": 1
+}

@@ -76,6 +76,17 @@ pub(crate) enum Route<'p, R> {
     Done(Result<(), text::Error>),
 }
 
+/// Where the format of an input comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// `-f` (or text mode).
+    Option,
+    /// The file name extension.
+    Extension,
+    /// The sniff of the first bytes.
+    Sniff,
+}
+
 #[derive(Clone, Copy)]
 enum Mode {
     Text,
@@ -99,7 +110,7 @@ pub(crate) struct Structured<'c> {
     #[cfg(test)]
     messages: Vec<String>,
     emitter: Emitter,
-    decoded: String,
+    decoded: Vec<u8>,
     chunk: Vec<u8>,
     scratch: Vec<u8>,
     window: String,
@@ -135,7 +146,7 @@ impl<'c> Structured<'c> {
             #[cfg(test)]
             messages: Vec::new(),
             emitter: Emitter::default(),
-            decoded: String::new(),
+            decoded: Vec::new(),
             chunk: Vec::new(),
             scratch: Vec::new(),
             window: String::new(),
@@ -158,14 +169,14 @@ impl<'c> Structured<'c> {
             inner: source,
             eof: false,
         };
-        let (kind, sniffed) = match self.mode {
-            Mode::Text => (None, false),
-            Mode::Fixed(kind) => (Some(kind), false),
+        let (kind, origin) = match self.mode {
+            Mode::Text => (None, Origin::Option),
+            Mode::Fixed(kind) => (Some(kind), Origin::Option),
             Mode::Auto => match path.and_then(detect::by_extension) {
-                Some(Kind::Yaml) => (None, false),
-                Some(kind) => (Some(kind), false),
+                Some(Kind::Yaml) => (None, Origin::Extension),
+                Some(kind) => (Some(kind), Origin::Extension),
                 None => match self.sniff(&mut source, prefix) {
-                    Ok(kind) => (kind, true),
+                    Ok(kind) => (kind, Origin::Sniff),
                     Err(e) => return Route::Done(Err(text::Error::Input(e))),
                 },
             },
@@ -196,7 +207,7 @@ impl<'c> Structured<'c> {
             &mut source,
             sink,
             select_output,
-            sniffed,
+            origin,
         ) {
             Some(result) => Route::Done(result),
             None => {
@@ -276,7 +287,7 @@ impl<'c> Structured<'c> {
         source: &mut Fused<R>,
         sink: &mut Sink<W>,
         select_output: &impl Fn(&mut W, InputEncoding),
-        sniffed: bool,
+        origin: Origin,
     ) -> Option<Result<(), text::Error>> {
         if let Err(e) = source.read_to_end(doc) {
             return Some(Err(text::Error::Input(e)));
@@ -307,13 +318,21 @@ impl<'c> Structured<'c> {
         let text: &[u8] = match encoding {
             None => body,
             Some(encoding) => {
-                let mut decoder = encoding.new_decoder_without_bom_handling();
-                decode_into(&mut decoder, body, &mut decoded, true);
-                decoded.as_bytes()
+                decode_whole(encoding, body, &mut decoded);
+                &decoded
             }
         };
+        if kind == Kind::Json && origin == Origin::Extension && detect::json_lines_in_json(text) {
+            self.decoded = decoded;
+            let none: &[u8] = &[];
+            let source = Fused {
+                inner: none,
+                eof: true,
+            };
+            return Some(self.stream(label, doc, source, sink, select_output));
+        }
         let selection = self.select(kind, text);
-        let result = if sniffed && selection.error.is_some() {
+        let result = if origin == Origin::Sniff && selection.error.is_some() {
             None
         } else {
             select_output(sink.writer_mut(), info);
@@ -695,6 +714,32 @@ fn decode_into(decoder: &mut Decoder, src: &[u8], out: &mut String, last: bool) 
     out.reserve(need);
     let (_, read, _) = decoder.decode_to_string(src, out, last);
     debug_assert_eq!(read, src.len());
+}
+
+/// Converts a whole document to UTF-8 with an exact reserve: a first pass
+/// counts the output length (review: a reserve of 3 bytes for each input
+/// byte made a legacy document use 3.8 times its size).
+fn decode_whole(encoding: &'static Encoding, src: &[u8], out: &mut Vec<u8>) {
+    let mut decoder = encoding.new_decoder_without_bom_handling();
+    let mut piece = [0u8; 16 * 1024];
+    let mut len = 0;
+    let mut at = 0;
+    loop {
+        let (result, read, written, _) = decoder.decode_to_utf8(&src[at..], &mut piece, true);
+        at += read;
+        len += written;
+        if result == encoding_rs::CoderResult::InputEmpty {
+            break;
+        }
+    }
+    if out.capacity() > 2 * len + 1024 {
+        *out = Vec::new();
+    }
+    out.clear();
+    out.resize(len, 0);
+    let mut decoder = encoding.new_decoder_without_bom_handling();
+    let (_, read, written, _) = decoder.decode_to_utf8(src, out, true);
+    debug_assert_eq!((read, written), (src.len(), len));
 }
 
 /// A reader that converts its source to UTF-8.

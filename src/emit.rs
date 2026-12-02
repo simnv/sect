@@ -149,6 +149,9 @@ struct Columns {
     pad: Vec<u8>,
     /// `pad` holds the blanks for `start..pad_pos`.
     pad_pos: usize,
+    /// The first LF at or after `end_from` is at `end` (or the end of input).
+    end_from: usize,
+    end: usize,
 }
 
 impl Columns {
@@ -158,7 +161,19 @@ impl Columns {
             start: 0,
             pad: Vec::new(),
             pad_pos: 0,
+            end_from: 0,
+            end: 0,
         }
+    }
+
+    /// The offset of the LF that ends the line of `doc[at]`, or the end of
+    /// the input.
+    fn end(&mut self, doc: &[u8], at: usize) -> usize {
+        if !(self.end_from <= at && at <= self.end) {
+            self.end = memchr(b'\n', &doc[at..]).map_or(doc.len(), |i| at + i);
+            self.end_from = at;
+        }
+        self.end
     }
 
     /// The start of the line that holds `doc[at]`.
@@ -233,13 +248,20 @@ impl Emitter {
                 match expand(doc, member, start, syntax) {
                     Some((range, _)) => (range, b"", b""),
                     None => {
+                        // The member gets the line ending of its source
+                        // line: in place if the line ends right after it.
+                        let lf = columns.end(doc, member.end);
+                        let cr = lf > member.end && doc[lf - 1] == b'\r';
+                        let rest = lf - member.end - usize::from(cr);
                         let pad: &[u8] = if memchr(b'\n', &doc[member.clone()]).is_some() {
                             columns.pad(doc, member.start)
                         } else {
                             b""
                         };
-                        if doc.get(member.end) == Some(&b'\n') {
-                            (member.start..member.end + 1, pad, b"")
+                        if lf < doc.len() && rest == 0 {
+                            (member.start..lf + 1, pad, b"")
+                        } else if cr && lf < doc.len() {
+                            (member.clone(), pad, b"\r\n")
                         } else {
                             (member.clone(), pad, b"\n")
                         }
@@ -316,7 +338,11 @@ impl Emitter {
                     }
                     range
                 }
-                None => inline(doc, member, &self.removed, syntax),
+                None => {
+                    let (range, comma) = inline(doc, member, &self.removed, syntax);
+                    commas.extend(comma);
+                    range
+                }
             };
             push_merged(&mut self.removed, range);
         }
@@ -392,16 +418,18 @@ fn comma_before(doc: &[u8], at: usize, removed: &[Range<usize>]) -> Option<usize
 }
 
 /// The removal range of a member inside a line: with the `,` after it (and
-/// the spaces after that), else with the `,` before it, if the format has
-/// `,` separators. A `,` before it can be before an adjacent removed range.
+/// the spaces after that), else with the `,` before it on its line, if the
+/// format has `,` separators. A `,` before it can be before an adjacent
+/// removed range. In JSON a `,` on an earlier line is returned apart, to be
+/// removed alone (the line layout stays).
 fn inline(
     doc: &[u8],
     member: &Range<usize>,
     removed: &[Range<usize>],
     syntax: Syntax,
-) -> Range<usize> {
+) -> (Range<usize>, Option<usize>) {
     if !syntax.comma {
-        return member.clone();
+        return (member.clone(), None);
     }
     let mut i = member.end;
     while doc.get(i).is_some_and(|&b| is_blank(b)) {
@@ -412,7 +440,7 @@ fn inline(
         while doc.get(i).is_some_and(|&b| is_blank(b)) {
             i += 1;
         }
-        return member.start..i;
+        return (member.start..i, None);
     }
     let mut k = member.start;
     loop {
@@ -425,10 +453,14 @@ fn inline(
         }
     }
     if k > 0 && doc[k - 1] == b',' {
-        k - 1..member.end
-    } else {
-        member.clone()
+        return (k - 1..member.end, None);
     }
+    let earlier = if syntax.trailing_comma {
+        comma_before(doc, k, removed)
+    } else {
+        None
+    };
+    (member.clone(), earlier)
 }
 
 /// Writes the kept pieces of `-v` as complete output lines. An output line
