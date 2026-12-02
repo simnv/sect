@@ -1,0 +1,6 @@
+INFO Start example
+[warn] warning on example
+ERROR: failure
+DEBUG steps / trace
+FATAL and CRIT
+INFORMATION NO_ERROR 192.0.2.1

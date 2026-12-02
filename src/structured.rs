@@ -27,6 +27,7 @@ use std::path::Path;
 use encoding_rs::{Decoder, Encoding, UTF_8};
 
 use crate::encoding::{InputEncoding, is_utf16};
+use crate::highlight::{self, Syntax as ColorSyntax, Theme};
 use memchr::memrchr;
 
 use crate::cli::{Config, Format, OutputFormat};
@@ -123,14 +124,7 @@ pub(crate) struct Structured<'c> {
 impl<'c> Structured<'c> {
     pub(crate) fn new(cfg: &'c Config) -> Structured<'c> {
         let range = cfg.begin.is_some() || cfg.until.is_some();
-        let fixed = match cfg.format {
-            Format::Text | Format::Auto => None,
-            Format::Json => Some(Kind::Json),
-            Format::Jsonl => Some(Kind::Jsonl),
-            Format::Yaml => Some(Kind::Yaml),
-            Format::Toml => Some(Kind::Toml),
-            Format::Xml => Some(Kind::Xml),
-        };
+        let fixed = fixed_format(cfg.format);
         let mode = match (fixed, cfg.patterns.is_empty()) {
             // No section pattern: all lines pass, as in text mode. With an
             // explicit format and --strict, the input is also parsed.
@@ -190,6 +184,13 @@ impl<'c> Structured<'c> {
             },
         };
         let Some(kind) = kind else {
+            if sink.syntax_highlighting() {
+                if let Some(format) = fixed_format(self.cfg.format) {
+                    sink.highlight_structured_input(ColorSyntax::for_format(format));
+                } else {
+                    sink.highlight_text_input(path);
+                }
+            }
             return self.text(prefix, source);
         };
         if let Err(msg) = self.prepare() {
@@ -221,7 +222,12 @@ impl<'c> Structured<'c> {
         ) {
             Some(result) => Route::Done(result),
             // The sniff was wrong: the whole input goes to text mode.
-            None => self.text(prefix, source),
+            None => {
+                if sink.syntax_highlighting() {
+                    sink.highlight_text_input(path);
+                }
+                self.text(prefix, source)
+            }
         }
     }
 
@@ -395,6 +401,9 @@ impl<'c> Structured<'c> {
                     self.output_converted(kind, text, &selection, label, 1, self.cfg.invert, sink)
                 }
             } else {
+                if sink.syntax_highlighting() {
+                    sink.highlight_structured_input(ColorSyntax::for_format(kind));
+                }
                 self.output(kind, text, &selection, label, 1, sink)
             }
             .and_then(|()| sink.chunk_done());
@@ -600,12 +609,37 @@ impl<'c> Structured<'c> {
                                 },
                                 " ",
                             );
-                            writeln!(sink.writer_mut(), "# ==> {name} <==")?;
+                            if sink.syntax_highlighting() {
+                                highlight::write_style(
+                                    sink.writer_mut(),
+                                    Theme::DARK.file_header(),
+                                    &[b"# ==> ", name.as_bytes(), b" <=="],
+                                )?;
+                                sink.writer_mut().write_all(b"\n")?;
+                            } else {
+                                writeln!(sink.writer_mut(), "# ==> {name} <==")?;
+                            }
                             if self.cfg.line_buffered {
                                 sink.flush()?;
                             }
                         }
-                        document.write(sink.writer_mut(), options)?;
+                        if sink.syntax_highlighting() {
+                            let mut writer = highlight::Converted::new(
+                                sink.writer_mut(),
+                                ColorSyntax::for_output(format),
+                                options.line_buffered,
+                            );
+                            document.write(
+                                &mut writer,
+                                crate::convert::Output {
+                                    line_buffered: false,
+                                    ..options
+                                },
+                            )?;
+                            writer.finish()?;
+                        } else {
+                            document.write(sink.writer_mut(), options)?;
+                        }
                         sink.converted_document();
                         self.converted_any = true;
                     }
@@ -696,6 +730,8 @@ impl<'c> Structured<'c> {
         select_output(sink.writer_mut(), info);
         if self.converting() {
             self.select_conversion_encoding(info);
+        } else if sink.syntax_highlighting() {
+            sink.highlight_structured_input(ColorSyntax::for_format(Kind::Jsonl));
         }
         let (encoding, skip) = convert(info);
         let reader = (&prefix[skip..]).chain(source);
@@ -784,6 +820,8 @@ impl<'c> Structured<'c> {
         let mut lines = LineCursor::new(first_line);
         // -v: the start of the lines that are output unchanged.
         let mut kept = 0;
+        let themed = sink.syntax_highlighting();
+        let mut consumed = 0;
         let mut literal: Option<Option<usize>> = None;
         let mut escape: Option<Option<usize>> = None;
         let mut pos = 0;
@@ -817,6 +855,10 @@ impl<'c> Structured<'c> {
             if selection.members.is_empty() && selection.error.is_none() {
                 continue;
             }
+            if themed && !invert {
+                sink.highlight_skip(&chunk[consumed..start]);
+                consumed = start;
+            }
             if self.cfg.whole_records {
                 // -w: the complete record, one time; with -v the record goes
                 // (the lines before it are kept). A record with a syntax
@@ -824,11 +866,15 @@ impl<'c> Structured<'c> {
                 if invert {
                     self.pass_lines(chunk, kept..start, &mut lines, mark, sink)?;
                     kept = end;
+                    if themed {
+                        sink.highlight_skip(&chunk[start..end]);
+                    }
                 }
                 let number = lines.line_at(chunk, start);
                 if !invert && selection.error.is_none() {
                     self.emitter
                         .record(&chunk[start..end], &selection.hits, number, sink)?;
+                    consumed = end;
                 }
                 let record = &chunk[start..end];
                 self.report_parse_error(
@@ -857,12 +903,15 @@ impl<'c> Structured<'c> {
                 number,
                 sink,
             )?;
+            consumed = end;
             if sink.should_stop() && !self.cfg.strict {
                 return Ok(0);
             }
         }
         if invert {
             self.pass_lines(chunk, kept..chunk.len(), &mut lines, mark, sink)?;
+        } else if themed {
+            sink.highlight_skip(&chunk[consumed..]);
         }
         sink.chunk_done()?;
         Ok(lines.line_at(chunk, chunk.len()))
@@ -893,6 +942,9 @@ impl<'c> Structured<'c> {
                 if run < at {
                     let number = lines.line_at(chunk, run);
                     sink.lines(&chunk[run..at], number, mark)?;
+                }
+                if sink.syntax_highlighting() {
+                    sink.highlight_skip(&chunk[at..end]);
                 }
                 run = end;
             }
@@ -933,6 +985,17 @@ impl<'c> Structured<'c> {
         }
         sink.chunk_done()?;
         Ok(line)
+    }
+}
+
+fn fixed_format(format: Format) -> Option<Kind> {
+    match format {
+        Format::Auto | Format::Text => None,
+        Format::Json => Some(Kind::Json),
+        Format::Jsonl => Some(Kind::Jsonl),
+        Format::Yaml => Some(Kind::Yaml),
+        Format::Toml => Some(Kind::Toml),
+        Format::Xml => Some(Kind::Xml),
     }
 }
 
@@ -1206,6 +1269,44 @@ mod property;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_lines_pass_skipped_records_in_input_order() {
+        use crate::highlight::test_scanner::Scanner;
+        use crate::sink::SinkOptions;
+
+        let bytes =
+            b"{\"first\": \"OPEN!\"}\n\n{\"middle\": \"needle\", \"keep\": 1}\n{\"last\": 2}";
+        for invert in [false, true] {
+            for whole_records in [false, true] {
+                let cfg = Config {
+                    patterns: vec!["needle".into()],
+                    format: Format::Jsonl,
+                    invert,
+                    whole_records,
+                    ..Config::default()
+                };
+                let mut structured = Structured::new(&cfg);
+                structured.prepare().unwrap();
+                let trace = std::rc::Rc::default();
+                let mut sink = Sink::new(
+                    Vec::new(),
+                    SinkOptions {
+                        color: true,
+                        syntax_highlight: Some(None),
+                        ..SinkOptions::default()
+                    },
+                );
+                sink.set_test_scanner(Box::new(Scanner {
+                    trace: std::rc::Rc::clone(&trace),
+                    word: b"OPEN!",
+                    active: false,
+                }));
+                structured.chunk_records(b"-", bytes, 1, &mut sink).unwrap();
+                assert_eq!(trace.borrow().seen, bytes, "{invert} {whole_records}");
+            }
+        }
+    }
 
     #[test]
     fn encodings() {

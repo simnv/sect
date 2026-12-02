@@ -444,7 +444,15 @@ elif mode == "no_color_1":
 elif mode == "no_color_empty":
     env["NO_COLOR"] = ""
 elif mode == "never":
-    args += ["--color=never"]
+    args += ["--color=never", "--highlight=always"]
+elif mode == "legacy":
+    args += ["--highlight=never"]
+elif mode == "dumb":
+    env["TERM"] = "dumb"
+elif mode == "forced":
+    env["NO_COLOR"] = "1"
+    env["TERM"] = "dumb"
+    args += ["--highlight=always"]
 args += ["bgp"]
 
 master, slave = pty.openpty()
@@ -484,13 +492,13 @@ sys.stdout.buffer.write(out)
 
     let auto_out = run_pty("auto");
     assert!(
-        auto_out.windows(7).any(|w| w == b"\x1b[1;31m"),
+        auto_out.contains(&0x1b),
         "expected ANSI color on PTY with --color auto: {auto_out:?}"
     );
 
     let empty_no_color_out = run_pty("no_color_empty");
     assert!(
-        empty_no_color_out.windows(7).any(|w| w == b"\x1b[1;31m"),
+        empty_no_color_out.contains(&0x1b),
         "expected ANSI color on PTY with empty NO_COLOR: {empty_no_color_out:?}"
     );
 
@@ -499,6 +507,12 @@ sys.stdout.buffer.write(out)
         !no_color_out.contains(&0x1b),
         "expected NO ANSI color on PTY with NO_COLOR=1: {no_color_out:?}"
     );
+
+    let legacy_out = run_pty("legacy");
+    assert_eq!(legacy_out, b"router \x1b[1;31mbgp\x1b[0m 65001\r\n");
+    assert_ne!(auto_out, legacy_out);
+    assert!(!run_pty("dumb").contains(&0x1b));
+    assert!(run_pty("forced").contains(&0x1b));
 
     let never_out = run_pty("never");
     assert!(

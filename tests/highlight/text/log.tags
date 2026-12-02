@@ -1,0 +1,6 @@
+[log-info]INFO[/] Start example
+[[log-warn]warn[/]] [log-warn]warning[/] on example
+[log-error]ERROR[/]: failure
+[log-debug]DEBUG[/] steps / [log-debug]trace[/]
+[log-error]FATAL[/] and [log-error]CRIT[/]
+INFORMATION NO_ERROR 192.0.2.1

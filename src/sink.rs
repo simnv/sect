@@ -7,8 +7,10 @@
 
 use std::io::{self, Write};
 use std::ops::Range;
+use std::path::Path;
 
-use crate::lines::{content, count_lf, count_lines, line_end};
+use crate::highlight::{self, Span, State, Syntax, Theme};
+use crate::lines::{content, count_lf, count_lines, is_blank, line_end};
 use crate::matcher::Matcher;
 
 /// What `-c` counts (spec 4.5).
@@ -43,6 +45,8 @@ pub struct SinkOptions {
     pub highlight: Option<Matcher>,
     /// Skip blank lines when highlighting (true for section patterns).
     pub highlight_skip_blank: bool,
+    /// None disables syntax colors. Some(None) lets the sink detect the syntax.
+    pub syntax_highlight: Option<Option<Syntax>>,
 }
 
 /// The output sink.
@@ -57,6 +61,7 @@ pub struct Sink<W: Write> {
     flush_chunks: bool,
     /// The parts of one line, joined for a line filter.
     joined: Vec<u8>,
+    syntax: Option<Box<State>>,
     out: Output<W>,
 }
 
@@ -70,6 +75,7 @@ struct Output<W: Write> {
     count_labels: bool,
     files_with_matches: bool,
     color: bool,
+    themed: bool,
     label: Vec<u8>,
     /// No output for the current file yet.
     fresh: bool,
@@ -92,6 +98,7 @@ impl<W: Write> Sink<W> {
         };
         let color = opts.color && count.is_none() && !opts.files_with_matches;
         let highlight = if color { opts.highlight } else { None };
+        let syntax = opts.syntax_highlight.filter(|_| color);
         Sink {
             include: opts.include,
             exclude: opts.exclude,
@@ -102,6 +109,7 @@ impl<W: Write> Sink<W> {
             highlight_skip_blank: opts.highlight_skip_blank,
             flush_chunks: opts.flush_chunks,
             joined: Vec::new(),
+            syntax: syntax.map(|explicit| Box::new(State::new(explicit))),
             out: Output {
                 w,
                 line_buffered: opts.line_buffered,
@@ -109,6 +117,7 @@ impl<W: Write> Sink<W> {
                 count_labels: opts.count_labels,
                 files_with_matches: opts.files_with_matches,
                 color,
+                themed: syntax.is_some(),
                 label: Vec::new(),
                 fresh: true,
                 wrote_any: false,
@@ -127,6 +136,9 @@ impl<W: Write> Sink<W> {
         self.out.fresh = true;
         self.out.n = 0;
         self.out.stop = false;
+        if let Some(state) = &mut self.syntax {
+            state.reset();
+        }
     }
 
     /// Ends the output of one input. Prints the count with `-c`. Returns
@@ -238,6 +250,9 @@ impl<W: Write> Sink<W> {
         if bytes.is_empty() || self.count == Some(Count::Sections) || self.out.stop {
             return Ok(());
         }
+        if self.syntax_highlighting() {
+            return self.syntax_lines(bytes, first, matched);
+        }
         let numbers = self.line_numbers();
         if self.include.is_none() && !numbers && self.highlight.is_none() {
             return match &self.exclude {
@@ -309,7 +324,7 @@ impl<W: Write> Sink<W> {
         if self.out.stop {
             return Ok(());
         }
-        if self.include.is_some() || self.exclude.is_some() {
+        if self.include.is_some() || self.exclude.is_some() || self.syntax_highlighting() {
             return self.lines(line, number, matched);
         }
         if self.files_with_matches {
@@ -331,6 +346,145 @@ impl<W: Write> Sink<W> {
                 )
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_scanner(&mut self, scanner: Box<dyn highlight::Highlighter>) {
+        self.syntax.as_mut().unwrap().set_test_scanner(scanner);
+    }
+
+    /// True if the sink has a syntax scanner.
+    #[inline]
+    pub fn syntax_highlighting(&self) -> bool {
+        self.syntax.is_some()
+    }
+
+    pub(crate) fn highlight_text_input(&mut self, path: Option<&Path>) {
+        self.syntax
+            .as_mut()
+            .expect("highlighting is on")
+            .text_input(path);
+    }
+
+    pub(crate) fn highlight_structured_input(&mut self, syntax: Syntax) {
+        self.syntax
+            .as_mut()
+            .expect("highlighting is on")
+            .structured_input(syntax);
+    }
+
+    pub(crate) fn highlight_needs_sample(&self) -> bool {
+        self.syntax.as_ref().is_some_and(|s| s.needs_sample())
+    }
+
+    pub(crate) fn highlight_sample(&mut self, bytes: &[u8]) {
+        self.syntax
+            .as_mut()
+            .expect("highlighting is on")
+            .observe(bytes);
+    }
+
+    /// Pass complete source lines that do not print, in input order.
+    /// Call this only when syntax highlighting is on.
+    pub(crate) fn highlight_skip(&mut self, bytes: &[u8]) {
+        self.syntax
+            .as_mut()
+            .expect("highlighting is on")
+            .skip(bytes);
+    }
+
+    /// Scan one source line. A structured producer projects the spans onto
+    /// the parts of this line that it prints.
+    pub(crate) fn highlight_scan(&mut self, line: &[u8]) -> &[Span] {
+        let state = self.syntax.as_mut().expect("highlighting is on");
+        state.scan(line);
+        &state.spans
+    }
+
+    pub(crate) fn highlight_spans(&self) -> &[Span] {
+        &self.syntax.as_ref().expect("highlighting is on").spans
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn syntax_lines(&mut self, bytes: &[u8], mut number: u64, matched: bool) -> io::Result<()> {
+        let numbers = self.numbers;
+        let mut start = 0;
+        while start < bytes.len() {
+            let end = line_end(bytes, start);
+            let line = &bytes[start..end];
+            if self.keeps(content(line)) {
+                let state = self.syntax.as_mut().expect("highlighting is on");
+                state.scan(line);
+                collect_hits(
+                    line,
+                    self.highlight.as_ref(),
+                    self.highlight_skip_blank,
+                    &mut state.hits,
+                );
+                self.out.themed_line(
+                    line,
+                    numbers.then_some((number, matched)),
+                    &state.spans,
+                    &state.hits,
+                )?;
+            } else {
+                self.highlight_skip(line);
+            }
+            start = end;
+            number += 1;
+        }
+        Ok(())
+    }
+
+    /// Test the line filters before the producer scans source lines.
+    pub(crate) fn keeps_parts(&mut self, parts: &[&[u8]]) -> bool {
+        if !self.has_filters() {
+            return true;
+        }
+        if let Some(line) = content_of(parts) {
+            return self.keeps(line);
+        }
+        let mut line = std::mem::take(&mut self.joined);
+        join_parts(&mut line, parts);
+        let keep = self.keeps(content(&line));
+        self.joined = line;
+        keep
+    }
+
+    /// Print one line with spans projected from its source lines.
+    /// The caller checks the line filters first.
+    pub(crate) fn projected_line(
+        &mut self,
+        parts: &[&[u8]],
+        number: u64,
+        matched: bool,
+        spans: &[Span],
+        hits: Option<&[Range<usize>]>,
+    ) -> io::Result<()> {
+        let mut line = std::mem::take(&mut self.joined);
+        join_parts(&mut line, parts);
+        let state = self.syntax.as_mut().expect("highlighting is on");
+        let hits = match hits {
+            Some(hits) => hits,
+            None => {
+                collect_hits(
+                    &line,
+                    self.highlight.as_ref(),
+                    self.highlight_skip_blank,
+                    &mut state.hits,
+                );
+                &state.hits
+            }
+        };
+        let result = self.out.themed_line(
+            &line,
+            self.numbers.then_some((number, matched)),
+            spans,
+            hits,
+        );
+        self.joined = line;
+        result
     }
 
     /// True if the output has color (structured mode colors its hits).
@@ -355,11 +509,51 @@ impl<W: Write> Sink<W> {
         if self.out.stop {
             return Ok(());
         }
+        if self.syntax_highlighting() {
+            let mut line = std::mem::take(&mut self.joined);
+            join_parts(&mut line, parts);
+            let result = self.syntax_line_parts(&line, number, matched, hits);
+            self.joined = line;
+            return result;
+        }
         let mut joined = std::mem::take(&mut self.joined);
         joined.clear();
         let result = self.line_parts_with(parts, number, matched, hits, &mut joined);
         self.joined = joined;
         result
+    }
+
+    fn syntax_line_parts(
+        &mut self,
+        line: &[u8],
+        number: u64,
+        matched: bool,
+        hits: Option<&[Range<usize>]>,
+    ) -> io::Result<()> {
+        if !self.keeps(content(line)) {
+            self.highlight_skip(line);
+            return Ok(());
+        }
+        let state = self.syntax.as_mut().expect("highlighting is on");
+        state.scan(line);
+        let hits = match hits {
+            Some(hits) => hits,
+            None => {
+                collect_hits(
+                    line,
+                    self.highlight.as_ref(),
+                    self.highlight_skip_blank,
+                    &mut state.hits,
+                );
+                &state.hits
+            }
+        };
+        self.out.themed_line(
+            line,
+            self.numbers.then_some((number, matched)),
+            &state.spans,
+            hits,
+        )
     }
 
     fn line_parts_with(
@@ -482,7 +676,16 @@ impl<W: Write> Output<W> {
                 if self.wrote_any {
                     self.w.write_all(b"\n")?;
                 }
-                crate::color::write_header(&mut self.w, &self.label, self.color)?;
+                if self.themed {
+                    highlight::write_style(
+                        &mut self.w,
+                        Theme::DARK.file_header(),
+                        &[b"==> ", &self.label, b" <=="],
+                    )?;
+                    self.w.write_all(b"\n")?;
+                } else {
+                    crate::color::write_header(&mut self.w, &self.label, self.color)?;
+                }
             }
             self.wrote_any = true;
         }
@@ -518,6 +721,33 @@ impl<W: Write> Output<W> {
         self.begin()?;
         self.w.write_all(bytes)?;
         self.ends_lf = bytes.last() == Some(&b'\n');
+        self.n += 1;
+        if self.line_buffered {
+            self.w.flush()?;
+        }
+        Ok(())
+    }
+
+    fn themed_line(
+        &mut self,
+        line: &[u8],
+        number: Option<(u64, bool)>,
+        spans: &[Span],
+        hits: &[Range<usize>],
+    ) -> io::Result<()> {
+        self.begin()?;
+        if let Some((n, matched)) = number {
+            let mut buf = [0u8; 21];
+            let digits = number_digits(&mut buf[..20], n);
+            buf[20] = if matched { b':' } else { b'-' };
+            highlight::write_style(
+                &mut self.w,
+                Theme::DARK.line_number(),
+                &[&buf[20 - digits..]],
+            )?;
+        }
+        highlight::write_escapes(&mut self.w, line, spans, hits, &Theme::DARK)?;
+        self.ends_lf = line.last() == Some(&b'\n');
         self.n += 1;
         if self.line_buffered {
             self.w.flush()?;
@@ -573,6 +803,32 @@ impl<W: Write> Output<W> {
             self.w.flush()?;
         }
         Ok(())
+    }
+}
+
+fn join_parts(line: &mut Vec<u8>, parts: &[&[u8]]) {
+    line.clear();
+    for part in parts {
+        line.extend_from_slice(part);
+    }
+}
+
+fn collect_hits(
+    line: &[u8],
+    pattern: Option<&Matcher>,
+    skip_blank: bool,
+    hits: &mut Vec<Range<usize>>,
+) {
+    hits.clear();
+    let line = content(line);
+    if let Some(pattern) = pattern
+        && !(skip_blank && is_blank(line))
+    {
+        hits.extend(
+            pattern
+                .find_iter(line)
+                .filter_map(|(start, end)| (start < end).then_some(start..end)),
+        );
     }
 }
 

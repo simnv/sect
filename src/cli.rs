@@ -6,6 +6,7 @@ use encoding_rs::Encoding;
 
 use crate::color::ColorChoice;
 use crate::encoding;
+use crate::highlight::{self, Syntax};
 use crate::text::Select;
 
 pub use crate::encoding::OutputEncoding;
@@ -77,6 +78,11 @@ pub struct Config {
     pub output_encoding: Option<OutputEncoding>,
     pub no_filename: bool,
     pub color: ColorChoice,
+    pub highlight: highlight::Choice,
+    pub syntax: Option<Syntax>,
+    // TODO(issue 02): Use the theme name and color depth to select the styles.
+    pub theme: Option<String>,
+    pub color_depth: Option<u16>,
     /// Input operands. Empty: stdin (or current directory with `-r`). `-` is stdin.
     pub files: Vec<OsString>,
 }
@@ -112,6 +118,10 @@ impl Default for Config {
             output_encoding: None,
             no_filename: false,
             color: ColorChoice::Auto,
+            highlight: highlight::Choice::Auto,
+            syntax: None,
+            theme: None,
+            color_depth: None,
             files: Vec::new(),
         }
     }
@@ -124,6 +134,8 @@ pub enum Action {
     Help,
     Version,
     EncodingList,
+    SyntaxList,
+    ThemeList,
     ThirdPartyNotices,
 }
 
@@ -178,7 +190,16 @@ Options:
                          Output encoding, or 'same' to use the input encoding
       --no-filename      Do not print file headers
       --color WHEN       When to use color: auto (default), always or never
-                         (respects NO_COLOR)
+                         (auto respects NO_COLOR and TERM=dumb)
+      --highlight WHEN   Syntax colors: auto (default) on a terminal with color,
+                         always to force color even with NO_COLOR or a pipe,
+                         or never for the styles without syntax colors.
+                         --color never wins. -c and -l have no syntax colors
+      --syntax NAME      Set the syntax for colors only
+      --list-syntaxes    Print syntax names, families and aliases
+      --theme NAME       Accept a theme name (also SECT_THEME; not yet used)
+      --list-themes      Reserved for the theme list
+      --color-depth N    Accept 24, 256 or 16 (not yet used)
   -h, --help             Print this help
       --version          Print the version
       --third-party-notices
@@ -260,6 +281,31 @@ where
             Short('g') | Long("glob") => cfg.globs.push(text(parser.value())?),
             Short('l') | Long("files-with-matches") => cfg.files_with_matches = true,
             Long("color" | "colour") => cfg.color = ColorChoice::parse(&text(parser.value())?)?,
+            Long("highlight") => cfg.highlight = highlight::Choice::parse(&text(parser.value())?)?,
+            Long("syntax") => {
+                let name = text(parser.value())?;
+                cfg.syntax = Some(Syntax::parse(&name).ok_or_else(|| {
+                    format!("unknown syntax '{name}': use --list-syntaxes to see the names")
+                })?);
+            }
+            Long("list-syntaxes") => {
+                no_value(&mut parser, "--list-syntaxes")?;
+                return Ok(Action::SyntaxList);
+            }
+            Long("theme") => cfg.theme = Some(text(parser.value())?),
+            Long("list-themes") => {
+                no_value(&mut parser, "--list-themes")?;
+                return Ok(Action::ThemeList);
+            }
+            Long("color-depth") => {
+                let value = text(parser.value())?;
+                cfg.color_depth = Some(match value.as_str() {
+                    "24" => 24,
+                    "256" => 256,
+                    "16" => 16,
+                    _ => return Err(format!("invalid color depth '{value}': use 24, 256 or 16")),
+                });
+            }
             Long("encoding") => {
                 let name = text(parser.value())?;
                 cfg.encoding = match name.as_str() {
@@ -380,6 +426,8 @@ where
     if cfg.whole_records && cfg.patterns.is_empty() {
         return Err("--whole (-w) needs a section pattern".into());
     }
+    // TODO(issue 02): Validate and apply the theme name only when it is used.
+    cfg.theme = cfg.theme.or_else(|| std::env::var("SECT_THEME").ok());
     Ok(Action::Run(Box::new(cfg)))
 }
 
@@ -409,6 +457,10 @@ const LONG_WITH_VALUE: &[&str] = &[
     "--glob",
     "--color",
     "--colour",
+    "--highlight",
+    "--syntax",
+    "--theme",
+    "--color-depth",
     "--encoding",
     "--output",
     "--output-encoding",
