@@ -1,4 +1,5 @@
-//! Themes, color depth and the background query (highlighting spec 9).
+//! Themes, color depth and the light or dark variant (highlighting spec 9).
+//! `sect` never queries the terminal (spec 9.3).
 
 use std::{
     fs,
@@ -244,44 +245,50 @@ fn diagnostics_escape_control_characters_in_theme_and_color_options() {
     assert_eq!(err.lines().count(), 1, "{err:?}");
 }
 
-/// Run `sect` in a new session with a PTY as its controlling terminal.
-/// `stdout` is "pty" or "pipe". `answer` is "light", "dark", "da1" (only the
-/// DA1 answer) or "none". With `background`, a job-control shell starts
-/// `sect` as a background job. Return the bytes on the terminal, the bytes
-/// on the stdout pipe, and the time.
+/// Run `sect` with a file argument in a new session. A PTY is the
+/// controlling terminal and stdin, stdout and stderr. Echo is off, so that
+/// the terminal shows only the bytes that programs write. Before the shell
+/// starts `sect`, the helper types one line on the terminal. After `sect`,
+/// the shell writes the exit code, compares the terminal mode with the mode
+/// before `sect` (`stty -g`) and reads one line from the terminal. With
+/// `background`, a job-control shell starts `sect` as a background job; the
+/// test hangs or fails if the system stops the job.
+/// Return the bytes on the terminal and the exit code of the shell.
 const PTY_HELPER: &str = r#"
-import json, os, pty, select, signal, sys, time
+import json, os, pty, select, signal, sys, termios, time
 
 cfg = json.loads(sys.argv[1])
 env = dict(os.environ)
 for key in ["NO_COLOR", "SECT_THEME", "COLORFGBG", "COLORTERM", "WT_SESSION"]:
     env.pop(key, None)
 env.update(cfg["env"])
-argv = cfg["argv"]
-if cfg["background"]:
-    argv = ["/bin/sh", "-c", 'set -m; "$@" & wait $!; echo "rc=$?"', "sh"] + argv
-read_end, write_end = os.pipe()
-start = time.monotonic()
+# The job notice of the shell goes to /dev/null; sect gets the terminal.
+run = 'set -m; exec 3>&2 2>/dev/null; "$@" 2>&3 & wait $!' if cfg["background"] else '"$@"'
+script = (
+    'before=$(stty -g); ' + run + '; rc=$?; after=$(stty -g); '
+    'if [ "$before" = "$after" ]; then mode=same; else mode=changed; fi; '
+    'printf "[rc=%s mode=%s]\\n" "$rc" "$mode"; '
+    'IFS= read -r line; printf "[next=%s]\\n" "$line"'
+)
+argv = ["/bin/sh", "-c", script, "sh"] + cfg["argv"]
+ready_r, ready_w = os.pipe()
 pid, master = pty.fork()
 if pid == 0:
-    os.close(read_end)
-    if cfg["stdout"] == "pipe":
-        os.dup2(write_end, 1)
-    os.close(write_end)
+    os.close(ready_r)
+    attrs = termios.tcgetattr(0)
+    attrs[3] &= ~termios.ECHO
+    termios.tcsetattr(0, termios.TCSANOW, attrs)
+    os.write(ready_w, b"1")
+    os.close(ready_w)
     os.execve(argv[0], argv, env)
-os.close(write_end)
-replies = {
-    "light": b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c",
-    "dark": b"\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c",
-    "da1": b"\x1b[?62;22c",
-    "none": b"",
-}
-reply = replies[cfg["answer"]]
-tty, piped = bytearray(), bytearray()
-answered = False
+os.close(ready_w)
+os.read(ready_r, 1)
+os.close(ready_r)
+os.write(master, cfg["typed"].encode() + b"\n")
+tty = bytearray()
 status = None
-deadline = start + 10
-open_fds = [master, read_end]
+deadline = time.monotonic() + 10
+open_fds = [master]
 while (open_fds or status is None) and time.monotonic() < deadline:
     ready = select.select(open_fds, [], [], 0.05)[0] if open_fds else time.sleep(0.005) or []
     for fd in ready:
@@ -292,55 +299,22 @@ while (open_fds or status is None) and time.monotonic() < deadline:
         if not chunk:
             open_fds.remove(fd)
             continue
-        (tty if fd == master else piped).extend(chunk)
-        if fd == master and not answered and b"\x1b]11;?" in tty:
-            answered = True
-            if reply:
-                os.write(master, reply)
+        tty.extend(chunk)
     if status is None:
         done, code = os.waitpid(pid, os.WNOHANG)
         if done:
             status = code
-            elapsed = time.monotonic() - start
 if status is None:
     os.kill(pid, signal.SIGKILL)
     os.waitpid(pid, 0)
-    elapsed = -1.0
 print(json.dumps({
     "tty": tty.hex(),
-    "stdout": piped.hex(),
     "status": os.waitstatus_to_exitcode(status) if status is not None else None,
-    "elapsed": elapsed,
 }))
 "#;
 
-struct PtyRun {
-    tty: Vec<u8>,
-    stdout: Vec<u8>,
-    status: Option<i64>,
-    elapsed: f64,
-}
-
-impl PtyRun {
-    fn queried(&self) -> bool {
-        contains(&self.tty, b"\x1b]11;?")
-    }
-
-    /// The output of `sect`, from the pipe or from the terminal. On the
-    /// terminal, the query (OSC 11 and DA1) comes one time, before the output.
-    fn output(&self) -> &[u8] {
-        if !self.stdout.is_empty() {
-            return &self.stdout;
-        }
-        let Some(rest) = self.tty.strip_prefix(b"\x1b]11;?") else {
-            assert!(!self.queried(), "{self:?}");
-            return &self.tty;
-        };
-        let at = rest.windows(3).position(|w| w == b"\x1b[c").unwrap() + 3;
-        assert!(!contains(&rest[at..], b"]11;"), "{self:?}");
-        &rest[at..]
-    }
-}
+/// The line that the helper types on the terminal during the run.
+const TYPED: &str = "typed by the user";
 
 /// A new input file for each call: parallel tests and test processes must
 /// not truncate a file that a running `sect` reads.
@@ -350,17 +324,12 @@ fn input_file() -> PathBuf {
     fs::create_dir_all(&dir).unwrap();
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = dir.join(format!("input-{}-{n}.log", std::process::id()));
-    fs::write(&path, b"INFO 192.0.2.1 needle\n").unwrap();
+    fs::write(&path, b"INFO 192.0.2.1 needle\nWARN 198.51.100.7 needle\n").unwrap();
     path
 }
 
-fn pty_run(
-    args: &[&str],
-    env: &[(&str, &str)],
-    stdout: &str,
-    answer: &str,
-    background: bool,
-) -> PtyRun {
+/// The bytes on the terminal and the exit code of the shell.
+fn pty_run(args: &[&str], env: &[(&str, &str)], background: bool) -> (Vec<u8>, Option<i64>) {
     let input = input_file();
     let mut argv = vec![env!("CARGO_BIN_EXE_sect").to_string()];
     argv.extend(args.iter().map(|a| a.to_string()));
@@ -373,8 +342,7 @@ fn pty_run(
     let cfg = serde_json::json!({
         "argv": argv,
         "env": env,
-        "stdout": stdout,
-        "answer": answer,
+        "typed": TYPED,
         "background": background,
     });
     let out = Command::new("python3")
@@ -387,23 +355,67 @@ fn pty_run(
         String::from_utf8_lossy(&out.stderr)
     );
     let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    let hex = |key: &str| {
-        let text = result[key].as_str().unwrap();
-        (0..text.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
-            .collect::<Vec<u8>>()
-    };
-    PtyRun {
-        tty: hex("tty"),
-        stdout: hex("stdout"),
-        status: result["status"].as_i64(),
-        elapsed: result["elapsed"].as_f64().unwrap(),
+    let text = result["tty"].as_str().unwrap();
+    let tty = (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect();
+    (tty, result["status"].as_i64())
+}
+
+/// The output of the same run with stdout in a pipe and `--highlight always`.
+fn piped_run(args: &[&str], env: &[(&str, &str)]) -> Vec<u8> {
+    let input = input_file();
+    let out = Command::new(env!("CARGO_BIN_EXE_sect"))
+        .args(["--highlight", "always"])
+        .args(args)
+        .args(["needle".as_ref(), input.as_os_str()])
+        .env_remove("NO_COLOR")
+        .env_remove("SECT_THEME")
+        .env_remove("COLORFGBG")
+        .env_remove("COLORTERM")
+        .env_remove("WT_SESSION")
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{args:?}");
+    assert!(
+        out.stderr.is_empty(),
+        "{:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+/// On the terminal, there are only the output of `sect` and the lines of
+/// the shell: `sect` writes no query and keeps the terminal mode, and the
+/// typed line stays for the next reader. Return the output.
+fn assert_silent(args: &[&str], env: &[(&str, &str)], background: bool) -> Vec<u8> {
+    let output = piped_run(args, env);
+    let (tty, status) = pty_run(args, env, background);
+    let mut expected = Vec::new();
+    for &b in &output {
+        // The terminal driver changes LF to CR LF (onlcr).
+        if b == b'\n' {
+            expected.push(b'\r');
+        }
+        expected.push(b);
     }
+    expected.extend_from_slice(format!("[rc=0 mode=same]\r\n[next={TYPED}]\r\n").as_bytes());
+    assert_eq!(
+        String::from_utf8_lossy(&tty),
+        String::from_utf8_lossy(&expected),
+        "{args:?} {env:?} background={background}"
+    );
+    assert_eq!(status, Some(0));
+    output
 }
 
 const TRUECOLOR: (&str, &str) = ("COLORTERM", "truecolor");
 const XTERM: (&str, &str) = ("TERM", "xterm-256color");
+const LIGHT: (&str, &str) = ("COLORFGBG", "0;15");
+const DARK: (&str, &str) = ("COLORFGBG", "15;0");
 
 fn info(name: &str) -> &'static [u8] {
     Theme::variant(name, Depth::True)
@@ -412,92 +424,169 @@ fn info(name: &str) -> &'static [u8] {
 }
 
 #[test]
-fn query_selects_the_variant_of_a_family() {
-    let env = [XTERM, TRUECOLOR];
-    let light = pty_run(&[], &env, "pty", "light", false);
-    assert_eq!(light.status, Some(0));
-    assert!(light.queried());
-    assert!(light.output().starts_with(info("sect-light")), "{light:?}");
-    let dark = pty_run(&["--theme", "gruvbox"], &env, "pty", "dark", false);
-    assert!(dark.queried());
-    assert!(dark.output().starts_with(info("gruvbox-dark")));
-    let env = [XTERM, TRUECOLOR, ("SECT_THEME", "solarized")];
-    let light = pty_run(&[], &env, "pty", "light", false);
-    assert!(light.queried());
-    assert!(light.output().starts_with(info("solarized-light")));
-    // The terminal answers DA1 only: no OSC 11 support. Use COLORFGBG.
-    let env = [XTERM, TRUECOLOR, ("COLORFGBG", "0;15")];
-    let unsupported = pty_run(&[], &env, "pty", "da1", false);
-    assert!(unsupported.queried());
-    assert!(unsupported.output().starts_with(info("sect-light")));
-}
-
-#[test]
-fn query_has_a_time_limit() {
-    let silent = pty_run(&[], &[XTERM, TRUECOLOR], "pty", "none", false);
-    assert_eq!(silent.status, Some(0));
-    assert!(silent.queried());
-    assert!(silent.output().starts_with(info("sect-dark")));
-    // The query waits at most 100 ms. Allow time for a busy machine.
-    assert!(silent.elapsed < 1.0, "{}", silent.elapsed);
-}
-
-#[test]
-fn no_query_without_a_terminal_a_family_or_a_capable_term() {
-    let env = [XTERM, TRUECOLOR];
-    // Stdout is a pipe; stdin and stderr are the terminal.
-    let piped = pty_run(&["--highlight", "always"], &env, "pipe", "light", false);
-    assert_eq!(piped.status, Some(0));
-    assert!(!piped.queried(), "{piped:?}");
-    assert!(piped.stdout.starts_with(info("sect-dark")));
-    // A variant name.
-    for args in [&["--theme", "sect-light"][..], &["--theme", "nord"]] {
-        let named = pty_run(args, &env, "pty", "dark", false);
-        assert_eq!(named.status, Some(0));
-        assert!(!named.queried(), "{args:?}");
-        assert!(named.output().starts_with(info(args[1])));
+fn highlighting_on_a_terminal_writes_and_reads_nothing_else() {
+    type Case<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)], &'a str);
+    let cases: [Case; 7] = [
+        (&[], &[XTERM, TRUECOLOR], "sect-dark"),
+        (&[], &[XTERM, TRUECOLOR, LIGHT], "sect-light"),
+        (&[], &[XTERM, TRUECOLOR, ("COLORFGBG", "x;y")], "sect-dark"),
+        (
+            &["--theme", "gruvbox"],
+            &[XTERM, TRUECOLOR, DARK],
+            "gruvbox-dark",
+        ),
+        (
+            &["--theme", "gruvbox"],
+            &[XTERM, TRUECOLOR, LIGHT],
+            "gruvbox-light",
+        ),
+        (&["--theme", "nord"], &[XTERM, TRUECOLOR, LIGHT], "nord"),
+        (
+            &[],
+            &[XTERM, TRUECOLOR, LIGHT, ("SECT_THEME", "solarized")],
+            "solarized-light",
+        ),
+    ];
+    for (args, env, theme) in cases {
+        let output = assert_silent(args, env, false);
+        assert!(output.starts_with(info(theme)), "{args:?} {env:?}");
     }
-    let env = [XTERM, TRUECOLOR, ("SECT_THEME", "gruvbox-light")];
-    let named = pty_run(&[], &env, "pty", "dark", false);
-    assert!(!named.queried());
-    assert!(named.output().starts_with(info("gruvbox-light")));
-    // TERM=dumb: highlighting only with --highlight always, and no query.
-    let env = [("TERM", "dumb"), TRUECOLOR];
-    let dumb = pty_run(&["--highlight", "always"], &env, "pty", "light", false);
-    assert_eq!(dumb.status, Some(0));
-    assert!(!dumb.queried());
-    assert!(dumb.output().starts_with(info("sect-dark")));
-    // Highlighting is off: no query.
-    for args in [
-        &["--highlight", "never"][..],
-        &["--color", "never"],
-        &["-c"],
+}
+
+#[test]
+fn background_job_is_not_stopped_and_writes_only_its_output() {
+    let output = assert_silent(&[], &[XTERM, TRUECOLOR, LIGHT], true);
+    assert!(output.starts_with(info("sect-light")));
+}
+
+#[test]
+fn no_highlighting_on_a_terminal_writes_and_reads_nothing_else() {
+    let env = [XTERM, TRUECOLOR, LIGHT];
+    // The later --highlight wins over the --highlight always of the pipe run.
+    let output = assert_silent(&["--highlight", "never", "--color", "always"], &env, false);
+    assert!(!output.starts_with(info("sect-light")));
+    let output = assert_silent(&["-c"], &env, false);
+    assert_eq!(output, b"2\n");
+}
+
+/// Run with `--highlight always` in a pipe. Return stdout and stderr.
+fn highlighted(env: &[(&str, &str)]) -> (Vec<u8>, String) {
+    let out = sect(&["--highlight", "always", "needle"], env);
+    assert!(out.status.success(), "{env:?} {:?}", out.stderr);
+    (out.stdout, String::from_utf8(out.stderr).unwrap())
+}
+
+#[test]
+fn colorfgbg_selects_light_or_dark() {
+    for (value, theme) in [
+        ("0;15", "sect-light"),
+        ("0;7", "sect-light"),
+        ("0;default;11", "sect-light"),
+        ("15;0", "sect-dark"),
+        ("7;8", "sect-dark"),
+        ("15;default;4", "sect-dark"),
+        // Values that cannot be parsed: dark.
+        ("", "sect-dark"),
+        ("15;default", "sect-dark"),
+        ("15", "sect-dark"),
+        ("0;99", "sect-dark"),
+        ("0;+15", "sect-dark"),
+        ("light", "sect-dark"),
+        ("0;15;", "sect-dark"),
     ] {
-        let off = pty_run(args, &[XTERM, TRUECOLOR], "pty", "light", false);
-        assert_eq!(off.status, Some(0));
-        assert!(!off.queried(), "{args:?}");
+        let (out, err) = highlighted(&[TRUECOLOR, ("COLORFGBG", value)]);
+        assert!(out.starts_with(info(theme)), "{value:?}");
+        assert!(err.is_empty(), "{value:?} {err}");
     }
 }
 
 #[test]
-fn background_job_is_not_stopped() {
-    let job = pty_run(&[], &[XTERM, TRUECOLOR], "pty", "light", true);
-    assert_eq!(job.status, Some(0), "{job:?}");
-    let text = String::from_utf8_lossy(&job.tty).into_owned();
-    assert!(text.contains("rc=0"), "{text:?}");
-    assert!(!job.queried(), "{text:?}");
-    assert!(text.contains("needle"), "{text:?}");
+fn empty_sect_theme_and_wt_session_are_not_set() {
+    let (out, err) = highlighted(&[TRUECOLOR, LIGHT, ("SECT_THEME", "")]);
+    assert!(out.starts_with(info("sect-light")));
+    assert!(err.is_empty(), "{err}");
+    // An empty WT_SESSION does not select 24-bit colors.
+    let ansi16 = Theme::variant("sect-dark", Depth::Ansi16).unwrap();
+    let (out, _) = highlighted(&[("WT_SESSION", "")]);
+    assert!(out.starts_with(ansi16.style(Class::LogInfo)), "{out:?}");
+    let ansi256 = Theme::variant("sect-dark", Depth::Ansi256).unwrap();
+    let env = [("WT_SESSION", ""), ("TERM", "xterm-256color")];
+    let (out, _) = highlighted(&env);
+    assert!(out.starts_with(ansi256.style(Class::LogInfo)), "{out:?}");
+    let (out, _) = highlighted(&[("WT_SESSION", "1")]);
+    assert!(out.starts_with(info("sect-dark")));
 }
 
-impl std::fmt::Debug for PtyRun {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PtyRun")
-            .field("tty", &String::from_utf8_lossy(&self.tty))
-            .field("stdout", &String::from_utf8_lossy(&self.stdout))
-            .field("status", &self.status)
-            .field("elapsed", &self.elapsed)
-            .finish()
+#[cfg(unix)]
+#[test]
+fn non_utf8_sect_theme_gives_one_warning_and_the_default() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sect"))
+        .args(["--highlight", "always", "needle"])
+        .env_remove("NO_COLOR")
+        .env_remove("WT_SESSION")
+        .env("TERM", "xterm")
+        .env("COLORTERM", "truecolor")
+        .env("COLORFGBG", "0;15")
+        .env(
+            "SECT_THEME",
+            std::ffi::OsStr::from_bytes(b"gruvbox\xff\n\x1b[2J"),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"INFO needle\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.starts_with(info("sect-light")));
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(
+        err,
+        "sect: unknown theme 'gruvbox\\xff\\x0a\\x1b[2J' in SECT_THEME: \
+         use --list-themes to see the names\n"
+    );
+}
+
+#[test]
+fn diagnostics_cut_long_values() {
+    let long = "a".repeat(50_000);
+    let cut = format!("'{}...'", "a".repeat(128));
+    for flag in ["--syntax", "--highlight", "--color-depth", "--theme"] {
+        let out = sect(&[flag, &long, "needle"], &[]);
+        assert_eq!(out.status.code(), Some(2), "{flag}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains(&cut), "{flag}: {err:?}");
+        assert!(err.len() < 400, "{flag}: {}", err.len());
     }
+    let (out, err) = highlighted(&[TRUECOLOR, ("SECT_THEME", &long)]);
+    assert!(out.starts_with(info("sect-dark")));
+    assert!(err.contains(&cut), "{err:?}");
+    assert_eq!(err.lines().count(), 1);
+    // A value of exactly 128 bytes stays whole.
+    let exact = "b".repeat(128);
+    let (_, err) = highlighted(&[TRUECOLOR, ("SECT_THEME", &exact)]);
+    assert!(err.contains(&format!("'{exact}'")), "{err:?}");
+    // The cut does not split an escape or a character.
+    let value = format!("{}\x1b{}", "c".repeat(126), "é".repeat(10));
+    let (_, err) = highlighted(&[TRUECOLOR, ("SECT_THEME", &value)]);
+    assert!(
+        err.contains(&format!("'{}...'", "c".repeat(126))),
+        "{err:?}"
+    );
+    let value = format!("{}é", "d".repeat(127));
+    let (_, err) = highlighted(&[TRUECOLOR, ("SECT_THEME", &value)]);
+    assert!(
+        err.contains(&format!("'{}...'", "d".repeat(127))),
+        "{err:?}"
+    );
 }
 
 /// Render a long line with many small spans and hits. The theme adds a
