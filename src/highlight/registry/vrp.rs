@@ -12,7 +12,7 @@
 //! banner (until its delimiter) and a `public-key-code begin` block (until
 //! `public-key-code end`).
 
-use super::{Family, Highlighter, Marker, Span, Syntax, Variant, skip_lines};
+use super::{Candidates, Family, Highlighter, Marker, Span, Syntax, Variant, candidate_line};
 use crate::{
     highlight::{Class, tokens},
     lines::content,
@@ -303,11 +303,23 @@ impl Highlighter for Vrp {
     }
 
     fn skip(&mut self, bytes: &[u8]) {
-        if !self.may_change(bytes) {
-            return;
-        }
-        skip_lines(bytes, |line| {
-            let line = content(line);
+        use memchr::memmem::find;
+        let mut commands = Candidates::new(bytes, [
+            |tail| find(tail, b"ead"),
+            |tail| find(tail, b"y-co"),
+        ]);
+        let mut start = 0;
+        while start < bytes.len() {
+            let tail = &bytes[start..];
+            let candidate = match self.context {
+                Context::Config => commands.seek(start),
+                Context::KeyBlock => find(tail, b"public-key-code").map(|i| start + i),
+                Context::Banner(delimiter) => memchr::memchr(delimiter, tail).map(|i| start + i),
+            };
+            let Some(at) = candidate else { break };
+            let line = candidate_line(bytes, start, at);
+            start = line.end;
+            let line = content(&bytes[line]);
             match self.context {
                 Context::Banner(delimiter) => {
                     if banner_end(line, delimiter).is_some() {
@@ -320,26 +332,16 @@ impl Highlighter for Vrp {
                     }
                 }
                 Context::Config => {
-                    if self.may_change(line) && let Some(at) = command_start(line) {
+                    if let Some(at) = command_start(line) {
                         self.open(line, at);
                     }
                 }
             }
-        });
+        }
     }
 }
 
 impl Vrp {
-    fn may_change(&self, bytes: &[u8]) -> bool {
-        use memchr::memmem::find;
-        match self.context {
-            // These fragments are necessary parts of the two command words.
-            Context::Config => find(bytes, b"ead").is_some() || find(bytes, b"y-co").is_some(),
-            Context::KeyBlock => find(bytes, b"public-key-code").is_some(),
-            Context::Banner(delimiter) => banner_end(bytes, delimiter).is_some(),
-        }
-    }
-
     /// Find a context that the command at `at` opens. Return the start of a
     /// banner text, if there is one. `line` and `skip` use this function.
     fn open(&mut self, line: &[u8], at: usize) -> Option<usize> {

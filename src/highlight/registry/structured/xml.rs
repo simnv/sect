@@ -1,7 +1,7 @@
-use memchr::{memchr, memmem};
+use memchr::{memchr, memchr3, memmem};
 
 use super::{Class, Lexer, Span, space, span};
-use crate::{highlight::registry::skip_lines, lines::content};
+use crate::{highlight::registry::candidate_line, lines::content};
 
 #[derive(Clone, Copy, Default)]
 enum Mode {
@@ -194,16 +194,27 @@ impl Lexer for Xml {
     }
 
     fn skip(&mut self, bytes: &[u8]) {
-        if matches!(self.mode, Mode::Text) && memchr(b'<', bytes).is_none() {
-            return;
-        }
         let mut unused = Vec::new();
-        skip_lines(bytes, |line| {
-            if matches!(self.mode, Mode::Text) && memchr(b'<', line).is_none() {
-                return;
-            }
-            self.scan::<false>(content(line), &mut unused);
-        });
+        let mut start = 0;
+        while start < bytes.len() {
+            let tail = &bytes[start..];
+            let candidate = if let Some(q) = self.quote {
+                memchr(q, tail)
+            } else {
+                match self.mode {
+                    Mode::Text => memchr(b'<', tail),
+                    Mode::Tag { .. } => memchr3(b'>', b'"', b'\'', tail),
+                    Mode::Comment { .. } => memmem::find(tail, b"-->"),
+                    Mode::Cdata => memmem::find(tail, b"]]>"),
+                    Mode::Pi { .. } => memmem::find(tail, b"?>"),
+                    Mode::Doctype => Some(0),
+                }
+            };
+            let Some(i) = candidate else { break };
+            let line = candidate_line(bytes, start, start + i);
+            start = line.end;
+            self.scan::<false>(content(&bytes[line]), &mut unused);
+        }
     }
 }
 

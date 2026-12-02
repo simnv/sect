@@ -148,21 +148,28 @@ fn check_skip_splits(syntax: Syntax, sample: &[u8]) {
         })
         .collect();
     let mut offset = 0;
+    let mut previous = 0;
     for (split, skipped) in lines.iter().enumerate() {
-        let mut test = syntax.highlighter();
-        test.skip(&sample[..offset]);
-        let mut spans = Vec::new();
-        for (relative, (line, expected)) in lines[split..].iter().zip(&full[split..]).enumerate() {
-            spans.clear();
-            test.line(line, &mut spans);
-            assert_eq!(
-                spans,
-                *expected,
-                "{} split {split}, line {}",
-                syntax.name(),
-                split + relative
-            );
+        for boundary in [0, previous] {
+            let mut test = syntax.highlighter();
+            test.skip(&sample[..boundary]);
+            test.skip(&sample[boundary..offset]);
+            let mut spans = Vec::new();
+            for (relative, (line, expected)) in
+                lines[split..].iter().zip(&full[split..]).enumerate()
+            {
+                spans.clear();
+                test.line(line, &mut spans);
+                assert_eq!(
+                    spans,
+                    *expected,
+                    "{} boundary {boundary}, split {split}, line {}",
+                    syntax.name(),
+                    split + relative
+                );
+            }
         }
+        previous = offset;
         offset += skipped.len();
     }
 }
@@ -170,7 +177,7 @@ fn check_skip_splits(syntax: Syntax, sample: &[u8]) {
 #[test]
 fn skip_matches_line_at_every_context_split() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/highlight");
-    let ios = b"r# banner motd ^Copen\r\ninside\nend^C ignored\n  certificate self-signed 42\nABCD\n quit \nkey \"open\nsecret body\nclose\" 'next\nend'\nno banner motd +\ndescription ignored quote \"\ninterface Ethernet1";
+    let ios = b"r# banner motd ^Copen\r\ninside\nend^C ignored\nbanner motd ^C\n^C\n  certificate self-signed 42\nABCD\n quit \nkey \"open\nsecret body\nclose\" 'next\nend'\nno banner motd +\ndescription ignored quote \"\ninterface Ethernet1";
     for syntax in syntax_names() {
         let mut count = 0;
         for entry in root.join(syntax.name()).read_dir().unwrap() {
@@ -183,11 +190,19 @@ fn skip_matches_line_at_every_context_split() {
         assert!(count > 0, "{}", syntax.name());
         match syntax.name() {
             "ios" | "iosxe" | "nxos" | "iosxr" | "eos" => check_skip_splits(syntax, ios),
-            "fortios" => check_skip_splits(syntax, b"set x foo\"literal \"\ninside\nend\"\n"),
+            "vrp" | "comware" => check_skip_splits(syntax, b"# header public-key-code begin\npublic-key-code begin\r\nbody\n public-key-code not-end\n public-key-code end\ninterface GigabitEthernet1/1"),
+            "junos" => check_skip_splits(syntax, b"description \"/* false */\";\n# /* false\n/* open\r\n/* nested */\nclose */ description \"open\nclose\";\nsystem {"),
+            "routeros" => check_skip_splits(syntax, b"add comment=\"false \\\" marker\" # \\\r\nadd address= \\\t\n192.0.2.1/24\nadd comment=\"open\nclose\" disabled=yes\nadd address=192.0.2.2/24"),
+            "fortios" => check_skip_splits(syntax, b"set x foo\"literal \"\ninside\nend\"\n# \"false\nset description 'open\r\nclose'\nset status enable"),
+            "sros" => check_skip_splits(syntax, b"# \"false\nconfigure\n description \"open\nclose\"; description 'open\r\nclose'\nexit all"),
+            "markdown" => check_skip_splits(syntax, b"Alpha | beta\n--- | ---\n\n> - a\n>   b\n\n<!-- comment\r\nordinary -->\n~~~ios\nbanner motd ^C\n banner close ^C\nnot ~~~ close\n~~~\n# Later"),
+            "json" | "jsonl" => check_skip_splits(syntax, b"{\"a\":\"} { [ \\\"\", \"b\":\r\n{\"next\": [0,\n1]}}\n{\"broken\n{\"key\":9}\n{\"last\":1}"),
             "yaml" => check_skip_splits(
                 syntax,
                 b"key: value\naddress:\n  city: a\n  map: |\n    block\nnew: 2",
             ),
+            "toml" => check_skip_splits(syntax, b"# [[not a header]] \"\"\"\n[a]\nvalue = \"\"\"open\r\n\" false\nclose\"\"\"\narray = [\n1, # ] false\n2]\nnext = 'last'"),
+            "xml" => check_skip_splits(syntax, b"<!-- <false\r\n<!-- false -->\n<root title=\"unfinished\nclose\">\n<![CDATA[<fake\n]]><item/>\n</root>"),
             _ => {}
         }
     }

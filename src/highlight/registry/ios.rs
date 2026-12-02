@@ -2,7 +2,7 @@
 
 use memchr::{memchr, memchr2, memmem};
 
-use super::{Family, Highlighter, Marker, Span, Syntax, Variant, skip_lines};
+use super::{Candidates, Family, Highlighter, Marker, Span, Syntax, Variant, candidate_line};
 use crate::{
     highlight::{Class, tokens},
     lines::content,
@@ -149,30 +149,31 @@ impl Highlighter for Ios {
     }
 
     fn skip(&mut self, bytes: &[u8]) {
-        if self.may_change(bytes) {
-            skip_lines(bytes, |line| {
-                if self.may_change(line) {
-                    self.scan(content(line), None);
-                }
-            });
+        let mut commands = Candidates::new(bytes, [
+            |tail| memchr2(b'"', b'\'', tail),
+            |tail| memmem::find(tail, b"banner"),
+            |tail| memmem::find(tail, b"certificate"),
+        ]);
+        let mut start = 0;
+        while start < bytes.len() {
+            #[cfg(test)]
+            PROBES.with(|count| count.set(count.get() + 1));
+            let tail = &bytes[start..];
+            let candidate = match self.context {
+                Context::Command => commands.seek(start),
+                Context::Banner(delimiter) => delimiter.end(tail).map(|i| start + i - delimiter.len),
+                Context::Certificate => memmem::find(tail, b"quit").map(|i| start + i),
+                Context::Quote(quote, _) => memchr(quote, tail).map(|i| start + i),
+            };
+            let Some(at) = candidate else { break };
+            let line = candidate_line(bytes, start, at);
+            start = line.end;
+            self.scan(content(&bytes[line]), None);
         }
     }
 }
 
 impl Ios {
-    fn may_change(&self, bytes: &[u8]) -> bool {
-        match self.context {
-            Context::Command => {
-                memchr2(b'"', b'\'', bytes).is_some()
-                    || memmem::find(bytes, b"banner").is_some()
-                    || memmem::find(bytes, b"certificate").is_some()
-            }
-            Context::Banner(delimiter) => delimiter.end(bytes).is_some(),
-            Context::Certificate => memmem::find(bytes, b"quit").is_some(),
-            Context::Quote(quote, _) => memchr(quote, bytes).is_some(),
-        }
-    }
-
     fn scan(&mut self, line: &[u8], mut spans: Spans<'_>) {
         #[cfg(test)]
         SCANS.with(|count| count.set(count.get() + 1));
@@ -361,6 +362,7 @@ impl Ios {
 #[cfg(test)]
 thread_local! {
     static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -371,6 +373,27 @@ fn skip_does_not_scan_lines_without_context_markers() {
     SCANS.with(|count| count.set(0));
     ios.skip(&lines);
     assert_eq!(SCANS.with(std::cell::Cell::get), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn skip_probes_a_sparse_chunk_without_visiting_its_ordinary_lines() {
+    let mut ios = Syntax::parse("ios").unwrap().highlighter();
+    let ordinary = b"interface GigabitEthernet1/0\n no shutdown\n".repeat(4_096);
+    let bytes = [
+        b"! false banner and certificate markers\r\n".as_slice(),
+        &ordinary,
+        b"banner motd ^C",
+    ]
+    .concat();
+    PROBES.with(|count| count.set(0));
+    SCANS.with(|count| count.set(0));
+    ios.skip(&bytes);
+    assert_eq!(SCANS.with(std::cell::Cell::get), 2);
+    assert!(PROBES.with(std::cell::Cell::get) <= 16);
+    let mut spans = Vec::new();
+    ios.line(b"body^C\n", &mut spans);
+    assert_eq!(spans, [Span::new(0, 6, Class::String)]);
 }
 
 // Use the section words from network_tech's IOS top-level command list.

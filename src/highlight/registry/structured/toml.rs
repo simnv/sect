@@ -1,5 +1,6 @@
 use super::{Class, Lexer, Nesting, Span, quote_end, space, span};
-use crate::{highlight::registry::skip_lines, lines::content};
+use crate::{highlight::registry::{Candidates, candidate_line}, lines::content};
+use memchr::{memchr2, memmem::find};
 
 #[derive(Clone, Copy)]
 enum Frame {
@@ -132,25 +133,27 @@ impl Lexer for Toml {
     }
 
     fn skip(&mut self, bytes: &[u8]) {
-        if self.may_change(bytes) {
-            let mut unused = Vec::new();
-            skip_lines(bytes, |line| {
-                if self.may_change(line) {
-                    self.scan::<false>(content(line), &mut unused);
-                }
-            });
+        let mut openings = Candidates::new(bytes, [
+            |tail| memchr2(b'[', b'{', tail),
+            |tail| find(tail, b"\"\"\""),
+            |tail| find(tail, b"'''"),
+        ]);
+        let mut unused = Vec::new();
+        let mut start = 0;
+        while start < bytes.len() {
+            let candidate = if let Some(q) = self.quote {
+                find(&bytes[start..], &[q; 3]).map(|i| start + i)
+            } else if self.frames.is_empty() {
+                openings.seek(start)
+            } else {
+                // A comma or assignment can change the top frame.
+                Some(start)
+            };
+            let Some(at) = candidate else { break };
+            let line = candidate_line(bytes, start, at);
+            start = line.end;
+            self.scan::<false>(content(&bytes[line]), &mut unused);
         }
-    }
-}
-
-impl Toml {
-    fn may_change(&self, bytes: &[u8]) -> bool {
-        use memchr::{memchr2, memmem::find};
-        self.quote.is_some()
-            || !self.frames.is_empty()
-            || memchr2(b'[', b'{', bytes).is_some()
-            || find(bytes, b"\"\"\"").is_some()
-            || find(bytes, b"'''").is_some()
     }
 }
 

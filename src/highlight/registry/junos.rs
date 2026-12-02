@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use memchr::{memchr, memchr2, memmem};
 
-use super::{Family, Highlighter, Marker, Span, Variant, appliance::balanced_quotes, skip_lines};
+use super::{Candidates, Family, Highlighter, Marker, Span, Variant, appliance::plain_quote_end, candidate_line};
 use crate::{
     highlight::{Class, tokens},
     lines::content,
@@ -40,30 +40,34 @@ impl Highlighter for Junos {
     }
 
     fn skip(&mut self, bytes: &[u8]) {
-        let changes = match self.mode {
-            Mode::Normal => memmem::find(bytes, b"/*").is_some() || !balanced_quotes(bytes, |_| true, false),
-            Mode::Comment(_) => memchr2(b'/', b'*', bytes).is_some(),
-            Mode::Quote(_) => memchr(b'"', bytes).is_some(),
-        };
-        if !changes {
-            return;
-        }
-        skip_lines(bytes, |line| {
-            if !matches!(self.mode, Mode::Normal) || junos_candidate(line) {
-                self.scan(content(line), None);
-            }
-        });
+        let mut comments = Candidates::new(bytes, [|tail| memmem::find(tail, b"/*")]);
+        let mut start = 0;
+        let mut from = 0;
+        while from < bytes.len() {
+            let candidate = match self.mode {
+                Mode::Normal => {
+                    let comment = comments.seek(from);
+                    if let Some(i) = memchr(b'"', &bytes[from..comment.unwrap_or(bytes.len())]) {
+                        let at = from + i;
+                        if let Some(end) = plain_quote_end(bytes, at) {
+                            from = end;
+                            continue;
+                        }
+                        Some(at)
+                    } else {
+                        comment
+                    }
+                }
+                Mode::Comment(_) => memchr2(b'/', b'*', &bytes[from..]).map(|i| from + i),
+                Mode::Quote(_) => memchr(b'"', &bytes[from..]).map(|i| from + i),
+            };
+            let Some(at) = candidate else { break };
+            let line = candidate_line(bytes, start, at);
+            start = line.end;
+            from = start;
+            self.scan(content(&bytes[line]), None);
+         }
     }
-}
-
-fn junos_candidate(line: &[u8]) -> bool {
-    if memmem::find(line, b"/*").is_some() {
-        return true;
-    }
-    let Some(open) = memchr(b'"', line) else { return false };
-    let body = &line[open + 1..];
-    let Some(close) = memchr2(b'"', b'\\', body) else { return true };
-    body[close] == b'\\' || memchr(b'"', &body[close + 1..]).is_some()
 }
 
 impl Junos {

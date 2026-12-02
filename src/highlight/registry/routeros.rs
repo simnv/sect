@@ -1,4 +1,6 @@
-use super::{Family, Highlighter, Marker, Span, Variant, appliance as lex, skip_lines};
+use memchr::{memchr, memchr3};
+
+use super::{Family, Highlighter, Marker, Span, Variant, appliance as lex, candidate_line};
 use crate::{highlight::Class, lines::content};
 
 pub(super) const FAMILY: Family = Family {
@@ -86,21 +88,41 @@ impl Highlighter for RouterOs {
     }
 
     fn skip(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        if self.quote.can_skip(bytes, |_| true) {
-            self.next = Position::Command;
-        } else {
-            skip_lines(bytes, |line| {
-                if self.quote.can_skip_line(line, |_| true) && memchr::memchr(b'\\', line).is_none() {
-                    self.next = Position::Command;
-                } else {
-                    self.scan(line, None);
+        let mut start = 0;
+        let mut from = 0;
+        while from < bytes.len() {
+            let tail = &bytes[from..];
+            let quote = self.quote.delimiter();
+            let Some(i) = quote.map_or_else(|| memchr3(b'"', b'\'', b'\\', tail), |q| memchr(q, tail))
+            else { break };
+            let at = from + i;
+            if quote.is_none() {
+                if bytes[at] == b'\\' {
+                    if !at_line_end(&bytes[at + 1..]) {
+                        from = at + 1;
+                        continue;
+                    }
+                } else if let Some(end) = lex::plain_quote_end(bytes, at) {
+                    from = end;
+                    continue;
                 }
-            });
+            }
+            let line = candidate_line(bytes, start, at);
+            if line.start > start {
+                self.next = Position::Command;
+            }
+            start = line.end;
+            from = start;
+            self.scan(&bytes[line], None);
+        }
+        if start < bytes.len() {
+            self.next = Position::Command;
         }
     }
+}
+
+fn at_line_end(tail: &[u8]) -> bool {
+    tail.iter().find(|&&b| b == b'\n' || !b.is_ascii_whitespace()).is_none_or(|&b| b == b'\n')
 }
 
 impl RouterOs {

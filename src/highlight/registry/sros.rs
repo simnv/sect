@@ -1,4 +1,4 @@
-use super::{Family, Highlighter, Marker, Span, Variant, appliance as lex, skip_lines};
+use super::{Family, Highlighter, Marker, Span, Variant, appliance as lex};
 use crate::{highlight::Class, lines::content};
 
 pub(super) const FAMILY: Family = Family {
@@ -96,13 +96,7 @@ impl Highlighter for SrOs {
     }
 
     fn skip(&mut self, bytes: &[u8]) {
-        if !self.quote.can_skip(bytes, |_| true) {
-            skip_lines(bytes, |line| {
-                if !self.quote.can_skip_line(line, |_| true) {
-                    self.scan(line, None);
-                }
-            });
-        }
+        lex::skip_quotes(bytes, self, |s| s.quote.delimiter(), |_| true, |s, line| s.scan(line, None));
     }
 }
 
