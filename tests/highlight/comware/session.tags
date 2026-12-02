@@ -1,0 +1,19 @@
+[prompt]<H3C>[/][keyword]system-view[/]
+[section]System[/] View: return to User View with Ctrl+Z.
+[prompt][H3C][/][keyword]interface[/] [interface]Ten-GigabitEthernet 1/0/50[/]
+[prompt][H3C-Ten-GigabitEthernet1/0/50][/][negation]undo[/] [state-up]shutdown[/]
+[prompt][H3C-Ten-GigabitEthernet1/0/50][/][keyword]quit[/]
+[prompt][H3C][/][keyword]display[/] interface brief
+[section]Brief[/] information on interfaces in route mode:
+Link: ADM - administratively [state-down]down[/]; Stby - standby
+[section]Interface[/]            Link Protocol Primary IP      Description
+[interface]Loop0[/]                [state-up]UP[/]   [state-up]UP[/](s)    [address]203.0.113.2[/]
+[interface]MGE0/0/0[/]             [state-up]UP[/]   [state-up]UP[/]       [address]198.51.100.20[/]
+[interface]Vlan10[/]               [state-up]UP[/]   [state-up]UP[/]       [address]192.0.2.2[/]
+[section]Interface[/]            Link Speed   Duplex Type PVID Description
+[interface]BAGG1[/]                [state-up]UP[/]   [number]20G[/](a)  F(a)   T    [number]1[/]    Uplink core
+[interface]GE1/0/1[/]              ADM  auto    A      A    [number]10[/]
+[interface]XGE1/0/49[/]            [state-up]UP[/]   [number]10G[/](a)  F(a)   T    [number]1[/]
+[prompt][H3C][/][keyword]display[/] mac-address
+[section]MAC[/] Address      VLAN ID    State            Port/Nickname            Aging
+[mac]0000-5e00-5304[/]   [number]10[/]         Learned          [interface]GE1/0/2[/]                  Y

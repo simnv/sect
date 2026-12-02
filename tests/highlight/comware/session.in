@@ -1,0 +1,19 @@
+<H3C>system-view
+System View: return to User View with Ctrl+Z.
+[H3C]interface Ten-GigabitEthernet 1/0/50
+[H3C-Ten-GigabitEthernet1/0/50]undo shutdown
+[H3C-Ten-GigabitEthernet1/0/50]quit
+[H3C]display interface brief
+Brief information on interfaces in route mode:
+Link: ADM - administratively down; Stby - standby
+Interface            Link Protocol Primary IP      Description
+Loop0                UP   UP(s)    203.0.113.2
+MGE0/0/0             UP   UP       198.51.100.20
+Vlan10               UP   UP       192.0.2.2
+Interface            Link Speed   Duplex Type PVID Description
+BAGG1                UP   20G(a)  F(a)   T    1    Uplink core
+GE1/0/1              ADM  auto    A      A    10
+XGE1/0/49            UP   10G(a)  F(a)   T    1
+[H3C]display mac-address
+MAC Address      VLAN ID    State            Port/Nickname            Aging
+0000-5e00-5304   10         Learned          GE1/0/2                  Y

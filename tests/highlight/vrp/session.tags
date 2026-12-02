@@ -1,0 +1,27 @@
+[prompt]<HUAWEI>[/][keyword]system-view[/]
+[section]Enter[/] system view, return user view with return command.
+[prompt][~HUAWEI][/][keyword]interface[/] [interface]GigabitEthernet 0/0/2[/]
+[prompt][~HUAWEI-GigabitEthernet0/0/2][/][negation]undo[/] [state-up]shutdown[/]
+[prompt][*HUAWEI-GigabitEthernet0/0/2][/][keyword]description[/] [string]Link to "server" 7[/]
+[prompt][*HUAWEI-GigabitEthernet0/0/2][/][keyword]commit[/]
+[prompt][~HUAWEI-GigabitEthernet0/0/2][/][keyword]quit[/]
+[prompt][~HUAWEI][/][keyword]header[/] shell information [string]"[/]
+[string]Example banner text.[/]
+[string]  Line two with # and ! inside.[/]
+[string]"[/]
+[prompt][~HUAWEI][/][keyword]display[/] interface brief
+PHY: Physical
+*[state-down]down[/]: administratively [state-down]down[/]
+[section]Interface[/]                   PHY      Protocol  InUti OutUti   inErrors  outErrors
+[interface]Eth-Trunk1[/]                  [state-up]up[/]       [state-up]up[/]        [number]0.01%[/]  [number]0.02%[/]          [number]0[/]          [number]0[/]
+  [interface]GigabitEthernet0/0/1[/]      *[state-down]down[/]    [state-down]down[/]         [number]0%[/]     [number]0%[/]          [number]0[/]          [number]0[/]
+  [interface]XGigabitEthernet0/0/1[/]     [state-up]up[/]       [state-up]up[/]        [number]0.10%[/]  [number]0.20%[/]          [number]0[/]          [number]0[/]
+[interface]GE0/0/2[/]                     [state-up]up[/]       [state-up]up[/]           [number]0%[/]     [number]0%[/]          [number]0[/]          [number]0[/]
+[interface]LoopBack0[/]                   [state-up]up[/]       [state-up]up[/](s)        [number]0%[/]     [number]0%[/]          [number]0[/]          [number]0[/]
+[interface]Vlanif10[/]                    [state-up]up[/]       [state-up]up[/]           --     --          [number]0[/]          [number]0[/]
+[prompt]<HUAWEI>[/][keyword]display[/] arp
+[section]IP[/] ADDRESS      MAC ADDRESS     EXPIRE(M) TYPE        INTERFACE      VPN-INSTANCE
+[address]192.0.2.20[/]      [mac]0000-5e00-5302[/]  [number]18[/]        D-0         [interface]GE0/0/1[/]
+[prompt]<HUAWEI>[/][keyword]display[/] ipv6 interface brief
+[interface]Vlanif10[/]                          [state-up]up[/]         [state-up]up[/]
+[IPv6 Address] [address]2001:DB8:10::1[/]
