@@ -35,7 +35,7 @@ jsonl
 {"id": 2}
 --- expected
 {"id": 2}
-=== -v -w prints the records with no selection
+=== -v -w prints the records with no selection; a blank line is not a record
 --- args
 -f
 jsonl
@@ -47,10 +47,10 @@ hit
 {"id": 2, "tags": ["b"]}
 
 {"id": 3, "note": "hit"}
+ 
 {"id": 4}
 --- expected
 {"id": 2, "tags": ["b"]}
-
 {"id": 4}
 === -c -w counts records
 --- args
@@ -218,12 +218,13 @@ hit
 --- expected
 --- status
 2
-=== in auto mode a JSON document is not JSON Lines: an error
+=== in auto mode a JSON document on more lines is not JSON Lines: an error
 --- args
 -w
 hit
 --- input
-{"x": "hit"}
+{"x":
+ "hit"}
 --- expected
 --- status
 2
@@ -236,3 +237,99 @@ a hit here
 --- expected
 --- status
 2
+=== -c -v -w does not count blank lines
+--- args
+-f
+jsonl
+-c
+-v
+-w
+hit
+--- input
+{"a":1}
+
+{"hit":2}
+ 
+--- expected
+1
+=== -n -v -w keeps the numbers of the record lines
+--- args
+-f
+jsonl
+-n
+-v
+-w
+hit
+--- input
+{"a":1}
+
+{"hit":2}
+{"b":3}
+--- expected
+1-{"a":1}
+4-{"b":3}
+=== -o json -v -w gives no document for a blank line
+--- args
+-f
+jsonl
+-o
+json
+-v
+-w
+hit
+--- input
+{"a":1}
+
+{"hit":2}
+ 
+--- expected
+{"a":1}
+=== -v without -w keeps blank lines
+--- args
+-f
+jsonl
+-v
+hit
+--- input
+{"a":1}
+
+{"hit":2}
+--- expected
+{"a":1}
+
+{}
+=== in auto mode one value on one line is a stream of one record
+--- args
+-w
+a
+--- input
+{"a":1}
+--- expected
+{"a":1}
+=== in auto mode one value on one line with blank lines around it
+--- args
+-w
+a
+--- input
+
+{"a":1}
+
+--- expected
+{"a":1}
+=== in auto mode -v -w on one record
+--- args
+-v
+-w
+zz
+--- input
+{"a":1}
+--- expected
+{"a":1}
+=== in auto mode an empty input is a stream of no record
+--- args
+-w
+a
+--- input
+--- expected
+--- status
+1

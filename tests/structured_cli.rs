@@ -1009,6 +1009,79 @@ fn whole_json_lines_records() {
 }
 
 #[test]
+fn whole_records_one_line_empty_and_blank_lines() {
+    // Report 13, N3: in auto mode one JSON value on one line is a stream of
+    // one record; an empty input is a stream of no record, with no message.
+    let out = sect(&["-w", "a"], b"{\"a\":1}\n");
+    check(&out, b"{\"a\":1}\n", 0);
+    assert_eq!(stderr(&out), "");
+    let out = sect(&["-w", "a"], b"");
+    check(&out, b"", 1);
+    assert_eq!(stderr(&out), "");
+    let out = sect(&["-w", "a"], b"\n \n");
+    check(&out, b"", 1);
+    assert_eq!(stderr(&out), "");
+    check(
+        &sect(&["-w", "a"], b"{\"a\":1}\n{\"b\":2}\n"),
+        b"{\"a\":1}\n",
+        0,
+    );
+    // The same for a file with no extension (it is sniffed too).
+    let d = Dir::new("whole-sniff");
+    let one = d.file("one", b"{\"a\": \"hit\"}");
+    let empty = d.file("empty", b"");
+    check(&sect(&["-w", "hit", &one], b""), b"{\"a\": \"hit\"}\n", 0);
+    let out = sect(&["-w", "hit", &empty], b"");
+    check(&out, b"", 1);
+    assert_eq!(stderr(&out), "");
+    // A JSON document on more lines is not JSON Lines.
+    let out = sect(&["-w", "a"], b"{\n\"a\": 1}\n");
+    check(&out, b"", 2);
+    assert!(
+        stderr(&out).contains("--whole (-w) is only for JSON Lines input; this input is JSON"),
+        "{}",
+        stderr(&out)
+    );
+    // Report 13, N4: a blank line is not a record, also with -v.
+    let input = b"{\"a\":1}\n\n{\"hit\":2}\n \n";
+    check(
+        &sect(&["-f", "jsonl", "-c", "-v", "-w", "hit"], input),
+        b"1\n",
+        0,
+    );
+    check(
+        &sect(&["-f", "jsonl", "-v", "-w", "hit"], input),
+        b"{\"a\":1}\n",
+        0,
+    );
+    check(
+        &sect(&["-f", "jsonl", "-v", "-w", "-o", "json", "hit"], input),
+        b"{\"a\":1}\n",
+        0,
+    );
+    // Without -w the blank lines stay (and the record with the selection
+    // stays as `{}`).
+    check(&sect(&["-f", "jsonl", "-c", "-v", "hit"], input), b"4\n", 0);
+    // The prefilter path gives the same result with blank lines.
+    let mut input = Vec::new();
+    for i in 0..20_000 {
+        input.extend_from_slice(format!("{{\"id\": {i}, \"tag\": \"t{}\"}}\n", i % 7).as_bytes());
+        if i % 5 == 0 {
+            input.extend_from_slice(b"\n \t\r\n");
+        }
+    }
+    for args in [
+        &["-f", "jsonl", "-w", "-v", "-e", "t3"][..],
+        &["-f", "jsonl", "-w", "-c", "-v", "-e", "t3"],
+        &["-f", "jsonl", "-w", "-n", "-v", "-e", "t3"],
+    ] {
+        same_as_no_prefilter(args, &input);
+    }
+    let out = sect(&["-f", "jsonl", "-w", "-c", "-v", "t3"], &input);
+    check(&out, format!("{}\n", 20_000 - 20_000 / 7).as_bytes(), 0);
+}
+
+#[test]
 fn whole_records_with_line_buffered_do_not_wait() {
     use std::io::{BufRead, BufReader};
     use std::time::Duration;
