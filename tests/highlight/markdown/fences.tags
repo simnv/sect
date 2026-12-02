@@ -14,13 +14,13 @@ A JSON fence:
 An IOS fence:
 
 [punctuation]~~~[/][tag]ios[/] title="router.cfg"
-!
-hostname Router
-interface GigabitEthernet0/1
- description *uplink* to `core`
- ip address 198.51.100.1 255.255.255.0
- no shutdown
-!
+[comment]![/]
+[keyword]hostname[/] Router
+[section]interface[/] [interface]GigabitEthernet0/1[/]
+ [keyword]description[/] [string]*uplink* to `core`[/]
+ [keyword]ip[/] address [address]198.51.100.1[/] [address]255.255.255.0[/]
+ [negation]no[/] [state-up]shutdown[/]
+[comment]![/]
 [punctuation]~~~[/]
 
 An unknown language:
