@@ -169,6 +169,7 @@ A format that is not implemented yet in the current milestone is processed as `t
   - A member inside a line is printed with the line ending of its source line (CR LF in a CRLF file); at the end of input without a line ending, LF.
   - A document or record that holds only white space is not an error and selects nothing, in all formats, with and without `--strict`.
   - `-l` stops reading an input at its first selection; without `--strict`, errors after that point are not reported.
+- `-w`, `--whole` (user decision, 2026-12-02): for JSON Lines input, print the complete record (the source line) that holds a selection, one time for each record, in place of the members. `-v -w` prints the records with no selection. `-c -w` counts records. With `-o`, the complete record is converted. Hits are still colored and `-k`/`-V` still restrict the match. For other formats and for text, `-w` is a usage error with a clear message. A YAML stream is not in scope.
 - Rulings after the final review (`reports/11-final-review-astra.md`):
   - `-l` and reading: a JSON, YAML, TOML or XML input is one engine run, and it is read to its end before the file name is printed. Only JSON Lines and text stop at the first selection. This is an accepted limit.
   - `-l` with line filters: a file qualifies only when a line stays after `--include` and `--exclude`. If no line stays, a syntax error of the input is reported and the exit code is 2.
