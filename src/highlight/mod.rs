@@ -27,9 +27,9 @@ mod tokens;
 use std::ops::Range;
 
 pub use registry::{Syntax, detect, list_syntaxes};
-pub(crate) use render::write_style;
 pub use render::{write_escapes, write_tags};
-pub(crate) use state::{Converted, State};
+pub(crate) use render::{write_line, write_style};
+pub(crate) use state::State;
 pub(crate) use terminal::theme_for_run;
 pub use theme::{Depth, Theme, is_theme, list_themes};
 
@@ -48,9 +48,12 @@ impl Choice {
             "auto" => Ok(Self::Auto),
             "always" => Ok(Self::Always),
             "never" => Ok(Self::Never),
-            _ => Err(format!(
-                "invalid highlight mode '{value}': use auto, always or never"
-            )),
+            _ => {
+                let value = crate::escape_diagnostic_value(value);
+                Err(format!(
+                    "invalid highlight mode '{value}': use auto, always or never"
+                ))
+            }
         }
     }
 
@@ -118,6 +121,11 @@ pub trait Highlighter {
     /// Advance over complete source lines that are not printed.
     /// The last line can have no LF at the end of the input.
     fn skip(&mut self, bytes: &[u8]);
+}
+
+pub(super) fn scan_line(scanner: &mut dyn Highlighter, line: &[u8], spans: &mut Vec<Span>) {
+    scanner.line(line, spans);
+    render::check_spans(line, spans);
 }
 
 #[cfg(test)]

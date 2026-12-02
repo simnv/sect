@@ -68,11 +68,12 @@ pub(crate) fn select(
     query: &mut dyn FnMut() -> Option<Background>,
 ) -> Selection {
     let mut warning = None;
-    let from_env = env("SECT_THEME");
+    let from_env = flag.is_none().then(|| env("SECT_THEME")).flatten();
     let name = flag.or(from_env.as_deref().filter(|name| !name.is_empty()));
     let (dark, light) = match name.map(|name| (name, theme::resolve(name))) {
         Some((_, Some(pair))) => pair,
         Some((name, None)) => {
+            let name = crate::escape_diagnostic_value(name);
             warning = Some(format!(
                 "unknown theme '{name}' in SECT_THEME: use --list-themes to see the names"
             ));
@@ -298,4 +299,13 @@ mod tests {
         let (s, _) = run(None, false, &[("SECT_THEME", "")], None);
         assert!(s.warning.is_none());
     }
+}
+#[test]
+fn explicit_theme_does_not_read_sect_theme() {
+    let env = |name: &str| {
+        assert_ne!(name, "SECT_THEME");
+        None
+    };
+    let selected = select(Some("nord"), Some(24), false, &env, &mut || None);
+    assert!(selected.warning.is_none());
 }

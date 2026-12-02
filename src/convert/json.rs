@@ -1,6 +1,8 @@
 //! A token replay over the document validated by the JSON engine.
 
-use super::{Error, Keep, MAX_DEPTH, Number, Result, TOO_DEEP, Value};
+use super::{Error, Keep, Key, MAX_DEPTH, Number, Result, TOO_DEEP, Value};
+use super::{output::Writer, serialize::write_control_escaped};
+use crate::highlight::Class;
 use crate::json::conversion_string;
 
 pub(super) fn prune<'a>(doc: &'a [u8], keep: Keep<'_>) -> Result<Option<Value<'a>>> {
@@ -26,6 +28,7 @@ struct Reader<'a, 's> {
 impl<'a> Reader<'a, '_> {
     fn member(&mut self, start: usize, depth: usize) -> Result<Option<Value<'a>>> {
         let token = self.space();
+        let scalar_start = self.pos;
         let keep = self.keep.at(start);
         if !keep {
             let next = self.keep.next(start);
@@ -79,7 +82,7 @@ impl<'a> Reader<'a, '_> {
                 return Ok(None);
             }
         };
-        Ok(keep.then_some(value))
+        Ok(keep.then(|| value.marked(self.keep.hit(scalar_start))))
     }
 
     fn object(&mut self, depth: usize, keep: bool) -> Result<Option<Value<'a>>> {
@@ -96,7 +99,7 @@ impl<'a> Reader<'a, '_> {
             if let Some(value) = self.member(start, depth + 1)? {
                 let (_, key) =
                     conversion_string(self.doc, start, true).ok_or("invalid JSON key")?;
-                fields.push((key.into_owned(), value));
+                fields.push((Key::new(key.into_owned(), self.keep.hit(start)), value));
             }
             if self.space() != Some(b',') {
                 break;
@@ -227,7 +230,7 @@ pub(super) fn complete(doc: &[u8]) -> std::result::Result<&[u8], Error> {
 pub(super) fn write_complete(
     source: &[u8],
     pretty: bool,
-    out: &mut dyn std::io::Write,
+    out: &mut Writer<'_>,
 ) -> std::io::Result<()> {
     use serde_json::ser::{CompactFormatter, PrettyFormatter};
     if pretty {
@@ -263,7 +266,7 @@ impl<'a> Iterator for Tokens<'a> {
 
 fn write_tokens(
     source: &[u8],
-    out: &mut dyn std::io::Write,
+    out: &mut Writer<'_>,
     mut fmt: impl serde_json::ser::Formatter,
 ) -> std::io::Result<()> {
     struct Frame {
@@ -279,26 +282,26 @@ fn write_tokens(
         }
         if matches!(token, b"]" | b"}") {
             if stack.pop().expect("validated closing delimiter").array {
-                fmt.end_array(out)?;
+                fmt.end_array(&mut out.layout())?;
             } else {
-                fmt.end_object(out)?;
+                fmt.end_object(&mut out.layout())?;
             }
         } else {
             if let Some(frame) = stack.last() {
                 if frame.array {
-                    fmt.begin_array_value(out, frame.first)?;
+                    fmt.begin_array_value(&mut out.layout(), frame.first)?;
                 } else if frame.key {
-                    fmt.begin_object_key(out, frame.first)?;
+                    fmt.begin_object_key(&mut out.layout(), frame.first)?;
                 } else {
-                    fmt.begin_object_value(out)?;
+                    fmt.begin_object_value(&mut out.layout())?;
                 }
             }
             if matches!(token, b"[" | b"{") {
                 let array = token == b"[";
                 if array {
-                    fmt.begin_array(out)?;
+                    fmt.begin_array(&mut out.layout())?;
                 } else {
-                    fmt.begin_object(out)?;
+                    fmt.begin_object(&mut out.layout())?;
                 }
                 stack.push(Frame {
                     array,
@@ -307,21 +310,28 @@ fn write_tokens(
                 });
                 continue;
             }
-            out.write_all(token)?;
+            let class = match token[0] {
+                b'"' if stack.last().is_some_and(|frame| frame.key) => Class::Key,
+                b'"' => Class::String,
+                b't' | b'f' | b'n' => Class::Literal,
+                _ => Class::Number,
+            };
+            out.select(Some(class), false)?;
+            write_control_escaped(out, |out| out.write_all(token))?;
         }
         if let Some(frame) = stack.last_mut() {
             if frame.array {
-                fmt.end_array_value(out)?;
+                fmt.end_array_value(&mut out.layout())?;
                 frame.first = false;
             } else if frame.key {
-                fmt.end_object_key(out)?;
+                fmt.end_object_key(&mut out.layout())?;
                 frame.key = false;
             } else {
-                fmt.end_object_value(out)?;
+                fmt.end_object_value(&mut out.layout())?;
                 frame.key = true;
                 frame.first = false;
             }
         }
     }
-    out.write_all(b"\n")
+    out.plain(b"\n")
 }

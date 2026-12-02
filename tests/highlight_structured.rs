@@ -357,8 +357,13 @@ fn conversion_uses_output_syntax_even_with_explicit_input_syntax() {
         let styled = cli(&[THEMED, &args].concat(), json);
         let tags = tokens(format, expected);
         let mut rendered = Vec::new();
-        highlight::write_escapes(&mut rendered, expected, &tags, &[], &Theme::DARK).unwrap();
-        assert!(tags.iter().any(|s| s.class == Class::Key));
+        let hit = tags
+            .iter()
+            .find(|s| s.class == Class::Key)
+            .unwrap()
+            .range
+            .clone();
+        highlight::write_escapes(&mut rendered, expected, &tags, &[hit], &Theme::DARK).unwrap();
         assert!(tags.iter().any(|s| s.class == Class::String));
         assert_eq!(styled, rendered, "{format}");
     }

@@ -13,19 +13,21 @@ When the output goes to a terminal, `sect` colors the printed text by its syntax
 - `--highlight always`: highlighting is on also in a pipe (for example `| less -R`). It turns color on as `--color always` does, also when `NO_COLOR` is set.
 - `--highlight never`: the 0.1 style (hits and file headers only).
 - `--color never` always wins: no escape sequence at all.
+- Output encodings that cannot carry ASCII escape sequences as plain bytes disable all color. These include UTF-16, UTF-32, and stateful encodings such as ISO-2022-JP. With an ASCII-compatible encoding, the program writes the escape sequences without conversion.
 - In a pipe, `--color always` without `--highlight always` colors only the hits and the file headers, as in 0.1.
 - `-c` and `-l` output is never highlighted (only file names and counts are printed).
 - When highlighting is off, the program does not enter the highlighting code, and the speed gates of 0.1 do not change.
 
 ## 3. Byte rules
 
-- Highlighting adds escape sequences only. If you remove all escape sequences from highlighted output, the result is byte for byte the output of `--color never`. This is a property test for each syntax.
+- Highlighting adds escape sequences only. Remove only the style sequences that the program added. The remaining bytes are the same as the output of `--color never`. This is a property test for each syntax.
 - Each line ends with a reset before its line ending (LF or CRLF). The next line opens its styles again. So `head`, `less -R` and a cut line never leak a style.
 - Control characters in the content stay byte-exact (spec 9.1 of the product spec). A highlighter never reads an escape in the input as its own.
 
 ## 4. Hits
 
 - The theme has a hit style that no syntax class uses (for example bold with a strong background). On the bytes of a hit, the hit style replaces the syntax style.
+- A hit on part of a character colors the full character. The byte match and the selection do not change.
 - File headers and line numbers (`-n`) have their own theme styles.
 
 ## 5. Syntaxes
@@ -108,6 +110,8 @@ Keyword lists may come from grammars with a permissive licence: mburknoe/CiscoSy
 
 Highlight the source; never render. Headings, emphasis, strong, code spans, fenced and indented code, links, list and quote markers, tables, rules, HTML comments. A fenced block with a language that `sect` knows (fence names map to section 5.1 names and aliases, plus `sh`-style names map to `text`) uses that highlighter. Other languages get the `code` class.
 
+The scanner never reads ahead, so that output streams line by line. A setext heading colors only its underline; the text line before it keeps the paragraph colors.
+
 ### 7.3 Plain text
 
 Color tokens: IPv4, IPv6, prefixes, MACs, numbers with units, dates and times, URLs, quoted strings, log levels (`ERROR`, `WARN`, `WARNING`, `INFO`, `DEBUG`, `TRACE`, `FATAL`, `CRIT`, …), Cisco `%FAC-SEV-MNEM`, the key of `key=value`, up/down words.
@@ -118,7 +122,7 @@ JSON, JSON Lines, YAML, TOML and XML: keys, strings, numbers, literals, comments
 
 ### 7.5 Converted output
 
-`-o json|yaml|toml` output is highlighted in its output format when highlighting is on.
+`-o json|yaml|toml` output is highlighted in its output format when highlighting is on. The serializer applies the hit style to the output tokens that came from matched keys or values.
 
 ## 8. Context
 

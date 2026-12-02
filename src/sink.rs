@@ -9,6 +9,7 @@ use std::io::{self, Write};
 use std::ops::Range;
 use std::path::Path;
 
+use crate::color::{self, RESET, StyleWrite, Styled, WriteStyle};
 use crate::highlight::{self, Span, State, Syntax, Theme};
 use crate::lines::{content, count_lf, count_lines, is_blank, line_end};
 use crate::matcher::Matcher;
@@ -71,6 +72,7 @@ pub struct Sink<W: Write> {
 /// borrowed at the same time.
 struct Output<W: Write> {
     w: W,
+    escape: Option<WriteStyle<W>>,
     /// Flush after each write of output lines.
     line_buffered: bool,
     headers: bool,
@@ -115,6 +117,7 @@ impl<W: Write> Sink<W> {
             syntax: syntax.map(|explicit| Box::new(State::new(explicit))),
             out: Output {
                 w,
+                escape: None,
                 line_buffered: opts.line_buffered,
                 headers: opts.headers && count.is_none() && !opts.files_with_matches,
                 count_labels: opts.count_labels,
@@ -420,17 +423,11 @@ impl<W: Write> Sink<W> {
             if self.keeps(content(line)) {
                 let state = self.syntax.as_mut().expect("highlighting is on");
                 state.scan(line);
-                collect_hits(
-                    line,
-                    self.highlight.as_ref(),
-                    self.highlight_skip_blank,
-                    &mut state.hits,
-                );
                 self.out.themed_line(
                     line,
                     numbers.then_some((number, matched)),
                     &state.spans,
-                    &state.hits,
+                    match_hits(line, self.highlight.as_ref(), self.highlight_skip_blank),
                 )?;
             } else {
                 self.highlight_skip(line);
@@ -468,24 +465,16 @@ impl<W: Write> Sink<W> {
     ) -> io::Result<()> {
         let mut line = std::mem::take(&mut self.joined);
         join_parts(&mut line, parts);
-        let state = self.syntax.as_mut().expect("highlighting is on");
-        let hits = match hits {
-            Some(hits) => hits,
-            None => {
-                collect_hits(
-                    &line,
-                    self.highlight.as_ref(),
-                    self.highlight_skip_blank,
-                    &mut state.hits,
-                );
-                &state.hits
-            }
-        };
         let result = self.out.themed_line(
             &line,
             self.numbers.then_some((number, matched)),
             spans,
-            hits,
+            line_hits(
+                &line,
+                hits,
+                self.highlight.as_ref(),
+                self.highlight_skip_blank,
+            ),
         );
         self.joined = line;
         result
@@ -540,23 +529,16 @@ impl<W: Write> Sink<W> {
         }
         let state = self.syntax.as_mut().expect("highlighting is on");
         state.scan(line);
-        let hits = match hits {
-            Some(hits) => hits,
-            None => {
-                collect_hits(
-                    line,
-                    self.highlight.as_ref(),
-                    self.highlight_skip_blank,
-                    &mut state.hits,
-                );
-                &state.hits
-            }
-        };
         self.out.themed_line(
             line,
             self.numbers.then_some((number, matched)),
             &state.spans,
-            hits,
+            line_hits(
+                line,
+                hits,
+                self.highlight.as_ref(),
+                self.highlight_skip_blank,
+            ),
         )
     }
 
@@ -664,6 +646,26 @@ impl<W: Write> Sink<W> {
         &mut self.out.w
     }
 
+    pub(crate) fn styled_writer(&mut self) -> Styled<'_, W> {
+        self.out.styled_writer()
+    }
+
+    pub(crate) fn with_style_writer(mut self, escape: WriteStyle<W>) -> Self {
+        self.out.escape = Some(escape);
+        self
+    }
+
+    pub(crate) fn disable_color(&mut self) {
+        self.out.color = false;
+        self.out.themed = false;
+        self.syntax = None;
+        self.highlight = None;
+    }
+
+    pub(crate) fn set_theme(&mut self, theme: &'static Theme) {
+        self.out.theme = theme;
+    }
+
     /// The styles of syntax colors.
     pub(crate) fn theme(&self) -> &'static Theme {
         self.out.theme
@@ -671,6 +673,13 @@ impl<W: Write> Sink<W> {
 }
 
 impl<W: Write> Output<W> {
+    fn styled_writer(&mut self) -> Styled<'_, W> {
+        Styled {
+            inner: &mut self.w,
+            escape: self.escape,
+        }
+    }
+
     /// Before the first output of a file: separator and header.
     #[inline]
     fn begin(&mut self) -> io::Result<()> {
@@ -683,17 +692,24 @@ impl<W: Write> Output<W> {
             }
             if self.headers {
                 if self.wrote_any {
+                    if self.themed {
+                        self.styled_writer().style(RESET)?;
+                    }
                     self.w.write_all(b"\n")?;
                 }
+                let mut writer = Styled {
+                    inner: &mut self.w,
+                    escape: self.escape,
+                };
                 if self.themed {
                     highlight::write_style(
-                        &mut self.w,
+                        &mut writer,
                         self.theme.file_header(),
                         &[b"==> ", &self.label, b" <=="],
                     )?;
                     self.w.write_all(b"\n")?;
                 } else {
-                    crate::color::write_header(&mut self.w, &self.label, self.color)?;
+                    color::write_styled_header(&mut writer, &self.label, self.color)?;
                 }
             }
             self.wrote_any = true;
@@ -742,20 +758,18 @@ impl<W: Write> Output<W> {
         line: &[u8],
         number: Option<(u64, bool)>,
         spans: &[Span],
-        hits: &[Range<usize>],
+        hits: impl Iterator<Item = Range<usize>>,
     ) -> io::Result<()> {
         self.begin()?;
+        let theme = self.theme;
+        let mut writer = self.styled_writer();
         if let Some((n, matched)) = number {
             let mut buf = [0u8; 21];
             let digits = number_digits(&mut buf[..20], n);
             buf[20] = if matched { b':' } else { b'-' };
-            highlight::write_style(
-                &mut self.w,
-                self.theme.line_number(),
-                &[&buf[20 - digits..]],
-            )?;
+            highlight::write_style(&mut writer, theme.line_number(), &[&buf[20 - digits..]])?;
         }
-        highlight::write_escapes(&mut self.w, line, spans, hits, self.theme)?;
+        highlight::write_line(&mut writer, line, spans, hits, theme, true)?;
         self.ends_lf = line.last() == Some(&b'\n');
         self.n += 1;
         if self.line_buffered {
@@ -777,7 +791,7 @@ impl<W: Write> Output<W> {
             buf[20] = if matched { b':' } else { b'-' };
             self.w.write_all(&buf[20 - digits..])?;
         }
-        crate::color::write_spans_parts(&mut self.w, parts, hits)?;
+        color::write_styled_parts(&mut self.styled_writer(), parts, hits)?;
         let last = parts.iter().rev().find(|p| !p.is_empty());
         self.ends_lf = last.is_some_and(|p| p.last() == Some(&b'\n'));
         self.n += 1;
@@ -803,7 +817,9 @@ impl<W: Write> Output<W> {
             self.w.write_all(&buf[20 - digits..])?;
         }
         match highlight {
-            Some(m) => crate::color::write_highlighted_line(&mut self.w, line, m, skip_blank)?,
+            Some(m) => {
+                color::write_styled_line(&mut self.styled_writer(), line, m, skip_blank, true)?;
+            }
             None => self.w.write_all(line)?,
         }
         self.ends_lf = line.last() == Some(&b'\n');
@@ -822,23 +838,30 @@ fn join_parts(line: &mut Vec<u8>, parts: &[&[u8]]) {
     }
 }
 
-fn collect_hits(
-    line: &[u8],
-    pattern: Option<&Matcher>,
+fn match_hits<'a>(
+    line: &'a [u8],
+    pattern: Option<&'a Matcher>,
     skip_blank: bool,
-    hits: &mut Vec<Range<usize>>,
-) {
-    hits.clear();
+) -> impl Iterator<Item = Range<usize>> + 'a {
     let line = content(line);
-    if let Some(pattern) = pattern
-        && !(skip_blank && is_blank(line))
-    {
-        hits.extend(
-            pattern
-                .find_iter(line)
-                .filter_map(|(start, end)| (start < end).then_some(start..end)),
-        );
-    }
+    pattern
+        .filter(move |_| !(skip_blank && is_blank(line)))
+        .into_iter()
+        .flat_map(move |pattern| pattern.find_iter(line))
+        .map(|(start, end)| start..end)
+}
+
+fn line_hits<'a>(
+    line: &'a [u8],
+    hits: Option<&'a [Range<usize>]>,
+    pattern: Option<&'a Matcher>,
+    skip_blank: bool,
+) -> impl Iterator<Item = Range<usize>> + 'a {
+    hits.unwrap_or_default().iter().cloned().chain(match_hits(
+        line,
+        pattern.filter(|_| hits.is_none()),
+        skip_blank,
+    ))
 }
 
 /// The content (without the line ending) of the line that is the

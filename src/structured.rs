@@ -164,7 +164,7 @@ impl<'c> Structured<'c> {
         source: R,
         prefix: &'p mut Vec<u8>,
         sink: &mut Sink<W>,
-        select_output: &impl Fn(&mut W, InputEncoding),
+        select_output: &impl Fn(&mut Sink<W>, InputEncoding),
     ) -> Route<'p, R> {
         let mut source = Fused {
             inner: source,
@@ -329,7 +329,7 @@ impl<'c> Structured<'c> {
         doc: &mut Vec<u8>,
         source: &mut Fused<R>,
         sink: &mut Sink<W>,
-        select_output: &impl Fn(&mut W, InputEncoding),
+        select_output: &impl Fn(&mut Sink<W>, InputEncoding),
         origin: Origin,
     ) -> Option<Result<(), text::Error>> {
         if let Err(e) = source.read_to_end(doc) {
@@ -390,7 +390,7 @@ impl<'c> Structured<'c> {
         let result = if origin == Origin::Sniff && selection.error.is_some() && !converting {
             None
         } else {
-            select_output(sink.writer_mut(), info);
+            select_output(sink, info);
             if converting {
                 self.select_conversion_encoding(info);
             }
@@ -568,11 +568,23 @@ impl<'c> Structured<'c> {
                 None
             };
             let (one, many, multiple) = if kind == Kind::Yaml {
-                let stream = crate::convert::yaml_documents(doc, &selection, invert);
+                let stream = crate::convert::yaml_documents(
+                    doc,
+                    &selection,
+                    invert,
+                    sink.syntax_highlighting(),
+                );
                 let multiple = stream.multiple;
                 (None, Some(stream), multiple)
             } else {
-                let one = crate::convert::document(kind, doc, &selection, invert, format);
+                let one = crate::convert::document(
+                    kind,
+                    doc,
+                    &selection,
+                    invert,
+                    format,
+                    sink.syntax_highlighting(),
+                );
                 (one.transpose(), None, kind == Kind::Jsonl)
             };
             let options = crate::convert::Output {
@@ -612,7 +624,7 @@ impl<'c> Structured<'c> {
                             if sink.syntax_highlighting() {
                                 let style = sink.theme().file_header();
                                 highlight::write_style(
-                                    sink.writer_mut(),
+                                    &mut sink.styled_writer(),
                                     style,
                                     &[b"# ==> ", name.as_bytes(), b" <=="],
                                 )?;
@@ -626,20 +638,7 @@ impl<'c> Structured<'c> {
                         }
                         if sink.syntax_highlighting() {
                             let theme = sink.theme();
-                            let mut writer = highlight::Converted::new(
-                                sink.writer_mut(),
-                                ColorSyntax::for_output(format),
-                                theme,
-                                options.line_buffered,
-                            );
-                            document.write(
-                                &mut writer,
-                                crate::convert::Output {
-                                    line_buffered: false,
-                                    ..options
-                                },
-                            )?;
-                            writer.finish()?;
+                            document.write_themed(&mut sink.styled_writer(), theme, options)?;
                         } else {
                             document.write(sink.writer_mut(), options)?;
                         }
@@ -727,10 +726,10 @@ impl<'c> Structured<'c> {
         prefix: &[u8],
         source: Fused<R>,
         sink: &mut Sink<W>,
-        select_output: &impl Fn(&mut W, InputEncoding),
+        select_output: &impl Fn(&mut Sink<W>, InputEncoding),
     ) -> Result<(), text::Error> {
         let info = InputEncoding::of(self.cfg.encoding, prefix);
-        select_output(sink.writer_mut(), info);
+        select_output(sink, info);
         if self.converting() {
             self.select_conversion_encoding(info);
         } else if sink.syntax_highlighting() {
@@ -980,7 +979,6 @@ impl<'c> Structured<'c> {
                 if keep {
                     selection.members.push(0..doc.len());
                 }
-                selection.hits.clear();
                 invert = false;
             }
             self.output_converted(Kind::Jsonl, doc, &selection, label, line, invert, sink)?;

@@ -288,6 +288,7 @@ where
             Long("syntax") => {
                 let name = text(parser.value())?;
                 cfg.syntax = Some(Syntax::parse(&name).ok_or_else(|| {
+                    let name = crate::escape_diagnostic_value(&name);
                     format!("unknown syntax '{name}': use --list-syntaxes to see the names")
                 })?);
             }
@@ -298,6 +299,7 @@ where
             Long("theme") => {
                 let name = text(parser.value())?;
                 if !highlight::is_theme(&name) {
+                    let name = crate::escape_diagnostic_value(&name);
                     return Err(format!(
                         "unknown theme '{name}': use --list-themes to see the names"
                     ));
@@ -314,7 +316,10 @@ where
                     "24" => 24,
                     "256" => 256,
                     "16" => 16,
-                    _ => return Err(format!("invalid color depth '{value}': use 24, 256 or 16")),
+                    _ => {
+                        let value = crate::escape_diagnostic_value(&value);
+                        return Err(format!("invalid color depth '{value}': use 24, 256 or 16"));
+                    }
                 });
             }
             Long("encoding") => {

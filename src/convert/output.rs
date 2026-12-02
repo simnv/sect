@@ -7,9 +7,26 @@ use std::io::{self, Write};
 use encoding_rs::{DecoderResult, EncoderResult, Encoding, UTF_8};
 
 use super::{Output, OutputFormat};
+use crate::color::{RESET, StyleWrite};
+use crate::highlight::{Class, Theme};
+
+pub(super) enum Target<'a> {
+    Plain(&'a mut dyn Write),
+    Themed(&'a mut dyn StyleWrite, &'static Theme),
+}
+
+impl Target<'_> {
+    fn writer(&mut self) -> &mut dyn Write {
+        match self {
+            Self::Plain(out) => *out,
+            Self::Themed(out, _) => *out,
+        }
+    }
+}
 
 pub(super) struct Writer<'a> {
-    inner: &'a mut dyn Write,
+    inner: Target<'a>,
+    active: Option<&'static [u8]>,
     encoding: Option<&'static Encoding>,
     json: bool,
     line_buffered: bool,
@@ -18,12 +35,13 @@ pub(super) struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
-    pub(super) fn new(inner: &'a mut dyn Write, options: &Output) -> Self {
+    pub(super) fn new(inner: Target<'a>, options: &Output) -> Self {
         let encoding = options
             .encoding
             .filter(|&encoding| encoding != UTF_8 && !crate::encoding::is_utf16(encoding));
         Self {
             inner,
+            active: None,
             encoding,
             json: options.format == OutputFormat::Json,
             line_buffered: options.line_buffered,
@@ -32,16 +50,70 @@ impl<'a> Writer<'a> {
         }
     }
 
+    pub(super) fn themed(&self) -> bool {
+        matches!(self.inner, Target::Themed(..))
+    }
+
+    pub(super) fn select(&mut self, class: Option<Class>, hit: bool) -> io::Result<()> {
+        if let Target::Themed(out, theme) = &mut self.inner {
+            let style = if hit {
+                Some(theme.hit())
+            } else {
+                class.map(|class| theme.style(class))
+            };
+            if style != self.active {
+                if self.active.is_some() {
+                    out.style(RESET)?;
+                }
+                if let Some(style) = style {
+                    out.style(style)?;
+                }
+                self.active = style;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn plain(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if !bytes.starts_with(b"\n") && !bytes.is_empty() {
+            self.select(None, false)?;
+        }
+        self.write_all(bytes)
+    }
+
+    pub(super) fn punctuation(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.select(Some(Class::Punctuation), false)?;
+        self.write_all(bytes)
+    }
+
+    /// Write punctuation and whitespace from a JSON formatter.
+    pub(super) fn layout(&mut self) -> Layout<'_, 'a> {
+        self.layout_hit(false)
+    }
+
+    pub(super) fn layout_hit(&mut self, hit: bool) -> Layout<'_, 'a> {
+        Layout(self, hit)
+    }
+
     fn emit(&mut self, data: &[u8]) -> io::Result<()> {
-        if self.line_buffered {
+        if self.line_buffered || self.themed() {
             for line in data.split_inclusive(|&byte| byte == b'\n') {
-                self.inner.write_all(line)?;
-                if line.ends_with(b"\n") {
-                    self.inner.flush()?;
+                if let Some(content) = line.strip_suffix(b"\n") {
+                    self.inner.writer().write_all(content)?;
+                    if let Target::Themed(out, _) = &mut self.inner {
+                        out.style(RESET)?;
+                        self.active = None;
+                    }
+                    self.inner.writer().write_all(b"\n")?;
+                    if self.line_buffered {
+                        self.inner.writer().flush()?;
+                    }
+                } else {
+                    self.inner.writer().write_all(line)?;
                 }
             }
         } else {
-            self.inner.write_all(data)?;
+            self.inner.writer().write_all(data)?;
         }
         Ok(())
     }
@@ -54,13 +126,13 @@ impl<'a> Writer<'a> {
                 self.emit(&data.as_bytes()[start..index])?;
                 let cp = ch as u32;
                 if cp <= 0xffff {
-                    write!(self.inner, "\\u{cp:04x}")?;
+                    write!(self.inner.writer(), "\\u{cp:04x}")?;
                 } else if !self.json {
-                    write!(self.inner, "\\U{cp:08x}")?;
+                    write!(self.inner.writer(), "\\U{cp:08x}")?;
                 } else {
                     let cp = cp - 0x10000;
                     write!(
-                        self.inner,
+                        self.inner.writer(),
                         "\\u{:04x}\\u{:04x}",
                         0xd800 + (cp >> 10),
                         0xdc00 + (cp & 0x3ff)
@@ -70,6 +142,39 @@ impl<'a> Writer<'a> {
             }
         }
         self.emit(&data.as_bytes()[start..])
+    }
+}
+
+pub(super) struct Layout<'w, 'a>(&'w mut Writer<'a>, bool);
+
+impl Write for Layout<'_, '_> {
+    fn write(&mut self, mut bytes: &[u8]) -> io::Result<usize> {
+        let size = bytes.len();
+        if !self.0.themed() {
+            self.0.write_all(bytes)?;
+            return Ok(size);
+        }
+        while let Some(first) = bytes.first() {
+            let whitespace = first.is_ascii_whitespace();
+            let end = bytes
+                .iter()
+                .position(|b| b.is_ascii_whitespace() != whitespace)
+                .unwrap_or(bytes.len());
+            if whitespace {
+                self.0.plain(&bytes[..end])?;
+            } else if self.1 {
+                self.0.select(Some(Class::Punctuation), true)?;
+                self.0.write_all(&bytes[..end])?;
+            } else {
+                self.0.punctuation(&bytes[..end])?;
+            }
+            bytes = &bytes[end..];
+        }
+        Ok(size)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
     }
 }
 
@@ -133,6 +238,6 @@ impl Write for Writer<'_> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
+        self.inner.writer().flush()
     }
 }

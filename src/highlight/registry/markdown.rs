@@ -413,7 +413,7 @@ impl Markdown {
             return true;
         }
         self.inner_spans.clear();
-        inner.line(&line[start..], &mut self.inner_spans);
+        crate::highlight::scan_line(&mut **inner, &line[start..], &mut self.inner_spans);
         for span in &self.inner_spans {
             let end = (start + span.range.end).min(text.len());
             let begin = (start + span.range.start).min(end);

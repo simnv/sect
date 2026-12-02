@@ -32,15 +32,48 @@ fn strip_sgr(bytes: &[u8]) -> Vec<u8> {
 fn assert_strip(syntax: Syntax, bytes: &[u8]) {
     let mut scanner = syntax.highlighter();
     let mut spans = Vec::new();
-    let mut tags = Vec::new();
     let mut escapes = Vec::new();
     for line in bytes.split_inclusive(|&byte| byte == b'\n') {
         spans.clear();
+        escapes.clear();
         scanner.line(line, &mut spans);
-        highlight::write_tags(&mut tags, line, &spans).unwrap();
         highlight::write_escapes(&mut escapes, line, &spans, &[], &Theme::DARK).unwrap();
+        let mut rest = escapes.as_slice();
+        let mut take = |part: &[u8]| {
+            rest = rest
+                .strip_prefix(part)
+                .unwrap_or_else(|| panic!("{}: expected {part:?} at {rest:?}", syntax.name()));
+        };
+        let mut at = 0;
+        let mut style = None;
+        for span in &spans {
+            if span.range.start > at {
+                if style.take().is_some() {
+                    take(b"\x1b[0m");
+                }
+                take(&line[at..span.range.start]);
+            }
+            let next = Theme::DARK.style(span.class);
+            if style != Some(next) {
+                if style.replace(next).is_some() {
+                    take(b"\x1b[0m");
+                }
+                take(next);
+            }
+            take(&line[span.range.clone()]);
+            at = span.range.end;
+        }
+        let end = sect_cli::lines::content(line).len();
+        if at < end {
+            if style.is_some() {
+                take(b"\x1b[0m");
+            }
+            take(&line[at..end]);
+        }
+        take(b"\x1b[0m");
+        take(&line[end..]);
+        assert!(rest.is_empty(), "{}: {rest:?}", syntax.name());
     }
-    assert_eq!(strip_sgr(&escapes), bytes, "{}", syntax.name());
 }
 
 fn syntax_names() -> Vec<Syntax> {
@@ -104,9 +137,9 @@ fn strip_random_inputs_for_all_syntaxes() {
     for _ in 0..250 {
         let size = usize::from(byte()) * 4;
         let mut bytes: Vec<_> = (0..size).map(|_| byte()).collect();
-        // An SGR in the input and an SGR from the theme are indistinguishable
-        // in a pipe. Test literal SGR bytes separately.
-        bytes.retain(|&b| b != 0x1b);
+        if size > 0 {
+            bytes.splice(size / 2..size / 2, b"\x1b[0m".iter().copied());
+        }
         for &syntax in &syntaxes {
             assert_strip(syntax, &bytes);
         }
@@ -253,6 +286,222 @@ fn cli_pipe_policy() {
         ok(&["--highlight", "always", "-l", "x"], input),
         b"(standard input)\n"
     );
+}
+
+#[test]
+fn byte_hits_keep_complete_characters_with_output_encoding() {
+    let input = "INFO é €\r\n".as_bytes();
+    for (encoding, expected) in [
+        ("", &b"\xc3\xa9"[..]),
+        ("utf-8", &b"\xc3\xa9"[..]),
+        ("windows-1252", &b"\xe9"[..]),
+        ("same", &b"\xc3\xa9"[..]),
+    ] {
+        for flags in [
+            &["--highlight", "always"][..],
+            &["--highlight", "never", "--color", "always"][..],
+        ] {
+            let mut args = vec!["-f", "text", r"(?-u:\xA9)"];
+            if !encoding.is_empty() {
+                args.extend(["--output-encoding", encoding]);
+            }
+            let plain = ok(&[&["--color", "never"], &args[..]].concat(), input);
+            let colored = ok(&[flags, &args].concat(), input);
+            assert_ne!(colored, plain, "{encoding} {flags:?}");
+            assert_eq!(strip_sgr(&colored), plain, "{encoding} {flags:?}");
+            let style = if flags.len() == 2 {
+                Theme::DARK.hit()
+            } else {
+                b"\x1b[1;31m"
+            };
+            let hit = [style, expected, b"\x1b[0m"].concat();
+            assert!(colored.windows(hit.len()).any(|part| part == hit));
+        }
+    }
+}
+
+#[test]
+fn non_ascii_compatible_output_disables_all_color() {
+    let cases: &[(&str, &[&str], &[u8])] = &[
+        ("utf-16le", &[], "INFO x é\n".as_bytes()),
+        ("utf-16be", &[], "INFO x é\n".as_bytes()),
+        ("iso-2022-jp", &[], "INFO x 日本\n".as_bytes()),
+        ("same", &[], b"\xff\xfeI\x00N\x00F\x00O\x00 \x00x\x00\n\x00"),
+        (
+            "same",
+            &["--encoding", "iso-2022-jp"],
+            b"INFO x \x1b$BF|K\\\x1b(B\n",
+        ),
+    ];
+    for &(encoding, input_flags, input) in cases {
+        let args = ["-f", "text", "--output-encoding", encoding, "x"];
+        let plain = ok(
+            &[&["--color", "never"], input_flags, &args[..]].concat(),
+            input,
+        );
+        for flags in [
+            &["--highlight", "always"][..],
+            &["--highlight", "never", "--color", "always"][..],
+        ] {
+            let colored = ok(&[flags, input_flags, &args].concat(), input);
+            assert_eq!(colored, plain, "{encoding} {flags:?}");
+        }
+    }
+}
+
+#[test]
+fn same_output_encoding_uses_the_first_input_for_color_policy() {
+    let dir = std::env::temp_dir().join(format!("sect-hl-encoding-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    fs::write(&a, b"\xff\xfex\x00\n\x00").unwrap();
+    fs::write(&b, b"x\n").unwrap();
+    for (first, second, colored) in [(&a, &b, false), (&b, &a, true)] {
+        let args = [
+            "-n",
+            "-f",
+            "text",
+            "--output-encoding",
+            "same",
+            "x",
+            first.to_str().unwrap(),
+            second.to_str().unwrap(),
+        ];
+        let plain = ok(&[&["--color", "never"], &args[..]].concat(), b"");
+        let themed = ok(&[&["--highlight", "always"], &args[..]].concat(), b"");
+        if colored {
+            assert_ne!(themed, plain);
+            assert_eq!(strip_sgr(&themed), plain);
+        } else {
+            assert_eq!(themed, plain);
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn theme_header_separator_has_a_reset() {
+    let dir = std::env::temp_dir().join(format!("sect-hl-separator-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    fs::write(&a, b"x").unwrap();
+    fs::write(&b, b"x\r\n").unwrap();
+    let out = run(
+        &[
+            "-n",
+            "--highlight",
+            "always",
+            "x",
+            a.to_str().unwrap(),
+            b.to_str().unwrap(),
+        ],
+        b"",
+    );
+    fs::remove_dir_all(dir).unwrap();
+    assert!(out.status.success());
+    let expected = [b"\x1b[0m\n\x1b[0m\n".as_slice(), Theme::DARK.file_header()].concat();
+    assert!(
+        out.stdout
+            .windows(expected.len())
+            .any(|part| part == expected)
+    );
+}
+
+#[test]
+fn strip_accepts_literal_sgr_in_source() {
+    for syntax in syntax_names() {
+        assert_strip(syntax, b"INFO x\x1b[0m\x1b[31m\n");
+    }
+}
+
+#[test]
+fn converted_hits_follow_token_identity() {
+    let input = br#"{"needle":"same","other":"same"}"#;
+    for (args, input, expected) in [
+        (
+            &["-f", "json", "-o", "json", "-k", "needle"][..],
+            &input[..],
+            &["\"needle\""][..],
+        ),
+        (
+            &["-f", "json", "-o", "json", "-V", "same"][..],
+            &input[..],
+            &["\"same\"", "\"same\""][..],
+        ),
+        (
+            &["-f", "jsonl", "-o", "json", "-w", "-k", "needle"][..],
+            &input[..],
+            &["\"needle\""][..],
+        ),
+        (
+            &["-f", "jsonl", "-o", "json", "-w", "-V", "needle"][..],
+            &br#"{"needle":"needle","other":"same"}"#[..],
+            &["\"needle\""][..],
+        ),
+        (
+            &["-f", "jsonl", "-o", "yaml", "-w", "-k", "needle"][..],
+            &input[..],
+            &["needle"][..],
+        ),
+        (
+            &["-f", "json", "-o", "toml", "-V", "same"][..],
+            &input[..],
+            &["\"same\"", "\"same\""][..],
+        ),
+        (
+            &["-f", "yaml", "-o", "json", "-V", "^needle$"][..],
+            &b"needle: needle\nother: other\n"[..],
+            &["\"needle\""][..],
+        ),
+        (
+            &["-f", "yaml", "-o", "json", "-V", r"^\*name$"][..],
+            &b"source: &name needle\nhit: *name\n"[..],
+            &["\"needle\""][..],
+        ),
+        (
+            &["-f", "yaml", "-o", "json", "-V", r"^\*name$"][..],
+            &b"source: &name {nested: value}\nhit: *name\n"[..],
+            &["\"nested\"", "\"value\""][..],
+        ),
+        (
+            &["-f", "toml", "-o", "yaml", "-k", "needle"][..],
+            &b"[needle]\nname = 'needle'\n"[..],
+            &["needle"][..],
+        ),
+        (
+            &["-f", "xml", "-o", "json", "-k", "needle"][..],
+            &br#"<root needle="same" other="same"/>"#[..],
+            &["\"@needle\""][..],
+        ),
+        (
+            &["-f", "xml", "-o", "json", "-V", "needle"][..],
+            &br#"<root attr="other"> needle </root>"#[..],
+            &["\"needle\""][..],
+        ),
+    ] {
+        let plain = ok(&[&["--color", "never"], args].concat(), input);
+        let themed = ok(&[&["--highlight", "always"], args].concat(), input);
+        assert_eq!(strip_sgr(&themed), plain, "{args:?}");
+        let mut hits = Vec::new();
+        let mut rest = themed.as_slice();
+        let style = Theme::DARK.hit();
+        while let Some(at) = rest.windows(style.len()).position(|part| part == style) {
+            if args.ends_with(&["-w", "-V", "needle"]) {
+                assert_eq!(
+                    strip_sgr(&rest[..at]),
+                    br#"{"needle":"#,
+                    "the value is a hit, not the identical key"
+                );
+            }
+            rest = &rest[at + style.len()..];
+            let end = rest.iter().position(|&b| b == 0x1b).unwrap();
+            hits.push(std::str::from_utf8(&rest[..end]).unwrap());
+            rest = &rest[end..];
+        }
+        assert_eq!(hits, expected, "{args:?}");
+    }
 }
 
 #[test]

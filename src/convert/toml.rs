@@ -70,7 +70,8 @@ pub(super) fn prune<'a>(doc: &'a [u8], keep: Keep<'_>) -> Result<Option<Value<'a
     Ok(tree.finish(root)?.map(|projection| projection.value))
 }
 
-type Key<'a> = (Cow<'a, str>, usize);
+type Key<'a> = (Cow<'a, str>, usize, bool);
+type SlotKey<'a> = (Cow<'a, str>, bool);
 type Path<'a> = Vec<Key<'a>>;
 
 struct Replay<'a, 's> {
@@ -130,7 +131,8 @@ impl<'a> Replay<'a, '_> {
             let raw = self.source.get(token).expect("key in source");
             let mut key = Cow::Borrowed("");
             raw.decode_key(&mut key, &mut ());
-            path.push((key, token.span().start()));
+            let start = token.span().start();
+            path.push((key, start, self.keep.hit(start)));
             self.eat(Whitespace);
             if !self.eat(Dot) {
                 break;
@@ -259,7 +261,10 @@ impl<'a> Replay<'a, '_> {
             ScalarKind::Float => Value::Number(Number::TomlFloat(raw.as_str())),
             ScalarKind::Integer(radix) => Value::Number(Number::TomlInt(raw.as_str(), radix)),
         };
-        Some(Projection { value, height: 0 })
+        Some(Projection {
+            value: value.marked(self.keep.hit(first.span().start())),
+            height: 0,
+        })
     }
 }
 
@@ -282,7 +287,7 @@ struct Table<'a> {
     kind: TableKind,
     keep: bool,
     start: usize,
-    fields: Vec<(Cow<'a, str>, Slot<'a>)>,
+    fields: Vec<(SlotKey<'a>, Slot<'a>)>,
     index: HashMap<Cow<'a, str>, usize>,
 }
 
@@ -337,14 +342,15 @@ impl<'a> Tables<'a> {
         self.nodes[id].as_mut().expect("active table")
     }
 
-    fn index(&mut self, id: usize, key: Cow<'a, str>) -> usize {
+    fn index(&mut self, id: usize, key: Cow<'a, str>, hit: bool) -> usize {
         let table = self.table(id);
         if let Some(&index) = table.index.get(key.as_ref()) {
+            table.fields[index].0.1 |= hit;
             return index;
         }
         let index = table.fields.len();
         table.index.insert(key.clone(), index);
-        table.fields.push((key, Slot::Vacant));
+        table.fields.push(((key, hit), Slot::Vacant));
         index
     }
 
@@ -356,12 +362,12 @@ impl<'a> Tables<'a> {
         keep: bool,
         start: usize,
     ) -> Result<usize> {
-        let (last, _) = path.pop().expect("header has a path");
+        let (last, _, hit) = path.pop().expect("header has a path");
         let mut id = root;
-        for (key, offset) in path.drain(..) {
-            id = self.parent(id, key, offset, false)?;
+        for key in path.drain(..) {
+            id = self.parent(id, key, false)?;
         }
-        let index = self.index(id, last);
+        let index = self.index(id, last, hit);
         if array {
             let slot = &mut self.table(id).fields[index].1;
             let kept = match std::mem::replace(slot, Slot::Vacant) {
@@ -395,14 +401,8 @@ impl<'a> Tables<'a> {
         }
     }
 
-    fn parent(
-        &mut self,
-        id: usize,
-        key: Cow<'a, str>,
-        offset: usize,
-        dotted: bool,
-    ) -> Result<usize> {
-        let index = self.index(id, key);
+    fn parent(&mut self, id: usize, (key, offset, hit): Key<'a>, dotted: bool) -> Result<usize> {
+        let index = self.index(id, key, hit);
         match self.table(id).fields[index].1 {
             Slot::Vacant => {
                 let kind = if dotted {
@@ -435,11 +435,11 @@ impl<'a> Tables<'a> {
         path: &mut Path<'a>,
         value: Option<Projection<'a>>,
     ) -> Result<()> {
-        let (last, offset) = path.pop().expect("pair has a key");
-        for (key, offset) in path.drain(..) {
-            id = self.parent(id, key, offset, true)?;
+        let (last, offset, hit) = path.pop().expect("pair has a key");
+        for key in path.drain(..) {
+            id = self.parent(id, key, true)?;
         }
-        let index = self.index(id, last);
+        let index = self.index(id, last, hit);
         let slot = &mut self.table(id).fields[index].1;
         if !matches!(slot, Slot::Vacant) {
             return Err(self.conflict(id, index, offset));
@@ -449,7 +449,7 @@ impl<'a> Tables<'a> {
     }
 
     fn conflict(&mut self, id: usize, index: usize, offset: usize) -> Error {
-        let key = &self.table(id).fields[index].0;
+        let key = &self.table(id).fields[index].0.0;
         error(
             offset,
             format!("invalid TOML: duplicate or conflicting definition of {key:?}"),
@@ -526,22 +526,23 @@ impl<'a> Tables<'a> {
     }
 }
 
-type Attach<'a> = (Cow<'a, str>, Option<Vec<Projection<'a>>>);
+type Attach<'a> = (SlotKey<'a>, Option<Vec<Projection<'a>>>);
 
 struct Build<'a> {
     attach: Option<Attach<'a>>,
     start: usize,
     keep: bool,
-    fields: std::vec::IntoIter<(Cow<'a, str>, Slot<'a>)>,
+    fields: std::vec::IntoIter<(SlotKey<'a>, Slot<'a>)>,
     result: super::Fields<'a>,
     height: usize,
 }
 
 impl<'a> Build<'a> {
-    fn push(&mut self, key: Cow<'a, str>, value: Option<Projection<'a>>) {
+    fn push(&mut self, (key, hit): SlotKey<'a>, value: Option<Projection<'a>>) {
         if let Some(value) = value {
             self.height = self.height.max(value.height);
-            self.result.push((key.into_owned(), value.value));
+            self.result
+                .push((super::Key::new(key.into_owned(), hit), value.value));
         }
     }
 }

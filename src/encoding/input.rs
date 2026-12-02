@@ -24,7 +24,7 @@ impl Input {
         rest: &mut Vec<u8>,
         text: &mut Text<'_>,
         sink: &mut Sink<W>,
-        select_output: impl FnOnce(&mut W, InputEncoding),
+        select_output: impl FnOnce(&mut Sink<W>, InputEncoding),
     ) -> Result<(), Error> {
         let mut prefetched = 0;
         let input_encoding = match self.encoding {
@@ -47,7 +47,7 @@ impl Input {
                 info
             }
         };
-        select_output(sink.writer_mut(), input_encoding);
+        select_output(sink, input_encoding);
         if let Some(decoder) = &mut self.decoder {
             let mut reader = Decoded { decoder, source };
             text.process(&mut reader, rest, sink)?;

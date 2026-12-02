@@ -370,14 +370,7 @@ fn run(cfg: &Config, numbers: bool, input: &[u8], prefilter: bool) -> Run {
     st.use_prefilter = prefilter;
     sink.start_file(b"t");
     let mut prefix = Vec::new();
-    match st.route(
-        None,
-        b"t",
-        input,
-        &mut prefix,
-        &mut sink,
-        &|_: &mut Vec<u8>, _| {},
-    ) {
+    match st.route(None, b"t", input, &mut prefix, &mut sink, &|_, _| {}) {
         Route::Done(result) => assert!(result.is_ok(), "{result:?}"),
         Route::Text(_) => panic!("a structured format must not be text"),
     }

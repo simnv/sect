@@ -1,8 +1,6 @@
-use std::io::{self, Write};
 use std::path::Path;
 
-use super::{Highlighter, Span, Syntax, Theme, registry, write_escapes};
-use crate::lines::line_end;
+use super::{Highlighter, Span, Syntax, registry, scan_line};
 
 /// The scanner and scratch space for one input. Only the sink uses it.
 pub(crate) struct State {
@@ -11,7 +9,6 @@ pub(crate) struct State {
     sample: Vec<u8>,
     pending: Vec<u8>,
     pub(crate) spans: Vec<Span>,
-    pub(crate) hits: Vec<std::ops::Range<usize>>,
 }
 
 impl State {
@@ -22,7 +19,6 @@ impl State {
             sample: Vec::new(),
             pending: Vec::new(),
             spans: Vec::new(),
-            hits: Vec::new(),
         }
     }
 
@@ -99,81 +95,10 @@ impl State {
             self.detect();
         }
         self.spans.clear();
-        self.scanner
-            .as_mut()
-            .expect("selected syntax")
-            .line(line, &mut self.spans);
-    }
-}
-
-/// Highlight complete lines from a serializer without keeping the document.
-pub(crate) struct Converted<'a> {
-    out: &'a mut dyn Write,
-    scanner: Box<dyn Highlighter>,
-    line: Vec<u8>,
-    spans: Vec<Span>,
-    theme: &'static Theme,
-    line_buffered: bool,
-}
-
-impl<'a> Converted<'a> {
-    pub(crate) fn new(
-        out: &'a mut dyn Write,
-        syntax: Syntax,
-        theme: &'static Theme,
-        line_buffered: bool,
-    ) -> Self {
-        Self {
-            out,
-            scanner: syntax.highlighter(),
-            line: Vec::new(),
-            spans: Vec::new(),
-            theme,
-            line_buffered,
-        }
-    }
-
-    fn emit(&mut self, tail: &[u8]) -> io::Result<()> {
-        self.spans.clear();
-        let line = if self.line.is_empty() {
-            tail
-        } else {
-            self.line.extend_from_slice(tail);
-            &self.line
-        };
-        self.scanner.line(line, &mut self.spans);
-        write_escapes(self.out, line, &self.spans, &[], self.theme)?;
-        self.line.clear();
-        if self.line_buffered {
-            self.out.flush()?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn finish(mut self) -> io::Result<()> {
-        if !self.line.is_empty() {
-            self.emit(b"")?;
-        }
-        Ok(())
-    }
-}
-
-impl Write for Converted<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let mut at = 0;
-        while at < bytes.len() {
-            let end = line_end(bytes, at);
-            if bytes[end - 1] == b'\n' {
-                self.emit(&bytes[at..end])?;
-            } else {
-                self.line.extend_from_slice(&bytes[at..end]);
-            }
-            at = end;
-        }
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.out.flush()
+        scan_line(
+            self.scanner.as_deref_mut().expect("selected syntax"),
+            line,
+            &mut self.spans,
+        );
     }
 }
