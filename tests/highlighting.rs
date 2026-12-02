@@ -344,6 +344,35 @@ fn same_output_encoding_uses_the_first_input_for_color_policy() {
 }
 
 #[test]
+fn theme_header_separator_has_a_reset() {
+    let dir = std::env::temp_dir().join(format!("sect-hl-separator-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    fs::write(&a, b"x").unwrap();
+    fs::write(&b, b"x\r\n").unwrap();
+    let out = run(
+        &[
+            "-n",
+            "--highlight",
+            "always",
+            "x",
+            a.to_str().unwrap(),
+            b.to_str().unwrap(),
+        ],
+        b"",
+    );
+    fs::remove_dir_all(dir).unwrap();
+    assert!(out.status.success());
+    let expected = [b"\x1b[0m\n\x1b[0m\n".as_slice(), Theme::DARK.file_header()].concat();
+    assert!(
+        out.stdout
+            .windows(expected.len())
+            .any(|part| part == expected)
+    );
+}
+
+#[test]
 fn cli_flags_and_format_precedence() {
     let list = ok(&["--list-syntaxes"], b"");
     for (alias, canonical) in [

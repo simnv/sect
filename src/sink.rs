@@ -9,7 +9,7 @@ use std::io::{self, Write};
 use std::ops::Range;
 use std::path::Path;
 
-use crate::color::{self, Styled, WriteStyle};
+use crate::color::{self, RESET, StyleWrite, Styled, WriteStyle};
 use crate::highlight::{self, Span, State, Syntax, Theme};
 use crate::lines::{content, count_lf, count_lines, is_blank, line_end};
 use crate::matcher::Matcher;
@@ -695,6 +695,9 @@ impl<W: Write> Output<W> {
             }
             if self.headers {
                 if self.wrote_any {
+                    if self.themed {
+                        self.styled_writer().style(RESET)?;
+                    }
                     self.w.write_all(b"\n")?;
                 }
                 let mut writer = Styled {
