@@ -7,7 +7,8 @@ members = ["cargo:."]
 cargo-dist-version = "0.34.0"
 # CI backends to support
 ci = "github"
-# Keep the hand-hardened release workflow (see the release preparation report).
+# Keep the hand-hardened workflow. Update its archive pins and the CI plan's
+# pin when changing cargo-dist-version (see docs/releasing.md).
 allow-dirty = ["ci"]
 # Pull requests plan in the read-only CI workflow, not the release workflow.
 pr-run-mode = "skip"

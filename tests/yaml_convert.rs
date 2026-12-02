@@ -65,11 +65,11 @@ fn review_astra_reproducers() {
         "{\"foo\":\"bar\"}\n",
         0,
     );
-    // A NEL is content, as the pattern sees it.
+    // A NEL is preserved as content and escaped in JSON output.
     check(
         &["-o", "json", "^v$"],
         "v: \"a\u{85}b\"\n",
-        "{\"v\":\"a\u{85}b\"}\n",
+        "{\"v\":\"a\\u0085b\"}\n",
         0,
     );
     // Anchors are bound at their node.

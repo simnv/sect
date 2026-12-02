@@ -100,9 +100,9 @@ impl Document<'_> {
                 options.pretty,
                 &mut out,
             ),
-            Body::CompleteJson(source) => {
-                json::write_complete(source, options.pretty && !options.stream, &mut out)
-            }
+            Body::CompleteJson(source) => serialize::write_control_escaped(&mut out, |out| {
+                json::write_complete(source, options.pretty && !options.stream, out)
+            }),
         }
     }
 }

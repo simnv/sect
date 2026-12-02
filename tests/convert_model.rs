@@ -353,6 +353,52 @@ fn converted_quoted_strings_round_trip_through_legacy_encoding() {
 }
 
 #[test]
+fn converted_keys_and_values_escape_del_and_c1() {
+    let controls: String = ('\u{7f}'..='\u{9f}').collect();
+    let escaped: String = ('\u{7f}'..='\u{9f}')
+        .map(|ch| format!("\\u{:04x}", ch as u32))
+        .collect();
+    let toml_escaped = escaped.replacen("\\u007f", "\\u007F", 1);
+    let source = format!("{{\"{escaped}\":\"A{escaped}é\"}}");
+    for (format, expected) in [
+        ("json", format!("{{\"{escaped}\":\"A{escaped}é\"}}\n")),
+        (
+            "toml",
+            format!("\"{toml_escaped}\" = \"A{toml_escaped}é\"\n"),
+        ),
+    ] {
+        let out = sect(&["-f", "json", "-o", format, "."], source.as_bytes());
+        assert!(out.status.success());
+        assert_eq!(out.stdout, expected.as_bytes(), "{format}");
+        let json = if format == "json" {
+            out.stdout
+        } else {
+            let json = sect(&["-f", "toml", "-o", "json", "."], &out.stdout);
+            assert!(json.status.success());
+            json.stdout
+        };
+        assert_eq!(
+            serde_json::from_slice::<Value>(&json).unwrap(),
+            json!({controls.clone(): format!("A{controls}é")}),
+        );
+    }
+}
+
+#[test]
+fn complete_json_conversion_escapes_literal_del_and_c1() {
+    let source = "{\"\u{7f}\u{85}\":\"A\u{85}\u{7f}\u{a0}\"}";
+    let out = sect(
+        &["-f", "json", "-o", "json", "-vF", "not present"],
+        source.as_bytes(),
+    );
+    assert!(out.status.success());
+    assert_eq!(
+        out.stdout,
+        "{\"\\u007f\\u0085\":\"A\\u0085\\u007f\u{a0}\"}\n".as_bytes()
+    );
+}
+
+#[test]
 fn converted_files_have_format_specific_stream_framing() {
     let dir = std::env::temp_dir().join(format!("sect-convert-files-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

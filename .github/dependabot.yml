@@ -1,5 +1,5 @@
-# Dependabot security updates only: a limit of 0 turns off version update
-# pull requests, but security update pull requests still open.
+# Cargo gets security updates only. Keep the GitHub Actions SHA pins current
+# with a small queue of version-update pull requests.
 version: 2
 updates:
   - package-ecosystem: cargo
@@ -11,4 +11,4 @@ updates:
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 0
+    open-pull-requests-limit: 3
