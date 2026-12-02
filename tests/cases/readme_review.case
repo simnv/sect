@@ -1,0 +1,39 @@
+=== Cisco boundaries include braces and parentheses but not square brackets
+--- args
+-f
+text
+--cisco
+_hit_
+--- input
+[hit]
+{hit}
+(hit)
+--- expected
+{hit}
+(hit)
+=== Default text selection starts on the match and includes deeper lines below
+--- args
+child
+--- input
+parent
+ child
+  grandchild
+ sibling
+--- expected
+ child
+  grandchild
+=== Pretty JSON still uses compact lines for a stream of YAML documents
+--- args
+-f
+yaml
+-o
+json
+--pretty
+.
+--- input
+a: 1
+---
+b: 2
+--- expected
+{"a":1}
+{"b":2}

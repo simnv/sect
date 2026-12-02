@@ -1,16 +1,17 @@
 //! Adapt streaming serializers to line buffering and legacy output
-//! encodings. JSON and YAML emit non-ASCII only in quoted strings.
+//! encodings. The serializers emit non-ASCII only in strings and keys
+//! that support Unicode escapes.
 
 use std::io::{self, Write};
 
-use encoding_rs::{EncoderResult, Encoding, UTF_8};
+use encoding_rs::{DecoderResult, EncoderResult, Encoding, UTF_8};
 
 use super::{Output, OutputFormat};
 
 pub(super) struct Writer<'a> {
     inner: &'a mut dyn Write,
     encoding: Option<&'static Encoding>,
-    yaml: bool,
+    json: bool,
     line_buffered: bool,
     pending: [u8; 4],
     pending_len: usize,
@@ -18,15 +19,13 @@ pub(super) struct Writer<'a> {
 
 impl<'a> Writer<'a> {
     pub(super) fn new(inner: &'a mut dyn Write, options: &Output) -> Self {
-        let encoding = options.encoding.filter(|&encoding| {
-            options.format != OutputFormat::Toml
-                && encoding != UTF_8
-                && !crate::encoding::is_utf16(encoding)
-        });
+        let encoding = options
+            .encoding
+            .filter(|&encoding| encoding != UTF_8 && !crate::encoding::is_utf16(encoding));
         Self {
             inner,
             encoding,
-            yaml: options.format == OutputFormat::Yaml,
+            json: options.format == OutputFormat::Json,
             line_buffered: options.line_buffered,
             pending: [0; 4],
             pending_len: 0,
@@ -50,19 +49,13 @@ impl<'a> Writer<'a> {
     fn mapped(&mut self, data: &str, encoding: &'static Encoding) -> io::Result<()> {
         let mut start = 0;
         for (index, ch) in data.char_indices().filter(|(_, ch)| !ch.is_ascii()) {
-            let code = ch.encode_utf8(&mut [0; 4]).len();
-            let scalar = &data[index..index + code];
-            let (result, _, _) = encoding.new_encoder().encode_from_utf8_without_replacement(
-                scalar,
-                &mut [0; 16],
-                true,
-            );
-            if matches!(result, EncoderResult::Unmappable(_)) {
+            let end = index + ch.len_utf8();
+            if !round_trips(&data[index..end], encoding) {
                 self.emit(&data.as_bytes()[start..index])?;
                 let cp = ch as u32;
                 if cp <= 0xffff {
                     write!(self.inner, "\\u{cp:04x}")?;
-                } else if self.yaml {
+                } else if !self.json {
                     write!(self.inner, "\\U{cp:08x}")?;
                 } else {
                     let cp = cp - 0x10000;
@@ -73,11 +66,31 @@ impl<'a> Writer<'a> {
                         0xdc00 + (cp & 0x3ff)
                     )?;
                 }
-                start = index + code;
+                start = end;
             }
         }
         self.emit(&data.as_bytes()[start..])
     }
+}
+
+fn round_trips(scalar: &str, encoding: &'static Encoding) -> bool {
+    let mut encoded = [0; 16];
+    let (result, read, written) =
+        encoding
+            .new_encoder()
+            .encode_from_utf8_without_replacement(scalar, &mut encoded, true);
+    if result != EncoderResult::InputEmpty || read != scalar.len() {
+        return false;
+    }
+    // Mappable does not mean reversible: Shift_JIS encodes U+00A5 as an
+    // ASCII backslash, U+203E as a tilde, and U+2212 as U+FF0D.
+    let mut decoded = [0; 16];
+    let (result, read, decoded_len) = encoding
+        .new_decoder_without_bom_handling()
+        .decode_to_utf8_without_replacement(&encoded[..written], &mut decoded, true);
+    result == DecoderResult::InputEmpty
+        && read == written
+        && &decoded[..decoded_len] == scalar.as_bytes()
 }
 
 impl Write for Writer<'_> {

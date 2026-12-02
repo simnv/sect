@@ -1,6 +1,6 @@
 # sect
 
-`sect` (also installed as `section`) is a command-line filter modeled on the Cisco IOS `| section` output modifier for Linux, macOS, and Windows. It reads files or standard input, matches lines or structured keys and values against a regular expression, and prints each match together with its enclosing block. For plain text, blocks follow indentation. For JSON, JSON Lines, YAML, TOML, and XML, `sect` prints the matched member and its entire subtree as the original source bytes, or converts the pruned selection to JSON, YAML, or TOML with `-o`.
+`sect` (also installed as `section`) is a command-line filter modeled on the Cisco IOS `| section` output modifier for Linux, macOS, and Windows. It reads files or standard input and matches lines or structured keys and values against a regular expression. For plain text, `sect` prints the matching line and the deeper-indented lines below it. Use `-p` to include the parent section. For JSON, JSON Lines, YAML, TOML, and XML, `sect` prints the matched member and its entire subtree as the original source bytes, or converts the pruned selection to JSON, YAML, or TOML with `-o`.
 
 ## Install
 
@@ -107,7 +107,7 @@ sect -tn activate router.cfg
 13- exit-address-family
 ```
 
-Use Cisco regex boundary syntax (`--cisco`, where `_` matches line boundaries, spaces, commas, and brackets):
+Use Cisco regex boundary syntax (`--cisco`). An underscore matches line boundaries, spaces, commas, braces and parentheses, but not square brackets.
 
 <!-- example-run -->
 ```sh
@@ -390,7 +390,7 @@ Patterns use Rust `regex` syntax over bytes (no backreferences or lookaround). `
 | `-V, --value` | Structured formats: match only scalar values. Cannot be combined with `-k`. |
 | `--strict` | Structured formats: validate every document and JSON Lines record without skipping non-matching ones. |
 | `-o, --output FMT` | Structured formats: convert the pruned selection to `json`, `yaml`, or `toml`. |
-| `--pretty` | With `-o json`: indent output by two spaces (default on a terminal). |
+| `--pretty` | With `-o json`: indent a single document by two spaces (default on a terminal). Streams always use compact JSON, one document per line. |
 | `--compact` | With `-o json`: compact single-line output (default when piped or streaming). |
 | `-r, --recursive` | Walk directory operands in sorted path order. Obeys `.gitignore`; skips hidden and binary files. |
 | `-g, --glob GLOB` | With `-r`: include or exclude (`!GLOB`) paths. Repeatable. |
@@ -401,6 +401,7 @@ Patterns use Rust `regex` syntax over bytes (no backreferences or lookaround). `
 | `--output-encoding ENC` | Output encoding: a WHATWG encoding name, or `same` for the input encoding. |
 | `-h, --help` | Print help and exit. |
 | `--version` | Print version and exit. |
+| `--third-party-notices` | Print third-party license texts and exit. |
 
 Stages run in fixed order: range (`--begin`/`--until`), section selection (`PATTERN`/`-e` with `-p`/`-t`/`-v`), line filters (`--include` then `--exclude`), and count (`-c`).
 
@@ -409,18 +410,18 @@ Stages run in fixed order: range (`--begin`/`--until`), section selection (`PATT
 With `-f auto` (the default), `sect` determines the input format in three steps:
 
 1. **Range options**: `--begin` or `--until` forces `text` (combining them with an explicit structured `-f` is a usage error).
-2. **File extension**: `.json` (or JSON Lines if multiple complete values appear on separate lines), `.jsonl`/`.ndjson`, `.yaml`/`.yml`, `.toml`, and `.xml`.
-3. **Content sniff**: reads up to 16 KiB from stdin or extensionless files and selects a structured format only on strong evidence (a complete JSON value, an XML declaration or start tag, or a YAML document marker with mapping lines). Otherwise it uses `text`.
+2. **File extension**: `.json` (or JSON Lines if multiple complete values appear on separate lines), `.jsonl`/`.ndjson`, `.yaml`/`.yml`, `.toml`, and `.xml`. Files ending in `.md`, `.markdown`, `.mdx`, `.txt`, or `.log` are treated as text without sniffing.
+3. **Content sniff**: stdin and files with no extension or an unrecognized extension are sniffed for up to 16 KiB. Only strong evidence selects a structured format, such as a complete JSON value or a recognizable XML declaration or start tag. YAML detection needs an opening `---` followed by a mapping line, which may be on a sequence item. After each `---`, the next line that is not blank or a comment must be a mapping line or a block sequence item. If the evidence is missing, `sect` treats the input as text from the first byte.
 
-If a sniff picks JSON or XML and parsing fails, byte-exact mode falls back to `text` without an error. With `-f`, a matching file extension, or `-o`, syntax errors are always reported with `FILE:LINE:COL` and exit code 2.
+If a sniff picks JSON, YAML, or XML and parsing fails, byte-exact mode falls back to text from the first byte. JSON Lines does not fall back, nor does an explicitly named or extension-selected format. Conversion does not use this parse-error fallback. Without `--strict`, `sect` may skip parsing a document or record that cannot match, and a non-strict `-l` can leave errors after a qualifying match unreported. Reported syntax errors show `FILE:LINE:COL` and set exit code 2. Use `--strict` to validate all structured documents and records.
 
 ## Encodings
 
 By default (`--encoding auto`), `sect` detects UTF-16 LE/BE byte-order marks and decodes them to UTF-8, skips a leading UTF-8 BOM, and leaves all other input on the raw byte path (copying original bytes and CRLF endings unchanged).
 
-Pass `--encoding NAME` to decode legacy encodings using the WHATWG Encoding Standard (`encoding_rs`, compiled into the binary with no system `iconv` dependency). Run `sect --encoding list` to print all supported names and aliases (`utf-8`, `utf-16le`, `utf-16be`, `windows-1251`, `cp866`, `koi8-r`, `iso-8859-1`, `shift_jis`, `gbk`, and others). Invalid input byte sequences decode to `U+FFFD`.
+Pass `--encoding NAME` to decode legacy encodings using the WHATWG Encoding Standard (`encoding_rs`, compiled into the binary with no system `iconv` dependency). Run `sect --encoding list` to print all supported names and aliases (`utf-8`, `utf-16le`, `utf-16be`, `windows-1251`, `cp866`, `koi8-r`, `iso-8859-1`, `shift_jis`, `gbk`, and others). Invalid input byte sequences decode to `U+FFFD`, except for an incomplete UTF-16 code unit at EOF. That is an error with exit code 2, and any output from the valid prefix remains.
 
-Pass `--output-encoding NAME` to encode stdout in `NAME`, or `same` to keep the input encoding (preserving BOM presence for round-trips). Unrepresentable characters become `?` in byte-exact output, or escape sequences inside strings when converting with `-o json` or `-o yaml`.
+Pass `--output-encoding NAME` to encode stdout in `NAME`, or `same` to keep the input encoding (preserving BOM presence for round-trips). Unrepresentable characters become `?` in byte-exact output. When converting to JSON, YAML, or TOML, quoted keys and values use Unicode escapes for characters that would be lost or changed by the output encoding.
 
 ## Exit codes
 
@@ -463,3 +464,5 @@ Licensed under either of:
 - MIT License ([LICENSE-MIT](LICENSE-MIT))
 
 at your option.
+
+Dependency license texts are in [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES), included in the release archives. After installing, run `sect --third-party-notices` to read the same notices from the binary.

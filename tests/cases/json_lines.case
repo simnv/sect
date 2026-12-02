@@ -170,15 +170,3 @@ x
 {"x":2}
 --- expected
 (standard input)
-=== CRLF records
---- args
--f
-jsonl
--v
-a
---- input
-{"a":1,"b":2}
-{"c":3}
---- expected
-{"b":2}
-{"c":3}

@@ -280,3 +280,29 @@ json
   "zero": -0,
   "last": []
 }
+=== Shift_JIS JSON escapes the yen sign rather than emitting a backslash
+--- args
+-f
+yaml
+-o
+json
+--output-encoding
+shift_jis
+v
+--- input
+v: "¥"
+--- expected
+{"v":"\u00a5"}
+=== Shift_JIS YAML escapes the yen sign rather than emitting a backslash
+--- args
+-f
+yaml
+-o
+yaml
+--output-encoding
+shift_jis
+v
+--- input
+v: "¥"
+--- expected
+v: "\u00a5"

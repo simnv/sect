@@ -7,7 +7,7 @@ use std::{fmt, io};
 use serde_core::ser::{Error as _, Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::value::RawValue;
 use toml_parser::decoder::IntegerRadix;
-use toml_writer::{TomlStringBuilder, TomlWrite};
+use toml_writer::{TomlKeyBuilder, TomlStringBuilder, TomlWrite};
 
 use super::{Fields, Number, Result, Value};
 use crate::cli::OutputFormat;
@@ -315,7 +315,7 @@ fn table_header(out: &mut impl TomlWrite, path: &[&str], array: bool) -> fmt::Re
         if i > 0 {
             out.key_sep()?;
         }
-        out.key(*key)?;
+        toml_key(out, key)?;
     }
     if array {
         out.close_array_of_tables_header()?;
@@ -325,8 +325,18 @@ fn table_header(out: &mut impl TomlWrite, path: &[&str], array: bool) -> fmt::Re
     out.newline()
 }
 
+fn toml_key(out: &mut impl TomlWrite, key: &str) -> fmt::Result {
+    if key.is_ascii() {
+        out.key(key)
+    } else {
+        // Literal TOML keys cannot carry escapes. Use a basic string so
+        // a legacy output encoding can preserve every Unicode character.
+        out.key(TomlKeyBuilder::new(key).as_basic())
+    }
+}
+
 fn pair(out: &mut impl TomlWrite, key: &str, value: &Value<'_>) -> fmt::Result {
-    out.key(key)?;
+    toml_key(out, key)?;
     out.space()?;
     out.keyval_sep()?;
     out.space()?;
