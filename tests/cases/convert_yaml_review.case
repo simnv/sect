@@ -105,12 +105,12 @@ hit: *x
 --- expected
 ---
 hit:
-- 1
-- 2
+  - 1
+  - 2
 ---
 hit:
-- 3
-- 4
+  - 3
+  - 4
 === omit a deep YAML sibling without charging its depth
 --- args
 -f
