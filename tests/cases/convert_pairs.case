@@ -107,8 +107,8 @@ keep = [2, 3]
 --- expected
 srv:
   keep:
-  - 2
-  - 3
+    - 2
+    - 3
 === toml to toml
 --- args
 -f

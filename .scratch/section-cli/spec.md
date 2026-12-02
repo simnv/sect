@@ -217,6 +217,8 @@ Use `-o json|yaml|toml` to print a pruned copy of each selected input document. 
 
 A single JSON document is compact when piped and is indented by two spaces on a terminal. `--pretty` and `--compact` override this default, and the last of the two flags wins. These flags require `-o json`.
 
+YAML uses two-space block indentation, including sequences nested below mapping keys. Empty mappings and sequences are `{}` and `[]`. Strings and keys are double-quoted when their plain form could change their meaning in a YAML 1.1 or 1.2 reader.
+
 For multiple input documents, including several operands, recursive input, JSON Lines records and YAML documents, print one output document per input document that survives the filter. JSON always uses one compact value per line in a stream, even with `--pretty`. YAML starts each stream document with `---`. Normal filename headers are never part of converted data. When filename labels would ordinarily be shown, YAML writes a comment `# ==> FILE <==` before each file's first output document. `--no-filename` suppresses that comment.
 
 TOML output holds only one document per run. A second output document is an error that names `-o json` and `-o yaml`. Any first document already written remains on stdout.
