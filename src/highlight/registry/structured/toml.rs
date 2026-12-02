@@ -107,7 +107,9 @@ impl Lexer for Toml {
                     }
                     Key
                 }
-                _ if key => continue,
+                // In the fallback, check each byte for a container or quote.
+                // A compact key and its value can have no spaces between them.
+                _ if key || deep => continue,
                 _ => {
                     at = atom_end(line, at);
                     let atom = &line[start..at];
@@ -205,5 +207,17 @@ mod tests {
         }
         toml.scan::<true>(b"key = 0", &mut spans);
         assert!(spans.contains(&Span::new(0, 3, Class::Key)));
+    }
+
+    #[test]
+    fn compact_inline_table_does_not_end_the_depth_fallback() {
+        let mut toml = Toml::default();
+        toml.skip(b"values = [\n");
+        for _ in 0..1_024 {
+            toml.skip(b"[\n");
+        }
+        let mut spans = Vec::new();
+        toml.scan::<true>(b"{key=[1], value=42}, 7", &mut spans);
+        assert!(spans.is_empty(), "{spans:?}");
     }
 }
