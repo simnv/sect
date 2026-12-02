@@ -199,6 +199,20 @@ A format that is not implemented yet in the current milestone is processed as `t
 
 `-o json|yaml|toml` prints ONE merged document: a pruned copy of the input tree that contains each selected member at its original path. Comments are lost. All matches of one document are held in memory. For JSON Lines input, each input record gives one merged output record.
 
+Rulings after the issue 08 reviews (details: `reports/08-review-fable.md`, sections "XML mapping", "TOML output style" and "Spec gaps"; the author writes the final rule text here):
+
+- A document or record with a syntax error gives no converted document: only the error and exit code 2. (The byte-exact mode keeps "print what was selected before the error".) With `-o`, a wrong sniff does not fall back to text: the error is reported with its position. `-o` on input that is detected as text is an error that names `-f FMT`.
+- More than one input document (several files, `-r`, JSON Lines records, YAML documents): one output document for each input document that has a selection. JSON: one compact value on each line. YAML: each document starts with `---`. TOML: one document only; a second one is an error that names `-o json` and `-o yaml`. File headers are never written into converted output; with YAML output a comment line `# ==> FILE <==` comes before each file's documents, and `--no-filename` removes it.
+- Exit code: 0 if a document was printed, 1 if none, 2 on error. With `-v`, a document whose members were all removed is printed as its empty root.
+- Converted output uses LF and ends with one LF.
+- XML mapping: an element with only text and no attributes is a plain string. Attributes are `@name`, text next to attributes or children is `#text`, repeated children are an array. White space in mixed content is kept as XML defines it (text runs are not joined without their spaces); line ends are normalized to LF.
+- TOML output style: tables are written with headers (`[server]`, `[server.tls]`, `[[items]]`), inline tables only inside arrays of mixed content.
+- Numbers keep their digits. YAML output writes numbers so that YAML 1.1 and 1.2 readers both read a number (`1e3` becomes `1.0e+3`; other radixes become decimal).
+- A lone surrogate escape in a JSON string is an error with `-o` (conversion does not change a value without a message).
+- A character that the output encoding cannot hold is written as an escape inside JSON and YAML strings.
+- TOML input that is semantically invalid (duplicate key, table defined two times) is an error with `-o`, with `FILE:LINE:COL`.
+- Cost: with no `-o`, the default path has no cost from the converter (speed equal to the commit before issue 08). `-o` memory is proportional to the document, not a multiple above 3 times; omitted values are skipped without recursion and without building them.
+
 ## 9. Quality and performance
 
 - Test-first. The conformance cases in `tests/cases/*.case` are the contract; `cargo test` runs them against the built binary. Each task adds cases.
