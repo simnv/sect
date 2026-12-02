@@ -107,6 +107,9 @@ impl<W: Write> Sink<W> {
             }
             write_number(&mut o.w, o.n)?;
             o.w.write_all(b"\n")?;
+            if o.line_buffered {
+                o.w.flush()?;
+            }
         }
         Ok(o.n > 0)
     }
@@ -115,6 +118,31 @@ impl<W: Write> Sink<W> {
     #[inline]
     pub fn wants_lines(&self) -> bool {
         self.count != Some(Count::Sections)
+    }
+
+    /// True if `-c` counts output lines.
+    #[inline]
+    pub fn counts_lines(&self) -> bool {
+        self.count == Some(Count::Lines)
+    }
+
+    /// True if `--include` or `--exclude` is given.
+    #[inline]
+    pub fn has_filters(&self) -> bool {
+        self.include.is_some() || self.exclude.is_some()
+    }
+
+    /// True if the line filters keep the line with this content.
+    pub fn keeps(&self, content: &[u8]) -> bool {
+        self.include.as_ref().is_none_or(|m| m.is_match(content))
+            && !self.exclude.as_ref().is_some_and(|m| m.is_match(content))
+    }
+
+    /// Counts `n` output lines that the line filters keep (`-c` of output
+    /// lines when the engine does not keep the line bytes).
+    #[inline]
+    pub fn count_kept(&mut self, n: u64) {
+        self.out.n += n;
     }
 
     /// True if line numbers are printed, so engines must give exact numbers

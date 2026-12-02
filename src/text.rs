@@ -223,8 +223,11 @@ impl<'a> Engine<'a> {
                             _ => usize::MAX,
                         },
                         invert: opts.invert,
-                        emit: sink.wants_lines(),
+                        emit: sink.wants_lines() && !sink.counts_lines(),
+                        tally: sink.counts_lines(),
+                        filtered: sink.counts_lines() && sink.has_filters(),
                         lines: Vec::new(),
+                        wide: Vec::new(),
                         stack: Vec::new(),
                         owned: Vec::new(),
                         base: 0,
@@ -274,7 +277,7 @@ struct Stream<'a> {
     /// Output the other lines (`-v`).
     emit_other: bool,
     /// Indentation of the header of the open section.
-    open: Option<usize>,
+    open: Option<u64>,
     /// Blank lines inside the open section that wait for the next non-blank
     /// line: they belong to the section only if the section continues.
     pending: bool,
@@ -432,17 +435,22 @@ impl Stream<'_> {
 /// One line of the current top-level block: 8 bytes.
 #[derive(Clone, Copy)]
 struct BlockLine {
-    /// Indentation (saturated below `BLANK`), or `BLANK`.
+    /// Indentation, or `WIDE` (the exact indentation is in `Blocks::wide`),
+    /// or `BLANK`.
     indent: u32,
-    /// `MATCHED` and `SELECTED`.
+    /// `MATCHED`, `SELECTED` and `KEPT`.
     flags: u8,
 }
 
 const BLANK: u32 = u32::MAX;
+/// The indentation is `u32::MAX - 1` or more.
+const WIDE: u32 = u32::MAX - 1;
 /// The line matches a section pattern (the `:` mark of `-n`).
 const MATCHED: u8 = 1;
 /// A match selects the section of this line.
 const SELECTED: u8 = 2;
+/// The line filters keep the line (set only when `Blocks::filtered`).
+const KEPT: u8 = 4;
 
 /// `-p` and `-t`: a line can select the section of an earlier line, so the
 /// lines of the current top-level block are held until the block ends. A
@@ -454,10 +462,15 @@ struct Blocks<'a> {
     /// Levels up from a match to the selected ancestor (`usize::MAX`: top).
     level: usize,
     invert: bool,
-    /// Output lines; false when only sections are counted. Then the block
-    /// bytes are not kept.
+    /// Output lines; false with `-c`. Then the block bytes are not kept.
     emit: bool,
+    /// Count the output lines (`-v -c`).
+    tally: bool,
+    /// `tally` with line filters: each line has its `KEPT` flag.
+    filtered: bool,
     lines: Vec<BlockLine>,
+    /// Line indices and exact indentations of the `WIDE` lines, in order.
+    wide: Vec<(usize, u64)>,
     /// The open sections: indices of the ancestors of the next line.
     stack: Vec<usize>,
     /// Block bytes from earlier chunks.
@@ -509,22 +522,35 @@ impl Blocks<'_> {
                 if self.lines.is_empty() {
                     // A blank line before the first block belongs to no
                     // block (spec 4.3): print it at once (-v) or drop it.
-                    if self.invert && self.emit {
+                    if self.invert && (self.emit || self.tally) {
                         sink.lines(&chunk[at..end], *lineno, false)?;
                     }
                 } else {
+                    let flags = if self.filtered {
+                        kept(&chunk[at..end], sink)
+                    } else {
+                        0
+                    };
                     self.lines.push(BlockLine {
                         indent: BLANK,
-                        flags: 0,
+                        flags,
                     });
                 }
                 *lineno += 1;
                 at = end;
                 continue;
             };
-            let width = width.min(BLANK as usize - 1) as u32;
+            // A `WIDE` record is `WIDE` or more, so the comparison of the
+            // records is exact unless both are `WIDE`; then the exact widths
+            // decide.
+            let indent = if width < u64::from(WIDE) {
+                width as u32
+            } else {
+                WIDE
+            };
             while let Some(&open) = self.stack.last() {
-                if self.lines[open].indent < width {
+                let o = self.lines[open].indent;
+                if o < indent || (o == WIDE && indent == WIDE && self.wide_width(open) < width) {
                     break;
                 }
                 self.stack.pop();
@@ -547,10 +573,14 @@ impl Blocks<'_> {
             let needed =
                 numbers || depth == 0 || self.selected_depth > depth.saturating_sub(self.level);
             let matched = needed && search.is_match_at(at, end);
-            self.lines.push(BlockLine {
-                indent: width,
-                flags: if matched { MATCHED } else { 0 },
-            });
+            if indent == WIDE {
+                self.wide.push((index, width));
+            }
+            let mut flags = if matched { MATCHED } else { 0 };
+            if self.filtered {
+                flags |= kept(&chunk[at..end], sink);
+            }
+            self.lines.push(BlockLine { indent, flags });
             if matched {
                 let target_pos = depth.saturating_sub(self.level);
                 let target = if depth == 0 {
@@ -572,6 +602,13 @@ impl Blocks<'_> {
         Ok(())
     }
 
+    /// The exact indentation of the `WIDE` line `index`.
+    #[cold]
+    fn wide_width(&self, index: usize) -> u64 {
+        let at = self.wide.partition_point(|&(i, _)| i < index);
+        self.wide[at].1
+    }
+
     /// Outputs the current block. `tail` ends where the block ends; the
     /// block bytes start at `self.base` in it (after `self.owned`).
     fn end_block<W: Write>(&mut self, tail: &[u8], sink: &mut Sink<W>) -> io::Result<()> {
@@ -591,10 +628,29 @@ impl Blocks<'_> {
             // output as it is, and without -v nothing.
             if self.invert {
                 sink.lines(bytes, self.first_lineno, false)?;
+                if self.tally {
+                    sink.count_kept(count_kept(&self.lines, self.filtered));
+                }
             }
             self.drop_block();
             return Ok(());
         }
+        if self.tally {
+            self.walk::<true, W>(bytes, sink)?;
+        } else {
+            self.walk::<false, W>(bytes, sink)?;
+        }
+        self.drop_block();
+        Ok(())
+    }
+
+    /// Outputs a block with a selection. `TALLY`: count the output lines
+    /// (`-v -c`) from the records; there are no block bytes.
+    fn walk<const TALLY: bool, W: Write>(
+        &self,
+        bytes: &[u8],
+        sink: &mut Sink<W>,
+    ) -> io::Result<()> {
         let mut out = BlockOutput {
             bytes,
             emit: self.emit,
@@ -606,38 +662,61 @@ impl Blocks<'_> {
             lineno: self.first_lineno,
         };
         // Indentation of the outermost open selected section: a later
-        // non-blank line is in the union while it is deeper.
+        // non-blank line is in the union while it is deeper. `cover_wide`
+        // is its exact width if it is `WIDE`.
         let mut cover: Option<u32> = None;
+        let mut cover_wide = 0;
         // Blank lines that wait for the next non-blank line.
         let mut blanks = 0;
-        for line in &self.lines {
+        let mut wide = self.wide.iter();
+        let mut kept = 0;
+        for (i, line) in self.lines.iter().enumerate() {
             if line.indent == BLANK {
                 blanks += 1;
                 continue;
             }
-            let continues = cover.is_some_and(|c| line.indent > c);
+            let exact = if line.indent == WIDE {
+                wide.next().expect("a WIDE line has an entry").1
+            } else {
+                0
+            };
+            let continues = cover.is_some_and(|c| {
+                line.indent > c || (c == WIDE && line.indent == WIDE && exact > cover_wide)
+            });
             // Blank lines belong to a section only if it continues.
             out.lines(blanks, continues != self.invert, false, sink)?;
+            if TALLY && continues != self.invert {
+                kept += count_kept(&self.lines[i - blanks..i], self.filtered);
+            }
             blanks = 0;
             if !continues {
                 cover = None;
                 if line.flags & SELECTED != 0 {
                     sink.section();
                     cover = Some(line.indent);
+                    cover_wide = exact;
                 }
             }
             let inside = cover.is_some();
             out.lines(1, inside != self.invert, line.flags & MATCHED != 0, sink)?;
+            if TALLY && inside != self.invert {
+                kept += count_kept(&self.lines[i..=i], self.filtered);
+            }
         }
         out.lines(blanks, self.invert, false, sink)?;
-        out.finish(sink)?;
-        self.drop_block();
-        Ok(())
+        if TALLY {
+            if self.invert {
+                kept += count_kept(&self.lines[self.lines.len() - blanks..], self.filtered);
+            }
+            sink.count_kept(kept);
+        }
+        out.finish(sink)
     }
 
     /// Forgets the current block.
     fn drop_block(&mut self) {
         self.lines.clear();
+        self.wide.clear();
         self.stack.clear();
         self.owned.clear();
         self.selected_any = false;
@@ -728,6 +807,24 @@ impl BlockOutput<'_> {
     }
 }
 
+/// The `KEPT` flag of a line (`Blocks::filtered`). Out of line: the hot
+/// loop of the block engine does not need the filter code.
+#[cold]
+#[inline(never)]
+fn kept<W: Write>(line: &[u8], sink: &Sink<W>) -> u8 {
+    if sink.keeps(content(line)) { KEPT } else { 0 }
+}
+
+/// Output lines that the line filters keep among `lines` (`-v -c`); with
+/// no filters, all of them.
+fn count_kept(lines: &[BlockLine], filtered: bool) -> u64 {
+    if filtered {
+        lines.iter().filter(|l| l.flags & KEPT != 0).count() as u64
+    } else {
+        lines.len() as u64
+    }
+}
+
 /// Start of the last column-0 non-blank line that starts in `from..=to`
 /// (`from` and `to` are line starts or the end of `chunk`).
 fn last_column0_line(chunk: &[u8], from: usize, to: usize) -> Option<usize> {
@@ -754,7 +851,7 @@ fn last_column0_line(chunk: &[u8], from: usize, to: usize) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::matcher::MatchOptions;
-    use crate::sink::SinkOptions;
+    use crate::sink::{Count, SinkOptions};
 
     fn options(matcher: &Matcher, select: Select, invert: bool) -> TextOptions<'_> {
         TextOptions {
@@ -802,6 +899,50 @@ mod tests {
                 drop(sink);
                 let want: &[u8] = if invert { b"\n \n\t\n\n" } else { b"" };
                 assert_eq!(out, want, "{select:?} invert={invert}");
+            }
+        }
+    }
+
+    /// Review 01b, defect 6: `-v -c` with -p/-t counts the output lines of
+    /// a block without the block bytes, with and without line filters.
+    #[test]
+    fn inverted_count_does_not_hold_block_bytes() {
+        let m = Matcher::new(&["x".into()], MatchOptions::default()).unwrap();
+        let filter = |p: &str| Some(Matcher::new(&[p.into()], MatchOptions::default()).unwrap());
+        // Blocks "r a b (blank)" (no match) and "q c x". -v outputs the
+        // first block and, with -p, q.
+        for select in [Select::Parent(1), Select::Top] {
+            let parent = select == Select::Parent(1);
+            let cases = [
+                (None, None, if parent { "5\n" } else { "4\n" }),
+                (filter("a|q"), None, if parent { "2\n" } else { "1\n" }),
+                (None, filter("b"), if parent { "4\n" } else { "3\n" }),
+                (filter("a|b|r"), filter("b"), "2\n"),
+            ];
+            for (include, exclude, want) in cases {
+                let mut out = Vec::new();
+                let opts = SinkOptions {
+                    include,
+                    exclude,
+                    count: Some(Count::Lines),
+                    ..SinkOptions::default()
+                };
+                let mut sink = Sink::new(&mut out, opts);
+                sink.start_file(b"-");
+                let opts = options(&m, select, true);
+                let mut engine = Engine::new(&opts, &sink);
+                engine.chunk(b"r\n a\n", &mut sink).unwrap();
+                engine.chunk(b" b\n\nq\n c\n", &mut sink).unwrap();
+                engine.chunk(b"  x\n", &mut sink).unwrap();
+                let Kind::Blocks(blocks) = &engine.kind else {
+                    panic!("block engine expected");
+                };
+                assert!(blocks.owned.is_empty(), "{select:?}");
+                engine.finish(&mut sink).unwrap();
+                drop(engine);
+                sink.end_file().unwrap();
+                drop(sink);
+                assert_eq!(String::from_utf8(out).unwrap(), want, "{select:?}");
             }
         }
     }

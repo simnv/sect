@@ -24,10 +24,12 @@ pub fn content(line: &[u8]) -> &[u8] {
 }
 
 /// Display width of the leading spaces and tabs, or `None` for a blank line.
-/// A tab advances to the next multiple of `tab`.
+/// A tab advances to the next multiple of `tab`. The width is exact: it is
+/// at most 255 times the line length, far below `u64::MAX` for any input.
 #[inline]
-pub fn indent(content: &[u8], tab: usize) -> Option<usize> {
-    let mut col = 0usize;
+pub fn indent(content: &[u8], tab: usize) -> Option<u64> {
+    let tab = tab as u64;
+    let mut col = 0u64;
     for &b in content {
         match b {
             b' ' => col = col.saturating_add(1),
@@ -98,7 +100,7 @@ mod tests {
                 for &b in s.iter().take_while(|&&b| b == b' ' || b == b'\t') {
                     col += if b == b' ' { 1 } else { tab - col % tab };
                 }
-                assert_eq!(indent(s, tab), Some(col), "tab {tab}, {s:?}");
+                assert_eq!(indent(s, tab), Some(col as u64), "tab {tab}, {s:?}");
                 widths.push(col);
             }
             // The order of two indentations is the order of their columns.

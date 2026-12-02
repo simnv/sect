@@ -162,6 +162,10 @@ fn execute(cfg: &Config) -> u8 {
             Ok(()) => {}
             Err(text::Error::Input(e)) => {
                 // No count line for an input with a read error (spec 4.5).
+                // The output so far comes before the message (spec 5).
+                if let Err(e) = sink.flush() {
+                    return output_error(&e);
+                }
                 report(&[&label, b": ", message(&e).as_bytes()]);
                 any_error = true;
                 continue;
