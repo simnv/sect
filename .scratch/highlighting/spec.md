@@ -158,10 +158,11 @@ Built-in themes only (no theme files in 0.2.0):
 
 ### 9.3 Light or dark
 
-- Only when highlighting is on, stdout is a terminal, and the theme is a family name or the default: ask the terminal for its background color (OSC 11). Use the DA1 trick (as `terminal-colorsaurus` does) so that a terminal without OSC 11 support answers at once.
-- The query must never hang, never print to the output, and never stop a background job (`SIGTTOU`). Worst case: 100 ms. On error or timeout: use `COLORFGBG` if set, else dark.
-- No query when `--theme`/`SECT_THEME` names a variant, when stdout is not a terminal, or when `TERM=dumb`.
-- The `terminal-colorsaurus` crate (MIT OR Apache-2.0) is allowed.
+Ruling after the security audit (`reports/11-security-*.md`, user decision 2026-12-02): `sect` never queries the terminal. No OSC 11, no raw mode, no terminal input.
+
+- A family name (`sect`, `solarized`, `gruvbox`, and the default) picks its light variant when `COLORFGBG` names a light background, else its dark variant.
+- `--theme` and `SECT_THEME` name a variant directly (for example `SECT_THEME=sect-light` in the shell profile of a light terminal).
+- A value of `COLORFGBG` that cannot be parsed means dark. A `SECT_THEME` value that is not valid UTF-8 or not a theme name gives one warning (control characters escaped) and the default.
 
 ## 10. Changes to the product spec
 
@@ -173,7 +174,7 @@ Built-in themes only (no theme files in 0.2.0):
 - Highlighting speed: at least 100 MB/s of printed output for each syntax (all lines printed, `--highlight always`, output to `/dev/null`).
 - Context cost: on the M1 sparse text benchmark and on the M2 JSON benchmark, a run with `--highlight always` (output to `/dev/null`) keeps at least 80% of the throughput of `--highlight never --color always`.
 - Off: no change to the 0.1 gates.
-- Start-up: no added cost when stdout is not a terminal; at most the query time of 9.3 when it is.
+- Start-up: no measurable added cost.
 - Binary size: at most 600 KB more than 0.1.0 (2.9 MB).
 - Every scanner is linear in time on hostile input (long lines, many quotes, deep nesting, a missing banner delimiter).
 
