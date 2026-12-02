@@ -1,0 +1,5 @@
+{
+  "caf\u00e9"
+    : [{"quote": "example \"value\""}, -2.5e+4, true, false, null],
+  "done": {}
+}

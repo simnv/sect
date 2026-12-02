@@ -60,8 +60,10 @@ where
             Ok(()) => 0,
             Err(e) => output_error(&e),
         },
-        // TODO(issue 02): Print the built-in theme names.
-        Ok(Action::ThemeList) => 0,
+        Ok(Action::ThemeList) => match highlight::list_themes(&mut io::stdout().lock()) {
+            Ok(()) => 0,
+            Err(e) => output_error(&e),
+        },
         Ok(Action::ThirdPartyNotices) => print(include_str!("../THIRD-PARTY-NOTICES")),
         Err(msg) => {
             report(&[msg.as_bytes(), b"\nTry 'sect --help' for more information."]);
@@ -216,6 +218,8 @@ fn execute(cfg: &Config) -> u8 {
         },
         highlight_skip_blank,
         syntax_highlight: use_syntax.then_some(cfg.syntax),
+        theme: use_syntax
+            .then(|| highlight::theme_for_run(cfg.theme.as_deref(), cfg.color_depth, interactive)),
     };
     let structured = structured::Structured::new(cfg);
     let text = Text::new(TextOptions {

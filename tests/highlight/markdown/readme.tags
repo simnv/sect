@@ -74,17 +74,17 @@ Given [code]`compose.yml`[/]:
 
 [comment]<!-- example-file: compose.yml -->[/]
 [punctuation]```[/][tag]yaml[/]
-services:
-  # Web frontend
-  web:
-    image: nginx:1.27
-    ports:
-      - "8080:80"
-  # Primary database
-  db:
-    image: postgres:17
-    environment:
-      POSTGRES_DB: app
+[key]services[/][punctuation]:[/]
+  [comment]# Web frontend[/]
+  [key]web[/][punctuation]:[/]
+    [key]image[/][punctuation]:[/] [string]nginx:1.27[/]
+    [key]ports[/][punctuation]:[/]
+      [punctuation]-[/] [string]"8080:80"[/]
+  [comment]# Primary database[/]
+  [key]db[/][punctuation]:[/]
+    [key]image[/][punctuation]:[/] [string]postgres:17[/]
+    [key]environment[/][punctuation]:[/]
+      [key]POSTGRES_DB[/][punctuation]:[/] [string]app[/]
 [punctuation]```[/]
 
 Select the parent service block, keeping original indentation and leading comments:
@@ -95,26 +95,26 @@ sect -p postgres compose.yml
 [punctuation]```[/]
 
 [punctuation]```[/][tag]yaml[/]
-  # Primary database
-  db:
-    image: postgres:17
-    environment:
-      POSTGRES_DB: app
+  [comment]# Primary database[/]
+  [key]db[/][punctuation]:[/]
+    [key]image[/][punctuation]:[/] [string]postgres:17[/]
+    [key]environment[/][punctuation]:[/]
+      [key]POSTGRES_DB[/][punctuation]:[/] [string]app[/]
 [punctuation]```[/]
 
 Given [code]`config.toml`[/]:
 
 [comment]<!-- example-file: config.toml -->[/]
 [punctuation]```[/][tag]toml[/]
-[server]
-host = "0.0.0.0"
-port = 8080
+[punctuation][[/][key]server[/][punctuation]][/]
+[key]host[/] [punctuation]=[/] [string]"0.0.0.0"[/]
+[key]port[/] [punctuation]=[/] [number]8080[/]
 
-[server.tls]
-cert = "/etc/ssl/app.pem"
+[punctuation][[/][key]server[/][punctuation].[/][key]tls[/][punctuation]][/]
+[key]cert[/] [punctuation]=[/] [string]"/etc/ssl/app.pem"[/]
 
-[logging]
-level = "info"
+[punctuation][[/][key]logging[/][punctuation]][/]
+[key]level[/] [punctuation]=[/] [string]"info"[/]
 [punctuation]```[/]
 
 Selecting a TOML table includes its sub-tables:
@@ -125,23 +125,23 @@ sect -k server config.toml
 [punctuation]```[/]
 
 [punctuation]```[/][tag]toml[/]
-[server]
-host = "0.0.0.0"
-port = 8080
-[server.tls]
-cert = "/etc/ssl/app.pem"
+[punctuation][[/][key]server[/][punctuation]][/]
+[key]host[/] [punctuation]=[/] [string]"0.0.0.0"[/]
+[key]port[/] [punctuation]=[/] [number]8080[/]
+[punctuation][[/][key]server[/][punctuation].[/][key]tls[/][punctuation]][/]
+[key]cert[/] [punctuation]=[/] [string]"/etc/ssl/app.pem"[/]
 [punctuation]```[/]
 
 Given [code]`app.xml`[/]:
 
 [comment]<!-- example-file: app.xml -->[/]
 [punctuation]```[/][tag]xml[/]
-<config>
-  <cache name="redis" port="6379">
-    <timeout>5s</timeout>
-  </cache>
-  <metrics enabled="false"/>
-</config>
+[punctuation]<[/][tag]config[/][punctuation]>[/]
+  [punctuation]<[/][tag]cache[/] [key]name[/][punctuation]=[/][string]"redis"[/] [key]port[/][punctuation]=[/][string]"6379"[/][punctuation]>[/]
+    [punctuation]<[/][tag]timeout[/][punctuation]>[/][string]5s[/][punctuation]</[/][tag]timeout[/][punctuation]>[/]
+  [punctuation]</[/][tag]cache[/][punctuation]>[/]
+  [punctuation]<[/][tag]metrics[/] [key]enabled[/][punctuation]=[/][string]"false"[/][punctuation]/>[/]
+[punctuation]</[/][tag]config[/][punctuation]>[/]
 [punctuation]```[/]
 
 Match an attribute value and select its enclosing element ([code]`-p`[/]):
@@ -152,9 +152,9 @@ sect -p redis app.xml
 [punctuation]```[/]
 
 [punctuation]```[/][tag]xml[/]
-  <cache name="redis" port="6379">
-    <timeout>5s</timeout>
-  </cache>
+  [punctuation]<[/][tag]cache[/] [key]name[/][punctuation]=[/][string]"redis"[/] [key]port[/][punctuation]=[/][string]"6379"[/][punctuation]>[/]
+    [punctuation]<[/][tag]timeout[/][punctuation]>[/][string]5s[/][punctuation]</[/][tag]timeout[/][punctuation]>[/]
+  [punctuation]</[/][tag]cache[/][punctuation]>[/]
 [punctuation]```[/]
 
 [keyword]###[/] [heading]Indented text[/]
@@ -257,19 +257,19 @@ Given [code]`service.json`[/]:
 
 [comment]<!-- example-file: service.json -->[/]
 [punctuation]```[/][tag]json[/]
-{
-  "http": {
-    "port": 8080,
-    "tls": {
-      "enabled": true,
-      "cert": "/etc/ssl/app.pem"
-    }
-  },
-  "database": {
-    "host": "db.internal",
-    "port": 5432
-  }
-}
+[punctuation]{[/]
+  [key]"http"[/][punctuation]:[/] [punctuation]{[/]
+    [key]"port"[/][punctuation]:[/] [number]8080[/][punctuation],[/]
+    [key]"tls"[/][punctuation]:[/] [punctuation]{[/]
+      [key]"enabled"[/][punctuation]:[/] [literal]true[/][punctuation],[/]
+      [key]"cert"[/][punctuation]:[/] [string]"/etc/ssl/app.pem"[/]
+    [punctuation]}[/]
+  [punctuation]},[/]
+  [key]"database"[/][punctuation]:[/] [punctuation]{[/]
+    [key]"host"[/][punctuation]:[/] [string]"db.internal"[/][punctuation],[/]
+    [key]"port"[/][punctuation]:[/] [number]5432[/]
+  [punctuation]}[/]
+[punctuation]}[/]
 [punctuation]```[/]
 
 Match a key ([code]`-k`[/]) and print its original source lines:
@@ -304,8 +304,8 @@ Given [code]`events.jsonl`[/]:
 
 [comment]<!-- example-file: events.jsonl -->[/]
 [punctuation]```[/][tag]jsonl[/]
-{"level":"info","service":"api","msg":"started"}
-{"level":"error","service":"worker","error":{"code":504,"msg":"timeout"}}
+[punctuation]{[/][key]"level"[/][punctuation]:[/][string]"info"[/][punctuation],[/][key]"service"[/][punctuation]:[/][string]"api"[/][punctuation],[/][key]"msg"[/][punctuation]:[/][string]"started"[/][punctuation]}[/]
+[punctuation]{[/][key]"level"[/][punctuation]:[/][string]"error"[/][punctuation],[/][key]"service"[/][punctuation]:[/][string]"worker"[/][punctuation],[/][key]"error"[/][punctuation]:{[/][key]"code"[/][punctuation]:[/][number]504[/][punctuation],[/][key]"msg"[/][punctuation]:[/][string]"timeout"[/][punctuation]}}[/]
 [punctuation]```[/]
 
 Select the top-level member matching [code]`timeout`[/] in each JSON Lines record:
@@ -342,10 +342,10 @@ sect -k tls -o yaml service.json
 [punctuation]```[/]
 
 [punctuation]```[/][tag]yaml[/]
-http:
-  tls:
-    enabled: true
-    cert: "/etc/ssl/app.pem"
+[key]http[/][punctuation]:[/]
+  [key]tls[/][punctuation]:[/]
+    [key]enabled[/][punctuation]:[/] [literal]true[/]
+    [key]cert[/][punctuation]:[/] [string]"/etc/ssl/app.pem"[/]
 [punctuation]```[/]
 
 Convert a selected YAML block to pretty-printed JSON:
@@ -356,16 +356,16 @@ sect -p postgres -o json --pretty compose.yml
 [punctuation]```[/]
 
 [punctuation]```[/][tag]json[/]
-{
-  "services": {
-    "db": {
-      "image": "postgres:17",
-      "environment": {
-        "POSTGRES_DB": "app"
-      }
-    }
-  }
-}
+[punctuation]{[/]
+  [key]"services"[/][punctuation]:[/] [punctuation]{[/]
+    [key]"db"[/][punctuation]:[/] [punctuation]{[/]
+      [key]"image"[/][punctuation]:[/] [string]"postgres:17"[/][punctuation],[/]
+      [key]"environment"[/][punctuation]:[/] [punctuation]{[/]
+        [key]"POSTGRES_DB"[/][punctuation]:[/] [string]"app"[/]
+      [punctuation]}[/]
+    [punctuation]}[/]
+  [punctuation]}[/]
+[punctuation]}[/]
 [punctuation]```[/]
 
 Convert a selected JSON Lines record to pruned JSON:
@@ -376,7 +376,7 @@ sect -t timeout -o json events.jsonl
 [punctuation]```[/]
 
 [punctuation]```[/][tag]json[/]
-{"error":{"code":504,"msg":"timeout"}}
+[punctuation]{[/][key]"error"[/][punctuation]:{[/][key]"code"[/][punctuation]:[/][number]504[/][punctuation],[/][key]"msg"[/][punctuation]:[/][string]"timeout"[/][punctuation]}}[/]
 [punctuation]```[/]
 
 Convert a selected JSON member to TOML:
@@ -387,11 +387,11 @@ sect -k http -o toml service.json
 [punctuation]```[/]
 
 [punctuation]```[/][tag]toml[/]
-[http]
-port = 8080
-[http.tls]
-enabled = true
-cert = "/etc/ssl/app.pem"
+[punctuation][[/][key]http[/][punctuation]][/]
+[key]port[/] [punctuation]=[/] [number]8080[/]
+[punctuation][[/][key]http[/][punctuation].[/][key]tls[/][punctuation]][/]
+[key]enabled[/] [punctuation]=[/] [literal]true[/]
+[key]cert[/] [punctuation]=[/] [string]"/etc/ssl/app.pem"[/]
 [punctuation]```[/]
 
 [keyword]##[/] [heading]Usage and options[/]

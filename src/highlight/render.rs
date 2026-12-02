@@ -3,48 +3,10 @@ use std::{
     ops::Range,
 };
 
-use super::{Class, Span};
+use super::{Span, Theme};
 use crate::lines::content;
 
 const RESET: &[u8] = b"\x1b[0m";
-
-/// A built-in theme. Issue 02 adds themes and color-depth mapping.
-pub struct Theme;
-
-impl Theme {
-    pub const DARK: Self = Self;
-
-    pub fn style(&self, class: Class) -> &'static [u8] {
-        use Class::*;
-        match class {
-            Comment | Secret => b"\x1b[2;38;2;133;147;161m",
-            Keyword | Tag | ListMarker => b"\x1b[38;2;122;162;247m",
-            Section | Heading => b"\x1b[1;38;2;122;162;247m",
-            Negation | StateDown | LogError => b"\x1b[38;2;247;118;142m",
-            StateUp | LogInfo => b"\x1b[38;2;158;206;106m",
-            Interface | Address | Mac | Key => b"\x1b[38;2;125;207;255m",
-            Number | Literal | LogWarn => b"\x1b[38;2;224;175;104m",
-            String | Code => b"\x1b[38;2;180;222;127m",
-            Prompt | Time | LogDebug => b"\x1b[38;2;187;154;247m",
-            Url | Link => b"\x1b[4;38;2;125;207;255m",
-            Punctuation => b"\x1b[38;2;170;181;202m",
-            Emphasis => b"\x1b[3m",
-            Strong => b"\x1b[1m",
-        }
-    }
-
-    pub fn hit(&self) -> &'static [u8] {
-        b"\x1b[1;38;2;255;255;255;48;2;135;37;54m"
-    }
-
-    pub fn file_header(&self) -> &'static [u8] {
-        b"\x1b[1;38;2;180;220;255m"
-    }
-
-    pub fn line_number(&self) -> &'static [u8] {
-        b"\x1b[38;2;133;147;161m"
-    }
-}
 
 pub(crate) fn write_style(
     w: &mut (impl Write + ?Sized),

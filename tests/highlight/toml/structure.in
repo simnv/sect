@@ -1,0 +1,15 @@
+# Example service.
+title = "Read \"me\""
+clock = 1979-05-27 07:32:00Z
+[network."example.net"]
+enabled = true
+count = 0xFE_01
+range = [1_000, -2.5e+4, +inf]
+source = { name = 'example', ip = "192.0.2.1" }
+script = """
+# This line is a string.
+\
+end"""""
+text = '''
+Do not treat \ as an escape.
+'''

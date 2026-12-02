@@ -1,0 +1,24 @@
+%YAML 1.2
+---
+# Example service.
+base: &base {enabled: True, "port":443, empty: ~}
+reference: *base
+address: !!str 192.0.2.1
+security: !<tag:example.org,2026:policy> strict
+items:
+  - name: 'example''s address'
+    flags: [null,
+      true, {count: +12, score: -2.5e+4}]
+    folded: >2- # Example header.
+      # This line is a string.
+      foo: bar
+    script: "first
+      # second"
+    url: https://example.net/#test
+    status: up
+&label anchored: |2-
+  # Example block after an anchor on a key.
+plain: [long
+    example:service # Example comment.
+  , next, {present, "alias":*base}]
+...

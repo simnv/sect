@@ -27,7 +27,7 @@ use std::path::Path;
 use encoding_rs::{Decoder, Encoding, UTF_8};
 
 use crate::encoding::{InputEncoding, is_utf16};
-use crate::highlight::{self, Syntax as ColorSyntax, Theme};
+use crate::highlight::{self, Syntax as ColorSyntax};
 use memchr::memrchr;
 
 use crate::cli::{Config, Format, OutputFormat};
@@ -610,9 +610,10 @@ impl<'c> Structured<'c> {
                                 " ",
                             );
                             if sink.syntax_highlighting() {
+                                let style = sink.theme().file_header();
                                 highlight::write_style(
                                     sink.writer_mut(),
-                                    Theme::DARK.file_header(),
+                                    style,
                                     &[b"# ==> ", name.as_bytes(), b" <=="],
                                 )?;
                                 sink.writer_mut().write_all(b"\n")?;
@@ -624,9 +625,11 @@ impl<'c> Structured<'c> {
                             }
                         }
                         if sink.syntax_highlighting() {
+                            let theme = sink.theme();
                             let mut writer = highlight::Converted::new(
                                 sink.writer_mut(),
                                 ColorSyntax::for_output(format),
+                                theme,
                                 options.line_buffered,
                             );
                             document.write(

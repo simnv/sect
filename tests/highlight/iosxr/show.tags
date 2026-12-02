@@ -1,0 +1,16 @@
+[prompt]RP/0/RP0/CPU0:ExampleXR#[/][keyword]show[/] running-config
+[comment]!! IOS XR Configuration 7.11.2[/]
+[keyword]hostname[/] ExampleXR
+[comment]![/]
+[section]interface[/] [interface]Hu0/0/0/1[/]
+ [keyword]description[/] [string]Example core[/]
+ [negation]no[/] [state-up]shutdown[/]
+[comment]![/]
+[section]router[/] bgp [number]64496[/]
+ [keyword]neighbor[/] [address]203.0.113.2[/]
+  [keyword]remote-as[/] [number]64497[/]
+ [comment]![/]
+[comment]![/]
+[keyword]end[/]
+[prompt]RP/0/RP0/CPU0:ExampleXR(config)#[/][keyword]commit[/]
+[prompt]RP/0/RP0/CPU0:ExampleXR#[/]
