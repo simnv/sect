@@ -23,16 +23,19 @@ anstream = "1.0.0"
 encoding_rs = "0.8.35"
 ignore = "0.4.35"
 lexopt = "0.3.2"
+libyaml-safer = "0.3.0"
 memchr = "2.8.3"
 quick-xml = "0.42.0"
 regex-automata = "0.4.19"
 regex-syntax = "0.8.12"
+serde_core = "1.0.228"
+serde_json = { version = "1.0.154", features = ["raw_value"] }
 toml_datetime = { version = "1.1.3", default-features = false }
 toml_parser = { version = "1.1.7", features = ["simd"] }
+toml_writer = "1.2.0"
 
 [dev-dependencies]
 regex = "1.13.2"
-serde_json = { version = "1.0.154", features = ["raw_value"] }
 
 [profile.release]
 opt-level = 3

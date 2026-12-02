@@ -1,0 +1,265 @@
+use std::io::Write;
+use std::ops::Range;
+use std::process::{Command, Output, Stdio};
+
+use sect_cli::format::{Query, Scope};
+use serde_json::{Value, json};
+
+fn sect(args: &[&str], input: &[u8]) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sect"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 as usize % n
+    }
+
+    fn document(&mut self, depth: usize, start: usize) -> (String, Node) {
+        let mut source = String::new();
+        let children = match if depth == 0 { 0 } else { self.below(3) } {
+            1 => {
+                source.push_str("{ ");
+                let mut entries = Vec::new();
+                for i in 0..self.below(5) {
+                    if i != 0 {
+                        source.push_str(", ");
+                    }
+                    let key = format!("{}_{i}", if self.below(3) == 0 { "hit" } else { "é" });
+                    let member_start = start + source.len();
+                    source.push_str(&json!(key).to_string());
+                    source.push_str(" : ");
+                    let (value, mut node) = self.document(depth - 1, start + source.len());
+                    source.push_str(&value);
+                    node.span.start = member_start;
+                    entries.push((key, node));
+                }
+                source.push_str(" }");
+                Children::Object(entries)
+            }
+            2 => {
+                source.push_str("[ ");
+                let mut entries = Vec::new();
+                for i in 0..self.below(5) {
+                    if i != 0 {
+                        source.push_str(", ");
+                    }
+                    let (value, node) = self.document(depth - 1, start + source.len());
+                    source.push_str(&value);
+                    entries.push(node);
+                }
+                source.push_str(" ]");
+                Children::Array(entries)
+            }
+            _ => {
+                source.push_str(match self.below(6) {
+                    0 => "null",
+                    1 => "true",
+                    2 => "-12.25",
+                    3 => r#""hi\u0074""#,
+                    4 => r#""hit""#,
+                    _ => r#""hi""#,
+                });
+                Children::Scalar
+            }
+        };
+        let node = Node {
+            span: start..start + source.len(),
+            value: serde_json::from_str(&source).unwrap(),
+            children,
+        };
+        (source, node)
+    }
+}
+
+struct Node {
+    span: Range<usize>,
+    value: Value,
+    children: Children,
+}
+
+enum Children {
+    Scalar,
+    Array(Vec<Node>),
+    Object(Vec<(String, Node)>),
+}
+
+impl Node {
+    // The generator knows each source range and corresponding value. The
+    // oracle uses engine ranges directly, never the converter's second parse.
+    fn project(&self, spans: &[Range<usize>], invert: bool) -> Option<Value> {
+        if spans.contains(&self.span) {
+            return (!invert).then(|| self.value.clone());
+        }
+        match &self.children {
+            Children::Scalar => invert.then(|| self.value.clone()),
+            Children::Array(children) => {
+                let children: Vec<_> = children
+                    .iter()
+                    .filter_map(|child| child.project(spans, invert))
+                    .collect();
+                (invert || !children.is_empty()).then_some(Value::Array(children))
+            }
+            Children::Object(children) => {
+                let children: serde_json::Map<_, _> = children
+                    .iter()
+                    .filter_map(|(key, child)| Some((key.clone(), child.project(spans, invert)?)))
+                    .collect();
+                (invert || !children.is_empty()).then_some(Value::Object(children))
+            }
+        }
+    }
+}
+
+#[test]
+fn random_json_paths_and_values_follow_engine_ranges() {
+    let mut rng = Random(0x56c2_5a9a_7b1f_f28d);
+    for i in 0..192 {
+        let (source, root) = rng.document(5, 0);
+        let (mode, scope) = match i % 4 {
+            0 => (None, Scope::Own),
+            1 => (Some("-p"), Scope::Parent(1)),
+            2 => (Some("-p2"), Scope::Parent(2)),
+            _ => (Some("-t"), Scope::Top),
+        };
+        let invert = i % 8 >= 4;
+        let mut args = vec!["-f", "json", "-o", "json", "hit"];
+        args.extend(mode);
+        if invert {
+            args.push("-v");
+        }
+        let query = Query {
+            is_match: &|text| text.windows(3).any(|w| w == b"hit"),
+            keys: true,
+            values: true,
+            scope,
+        };
+        let selection = sect_cli::json::select(source.as_bytes(), &query);
+        assert!(selection.error.is_none());
+        let out = sect(&args, source.as_bytes());
+        let context = || {
+            format!(
+                "source {source:?}, args {args:?}, ranges {:?}",
+                selection.members
+            )
+        };
+        match root.project(&selection.members, invert) {
+            Some(expected) => {
+                assert_eq!(
+                    out.status.code(),
+                    Some(0),
+                    "{}, stderr {}",
+                    context(),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let actual = serde_json::from_slice::<Value>(&out.stdout)
+                    .unwrap_or_else(|e| panic!("{}: {e}", context()));
+                assert_eq!(actual, expected, "{}", context());
+            }
+            None => {
+                assert_eq!(out.status.code(), Some(1), "{}", context());
+                assert!(out.stdout.is_empty(), "{}", context());
+            }
+        }
+    }
+}
+
+#[test]
+fn conversion_uses_the_run_output_encoding() {
+    let input = |doc: &str| {
+        [0xff, 0xfe]
+            .into_iter()
+            .chain(doc.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect::<Vec<_>>()
+    };
+    let doc = input(r#"{"ключ":1,"skip":2}"#);
+    let args = ["-f", "json", "-o", "json", "--output-encoding=same", "ключ"];
+    let out = sect(&args, &doc);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.stdout, input("{\"ключ\":1}\n"));
+}
+
+#[test]
+fn toml_output_errors_explain_what_is_not_representable() {
+    for (doc, expected) in [(r#"{"a":null}"#, "null"), ("[1]", "table")] {
+        let out = sect(&["-f", "json", "-o", "toml", "."], doc.as_bytes());
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            error.contains("TOML") && error.contains(expected),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn deeply_nested_conversion_reports_an_error_without_overflowing() {
+    let doc = format!("{}1{}", "[".repeat(10_000), "]".repeat(10_000));
+    let out = sect(&["-f", "json", "-o", "json", "1"], doc.as_bytes());
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("nested too deeply"));
+}
+
+#[cfg(unix)]
+#[test]
+fn terminal_json_indents_by_default_and_compact_overrides() {
+    let script = r#"
+import errno, os, pty, subprocess, sys
+
+master, slave = pty.openpty()
+proc = subprocess.Popen([sys.argv[1], "-f", "json", "-o", "json", "^keep$", *sys.argv[2:]],
+                        stdin=subprocess.PIPE, stdout=slave)
+os.close(slave)
+proc.stdin.write(b'{"keep":{"x":1}}')
+proc.stdin.close()
+while True:
+    try:
+        buf = os.read(master, 8192)
+    except OSError as e:
+        if e.errno != errno.EIO:
+            raise
+        break
+    if not buf:
+        break
+    sys.stdout.buffer.write(buf)
+os.close(master)
+sys.exit(proc.wait())
+"#;
+    for (mode, expected) in [
+        (None, "{\n  \"keep\": {\n    \"x\": 1\n  }\n}\n"),
+        (Some("--compact"), "{\"keep\":{\"x\":1}}\n"),
+    ] {
+        let out = Command::new("python3")
+            .args(["-c", script, env!("CARGO_BIN_EXE_sect")])
+            .args(mode)
+            .output();
+        let out = match out {
+            Ok(out) => out,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => panic!("could not run the PTY probe: {error}"),
+        };
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap().replace("\r\n", "\n"),
+            expected
+        );
+    }
+}

@@ -10,6 +10,7 @@
 mod cisco;
 pub mod cli;
 pub mod color;
+mod convert;
 mod detect;
 mod emit;
 mod encoding;
@@ -160,7 +161,11 @@ fn execute(cfg: &Config) -> u8 {
         line_buffered: cfg.line_buffered,
         files_with_matches: cfg.files_with_matches,
         color: use_color,
-        highlight,
+        highlight: if cfg.output.is_none() {
+            highlight
+        } else {
+            None
+        },
         highlight_skip_blank,
     };
     let structured = structured::Structured::new(cfg);

@@ -517,7 +517,7 @@ impl<'i> Parser<'i, '_> {
     }
 }
 
-struct NormalizeLines<'a, 'i>(&'a mut Cow<'i, str>);
+pub(crate) struct NormalizeLines<'a, 'i>(pub(crate) &'a mut Cow<'i, str>);
 
 impl<'i> StringBuilder<'i> for NormalizeLines<'_, 'i> {
     fn clear(&mut self) {

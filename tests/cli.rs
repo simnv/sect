@@ -610,7 +610,7 @@ fn usage_errors_exit_2() {
             stderr(&out)
         );
     }
-    assert!(stderr(&sect(&["-o", "json", "p"], b"")).contains("not supported yet"));
+    assert!(stderr(&sect(&["-o", "json", "p"], b"")).contains("requires structured input"));
     assert!(stderr(&sect(&["-f", "yaml", "p"], b"")).contains("not supported yet"));
 }
 

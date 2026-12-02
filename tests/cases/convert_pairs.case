@@ -1,0 +1,158 @@
+=== json to json
+--- args
+-f
+json
+-o
+json
+^keep$
+--- input
+{"skip":0,"keep":{"z":2,"a":3}}
+--- expected
+{"keep":{"z":2,"a":3}}
+=== json to yaml
+--- args
+-f
+json
+-o
+yaml
+^keep$
+--- input
+{"skip":0,"keep":{"z":2,"a":3}}
+--- expected
+keep:
+  z: 2
+  a: 3
+=== json to toml
+--- args
+-f
+json
+-o
+toml
+^keep$
+--- input
+{"skip":0,"keep":{"z":2,"a":3}}
+--- expected
+keep = { z = 2, a = 3 }
+=== jsonl to json
+--- args
+-f
+jsonl
+-o
+json
+^keep$
+--- input
+{"keep":2,"skip":0}
+{"skip":0}
+{"keep":3,"skip":0}
+--- expected
+{"keep":2}
+{"keep":3}
+=== jsonl to yaml
+--- args
+-f
+jsonl
+-o
+yaml
+^keep$
+--- input
+{"keep":2,"skip":0}
+{"skip":0}
+{"keep":3,"skip":0}
+--- expected
+---
+keep: 2
+---
+keep: 3
+=== jsonl to toml
+--- args
+-f
+jsonl
+-o
+toml
+^keep$
+--- input
+{"keep":2,"skip":0}
+{"skip":0}
+{"keep":3,"skip":0}
+--- expected
+keep = 2
+# ---
+keep = 3
+=== toml to json
+--- args
+-f
+toml
+-o
+json
+^keep$
+--- input
+[srv]
+skip = 0
+keep = [2, 3]
+--- expected
+{"srv":{"keep":[2,3]}}
+=== toml to yaml
+--- args
+-f
+toml
+-o
+yaml
+^keep$
+--- input
+[srv]
+skip = 0
+keep = [2, 3]
+--- expected
+srv:
+  keep:
+  - 2
+  - 3
+=== toml to toml
+--- args
+-f
+toml
+-o
+toml
+^keep$
+--- input
+[srv]
+skip = 0
+keep = [2, 3]
+--- expected
+srv = { keep = [2, 3] }
+=== xml to json
+--- args
+-f
+xml
+-o
+json
+^keep$
+--- input
+<r><skip/><keep a="v">two</keep></r>
+--- expected
+{"r":{"keep":{"@a":"v","#text":"two"}}}
+=== xml to yaml
+--- args
+-f
+xml
+-o
+yaml
+^keep$
+--- input
+<r><skip/><keep a="v">two</keep></r>
+--- expected
+r:
+  keep:
+    "@a": v
+    "#text": two
+=== xml to toml
+--- args
+-f
+xml
+-o
+toml
+^keep$
+--- input
+<r><skip/><keep a="v">two</keep></r>
+--- expected
+r = { keep = { "@a" = "v", "#text" = "two" } }

@@ -27,10 +27,10 @@ use encoding_rs::{Decoder, Encoding, UTF_8};
 use crate::encoding::{InputEncoding, is_utf16};
 use memchr::memrchr;
 
-use crate::cli::{Config, Format};
+use crate::cli::{Config, Format, OutputFormat};
 use crate::detect::{self, Kind, SNIFF_LEN, Sniff};
 use crate::emit::{Emitter, LineCursor};
-use crate::format::{Query, Scope, Selection};
+use crate::format::{FormatError, Query, Scope, Selection};
 use crate::lines::{content, line_end};
 use crate::matcher::{MatchOptions, Matcher, Target};
 use crate::prefilter::Prefilter;
@@ -171,6 +171,12 @@ impl<'c> Structured<'c> {
             },
         };
         match kind {
+            None if self.cfg.output.is_some() => {
+                Route::Done(Err(text::Error::Input(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--output (-o) requires structured input",
+                ))))
+            }
             None => {
                 let prefix: &'p Vec<u8> = prefix;
                 Route::Text(prefix.as_slice().chain(source))
@@ -328,13 +334,22 @@ impl<'c> Structured<'c> {
         label: &[u8],
         sink: &mut Sink<W>,
     ) -> io::Result<()> {
-        let selection = self.select(kind, doc);
-        self.output(kind, doc, &selection, label, 1, sink)?;
+        if self.converting() {
+            let selection = self.select(kind, doc, self.cfg.strict || self.cfg.invert);
+            self.output_converted(kind, doc, &selection, label, 1, sink)?;
+        } else {
+            let selection = self.select(kind, doc, self.cfg.strict);
+            self.output(kind, doc, &selection, label, 1, sink)?;
+        }
         sink.chunk_done()
     }
 
+    fn converting(&self) -> bool {
+        self.cfg.output.is_some() && !self.cfg.count && !self.cfg.files_with_matches
+    }
+
     /// The engine result for one document; the prefilter can skip it.
-    fn select(&mut self, kind: Kind, doc: &[u8]) -> Selection {
+    fn select(&mut self, kind: Kind, doc: &[u8], strict: bool) -> Selection {
         if doc
             .iter()
             .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
@@ -345,7 +360,7 @@ impl<'c> Structured<'c> {
             .prefilter
             .as_ref()
             .is_none_or(|p| p.may_match(kind, doc, &mut self.scratch));
-        if !candidate && !self.cfg.strict {
+        if !candidate && !strict {
             return Selection::default();
         }
         let matcher = self.matcher.as_ref().expect("prepared");
@@ -381,11 +396,11 @@ impl<'c> Structured<'c> {
         sink: &mut Sink<W>,
     ) -> io::Result<()> {
         let comments = kind == Kind::Toml;
-        let upto = match &selection.error {
-            None => doc.len(),
-            Some(e) => memrchr(b'\n', &doc[..e.offset]).map_or(0, |i| i + 1),
-        };
         if self.cfg.invert {
+            let upto = match &selection.error {
+                None => doc.len(),
+                Some(e) => memrchr(b'\n', &doc[..e.offset]).map_or(0, |i| i + 1),
+            };
             self.emitter
                 .inverted(doc, &selection.members, comments, upto, first_line, sink)?;
         } else {
@@ -398,7 +413,59 @@ impl<'c> Structured<'c> {
                 sink,
             )?;
         }
-        if let Some(e) = &selection.error {
+        self.report_parse_error(kind, doc, selection.error.as_ref(), label, first_line, sink)
+    }
+
+    // Keep conversion code out of the byte-exact writer's hot path.
+    #[cold]
+    #[inline(never)]
+    fn output_converted<W: Write>(
+        &mut self,
+        kind: Kind,
+        doc: &[u8],
+        selection: &Selection,
+        label: &[u8],
+        first_line: u64,
+        sink: &mut Sink<W>,
+    ) -> io::Result<()> {
+        let format = self.cfg.output.expect("conversion was requested");
+        let pretty = self.cfg.pretty.unwrap_or_else(|| sink.interactive());
+        match crate::convert::document(kind, doc, selection, self.cfg.invert, format, pretty) {
+            Ok(Some(out)) => {
+                if kind == Kind::Jsonl && format == OutputFormat::Toml && sink.started_file_output()
+                {
+                    // TOML has no multi-document reader. Delimit each
+                    // standalone document with a reserved comment line.
+                    sink.lines(b"# ---\n", 0, false)?;
+                }
+                if self.cfg.line_buffered {
+                    for line in out.split_inclusive(|&byte| byte == b'\n') {
+                        sink.lines(line, 0, false)?;
+                    }
+                } else {
+                    sink.lines(&out, 0, false)?;
+                }
+            }
+            Ok(None) => {}
+            Err(msg) => {
+                sink.flush()?;
+                crate::report(&[label, b": ", msg.as_bytes()]);
+                self.failed = true;
+            }
+        }
+        self.report_parse_error(kind, doc, selection.error.as_ref(), label, first_line, sink)
+    }
+
+    fn report_parse_error<W: Write>(
+        &mut self,
+        kind: Kind,
+        doc: &[u8],
+        error: Option<&FormatError>,
+        label: &[u8],
+        first_line: u64,
+        sink: &mut Sink<W>,
+    ) -> io::Result<()> {
+        if let Some(e) = error {
             sink.flush()?;
             let before = &doc[..e.offset];
             let start = memrchr(b'\n', before).map_or(0, |i| i + 1);
@@ -514,6 +581,9 @@ impl<'c> Structured<'c> {
         first_line: u64,
         sink: &mut Sink<W>,
     ) -> io::Result<u64> {
+        if self.converting() {
+            return self.convert_records(label, chunk, first_line, sink);
+        }
         let fast = self.prefilter.is_some() && !self.cfg.strict;
         let invert = self.cfg.invert;
         let mut lines = LineCursor::new(first_line);
@@ -548,7 +618,7 @@ impl<'c> Structured<'c> {
             };
             let end = line_end(chunk, start);
             pos = end;
-            let selection = self.select(Kind::Jsonl, content(&chunk[start..end]));
+            let selection = self.select(Kind::Jsonl, content(&chunk[start..end]), self.cfg.strict);
             if selection.members.is_empty() && selection.error.is_none() {
                 continue;
             }
@@ -578,6 +648,25 @@ impl<'c> Structured<'c> {
         }
         sink.chunk_done()?;
         Ok(lines.line_at(chunk, chunk.len()))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn convert_records<W: Write>(
+        &mut self,
+        label: &[u8],
+        chunk: &[u8],
+        mut line: u64,
+        sink: &mut Sink<W>,
+    ) -> io::Result<u64> {
+        for doc in chunk.split_inclusive(|&byte| byte == b'\n') {
+            let doc = content(doc);
+            let selection = self.select(Kind::Jsonl, doc, self.cfg.strict || self.cfg.invert);
+            self.output_converted(Kind::Jsonl, doc, &selection, label, line, sink)?;
+            line += 1;
+        }
+        sink.chunk_done()?;
+        Ok(line)
     }
 }
 
