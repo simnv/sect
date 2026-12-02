@@ -163,3 +163,37 @@ _Avoid_: charset, codepage
 **Output encoding**:
 The character encoding of the printed bytes; "same" means the input encoding of each input.
 _Avoid_: target charset
+
+## Highlighting
+
+**Highlighting**:
+The colors that show the syntax of the printed text. It adds color only; the text stays the same. It is not the color of a hit.
+_Avoid_: syntax coloring, pretty-print, rendering
+
+**Syntax**:
+The language that highlighting uses for an input, for example `ios`, `junos`, `markdown`, `text` or `yaml`. It never changes what is selected.
+_Avoid_: language mode, lexer, grammar
+
+**Syntax family**:
+A group of syntaxes with the same structure, for example the IOS-like family (`ios`, `iosxe`, `nxos`, `iosxr`, `eos`).
+_Avoid_: vendor, platform
+
+**Variant**:
+One syntax inside a syntax family; it differs from the others only in its keywords and markers.
+_Avoid_: dialect, flavor
+
+**Token class**:
+The kind of a piece of text for highlighting, for example comment, interface, address or secret. A theme gives each token class one style.
+_Avoid_: scope, token type, category
+
+**Theme**:
+A named set of styles for the token classes, the hit, the file header and the line number. Some themes have a dark and a light variant.
+_Avoid_: color scheme, palette
+
+**Hit style**:
+The style of a hit. It is different from every token class style, and on a hit it replaces the syntax style.
+_Avoid_: match color, highlight color
+
+**Color depth**:
+The number of colors that the terminal can show: 24-bit, 256 or 16. Theme colors change to the nearest color that the terminal can show.
+_Avoid_: color mode, palette size
