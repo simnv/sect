@@ -63,6 +63,8 @@ pub struct Config {
     pub pretty: Option<bool>,
     /// Structured formats: test only keys (`-k`).
     pub keys_only: bool,
+    /// JSON Lines: print the complete record that holds a selection (`-w`).
+    pub whole_records: bool,
     /// Structured formats: test only scalar values (`-V`).
     pub values_only: bool,
     /// Structured formats: check the syntax of each document, also where
@@ -100,6 +102,7 @@ impl Default for Config {
             output: None,
             pretty: None,
             keys_only: false,
+            whole_records: false,
             values_only: false,
             strict: false,
             recursive: false,
@@ -158,6 +161,8 @@ Options:
                          (default on a terminal). Streams stay compact
       --compact          With -o json: compact output (default when piped or
                          streaming)
+  -w, --whole            JSON Lines: print the complete record that holds a
+                         selection (with -v: the records with no selection)
   -k, --key              Structured formats: test only keys
   -V, --value            Structured formats: test only scalar values
       --strict           Structured formats: validate every document and JSON
@@ -286,6 +291,7 @@ where
                 return Ok(Action::ThirdPartyNotices);
             }
             Short('k') | Long("key") => cfg.keys_only = true,
+            Short('w') | Long("whole") => cfg.whole_records = true,
             Short('V') | Long("value") => cfg.values_only = true,
             Long("strict") => {
                 no_value(&mut parser, "--strict")?;
@@ -318,6 +324,16 @@ where
     }
     if cfg.keys_only && cfg.values_only {
         return Err("--key (-k) cannot be used with --value (-V)".into());
+    }
+    if cfg.whole_records {
+        if !matches!(cfg.format, Format::Auto | Format::Jsonl) {
+            return Err(
+                "--whole (-w) is only for JSON Lines input (use -f jsonl or -f auto)".into(),
+            );
+        }
+        if cfg.begin.is_some() || cfg.until.is_some() {
+            return Err("--whole (-w) cannot be used with --begin or --until".into());
+        }
     }
     if cfg.format.is_structured() && (cfg.begin.is_some() || cfg.until.is_some()) {
         return Err("--begin and --until cannot be used with a structured format (-f)".into());
@@ -360,6 +376,9 @@ where
         cfg.patterns.push(text(Ok(pattern))?);
     }
     cfg.files = operands.collect();
+    if cfg.whole_records && cfg.patterns.is_empty() {
+        return Err("--whole (-w) needs a section pattern".into());
+    }
     Ok(Action::Run(Box::new(cfg)))
 }
 
@@ -594,6 +613,16 @@ mod tests {
         }
         let c = run(&["-k", "--strict", "x"]);
         assert!(c.keys_only && !c.values_only && c.strict);
+        assert!(run(&["-w", "x"]).whole_records);
+        assert!(run(&["--whole", "-f", "jsonl", "x"]).whole_records);
+        for args in [
+            &["-w", "-f", "json", "x"][..],
+            &["-w", "-f", "text", "x"],
+            &["-w", "--begin", "a", "x"],
+            &["-w", "--include", "a"],
+        ] {
+            assert!(parse(args.iter().copied()).is_err(), "{args:?}");
+        }
         let c = run(&["--value", "x"]);
         assert!(c.values_only && !c.keys_only && !c.strict);
         // --begin and --until select text in auto mode.

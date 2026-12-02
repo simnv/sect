@@ -204,6 +204,17 @@ sect -t timeout events.jsonl
 "error":{"code":504,"msg":"timeout"}
 ```
 
+Print each complete record that holds a match with `-w` (`-v -w` prints the records without one):
+
+<!-- example-run -->
+```sh
+sect -w worker events.jsonl
+```
+
+```text
+{"level":"error","service":"worker","error":{"code":504,"msg":"timeout"}}
+```
+
 ### YAML, TOML, and XML
 
 Given `compose.yml`:
@@ -389,6 +400,7 @@ Patterns use Rust `regex` syntax over bytes (no backreferences or lookaround). `
 | `-k, --key` | Structured formats: match only keys (element/attribute names in XML). |
 | `-V, --value` | Structured formats: match only scalar values. Cannot be combined with `-k`. |
 | `--strict` | Structured formats: validate every document and JSON Lines record without skipping non-matching ones. |
+| `-w, --whole` | JSON Lines: print the complete record (source line) that holds a selection, one time for each record. With `-v`, print the records with no selection; with `-c`, count records; with `-o`, convert the complete record. Other formats and text: an error. |
 | `-o, --output FMT` | Structured formats: convert the pruned selection to `json`, `yaml`, or `toml`. |
 | `--pretty` | With `-o json`: indent a single document by two spaces (default on a terminal). Streams always use compact JSON, one document per line. |
 | `--compact` | With `-o json`: compact single-line output (default when piped or streaming). |

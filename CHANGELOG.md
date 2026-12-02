@@ -10,5 +10,6 @@ Initial release of `sect` (also installed as `section`).
 - Regex matching with `-e`/`--regexp`, `-i`/`--ignore-case`, `-F`/`--fixed-strings`, and `--cisco` boundary syntax.
 - Pipeline range and line filters: `--begin`, `--until`, `--include`, `--exclude`.
 - Automatic format detection (`-f auto`) and byte-exact structured section filtering for JSON, JSON Lines, YAML, TOML, and XML, with `-k`/`--key`, `-V`/`--value`, and `--strict`.
+- `-w`/`--whole` for JSON Lines: print, invert, count or convert complete records that hold a selection.
 - Pruned structured conversion via `-o json|yaml|toml`, with `--pretty` and `--compact` for JSON output.
 - Recursive directory search (`-r`/`--recursive`, `-g`/`--glob`, `-l`/`--files-with-matches`, `--no-filename`), terminal color (`--color`, `NO_COLOR`), and WHATWG input/output encodings (`--encoding`, `--output-encoding`).

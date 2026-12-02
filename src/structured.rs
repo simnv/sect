@@ -224,6 +224,9 @@ impl<'c> Structured<'c> {
     /// The input as text: `prefix`, then the rest of `source`. Conversion
     /// (`-o`) needs structured input.
     fn text<'p, R: Read>(&self, prefix: &'p [u8], source: Fused<R>) -> Route<'p, R> {
+        if self.cfg.whole_records {
+            return Route::Done(Err(not_json_lines("text")));
+        }
         if self.cfg.output.is_some() {
             return Route::Done(Err(text::Error::Input(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -358,6 +361,10 @@ impl<'c> Structured<'c> {
             self.decoded = decoded;
             return None;
         }
+        if self.cfg.whole_records {
+            self.decoded = decoded;
+            return Some(Err(not_json_lines(kind.name())));
+        }
         let converting = self.converting();
         let strict = self.cfg.strict || converting;
         let selection = self.select(kind, text, strict);
@@ -372,7 +379,7 @@ impl<'c> Structured<'c> {
                 if incomplete {
                     Ok(())
                 } else {
-                    self.output_converted(kind, text, &selection, label, 1, sink)
+                    self.output_converted(kind, text, &selection, label, 1, self.cfg.invert, sink)
                 }
             } else {
                 self.output(kind, text, &selection, label, 1, sink)
@@ -494,6 +501,7 @@ impl<'c> Structured<'c> {
     // Keep conversion code out of the byte-exact writer's hot path.
     #[cold]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn output_converted<W: Write>(
         &mut self,
         kind: Kind,
@@ -501,6 +509,7 @@ impl<'c> Structured<'c> {
         selection: &Selection,
         label: &[u8],
         first_line: u64,
+        invert: bool,
         sink: &mut Sink<W>,
     ) -> io::Result<()> {
         let format = self.cfg.output.expect("conversion was requested");
@@ -518,11 +527,11 @@ impl<'c> Structured<'c> {
                 None
             };
             let (one, many, multiple) = if kind == Kind::Yaml {
-                let stream = crate::convert::yaml_documents(doc, &selection, self.cfg.invert);
+                let stream = crate::convert::yaml_documents(doc, &selection, invert);
                 let multiple = stream.multiple;
                 (None, Some(stream), multiple)
             } else {
-                let one = crate::convert::document(kind, doc, &selection, self.cfg.invert, format);
+                let one = crate::convert::document(kind, doc, &selection, invert, format);
                 (one.transpose(), None, kind == Kind::Jsonl)
             };
             let options = crate::convert::Output {
@@ -762,6 +771,36 @@ impl<'c> Structured<'c> {
             if selection.members.is_empty() && selection.error.is_none() {
                 continue;
             }
+            if self.cfg.whole_records {
+                // -w: the complete record, one time; with -v the record goes
+                // (the lines before it are kept). A record with a syntax
+                // error is never printed whole.
+                if invert {
+                    if kept < start {
+                        let number = lines.line_at(chunk, kept);
+                        sink.lines(&chunk[kept..start], number, mark)?;
+                    }
+                    kept = end;
+                }
+                let number = lines.line_at(chunk, start);
+                if !invert && selection.error.is_none() {
+                    self.emitter
+                        .record(&chunk[start..end], &selection.hits, number, sink)?;
+                }
+                let record = &chunk[start..end];
+                self.report_parse_error(
+                    Kind::Jsonl,
+                    record,
+                    selection.error.as_ref(),
+                    label,
+                    number,
+                    sink,
+                )?;
+                if sink.should_stop() && !self.cfg.strict {
+                    return Ok(0);
+                }
+                continue;
+            }
             if invert {
                 if kept < start {
                     let number = lines.line_at(chunk, kept);
@@ -801,13 +840,32 @@ impl<'c> Structured<'c> {
     ) -> io::Result<u64> {
         for doc in chunk.split_inclusive(|&byte| byte == b'\n') {
             let doc = content(doc);
-            let selection = self.select(Kind::Jsonl, doc, true);
-            self.output_converted(Kind::Jsonl, doc, &selection, label, line, sink)?;
+            let mut selection = self.select(Kind::Jsonl, doc, true);
+            let mut invert = self.cfg.invert;
+            if self.cfg.whole_records && selection.error.is_none() {
+                // -w: the complete record is converted, or nothing.
+                let keep = selection.members.is_empty() == invert;
+                selection.members.clear();
+                if keep {
+                    selection.members.push(0..doc.len());
+                }
+                selection.hits.clear();
+                invert = false;
+            }
+            self.output_converted(Kind::Jsonl, doc, &selection, label, line, invert, sink)?;
             line += 1;
         }
         sink.chunk_done()?;
         Ok(line)
     }
+}
+
+/// The error for `-w` on input that is not JSON Lines.
+fn not_json_lines(format: &str) -> text::Error {
+    text::Error::Input(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("--whole (-w) is only for JSON Lines input; this input is {format} (use -f jsonl)"),
+    ))
 }
 
 /// The number of line breaks in `doc[..end]`: LF, and for YAML also a lone

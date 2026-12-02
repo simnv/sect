@@ -44,6 +44,7 @@ sect [OPTIONS] (-e PATTERN | --begin RE | --until RE | --include RE | --exclude 
 | `--line-buffered` | Flush the output after each line (for `tail -f \| sect ... \| other`). |
 | `-f, --format FMT` | `auto` (default), `text`, `json`, `jsonl`, `yaml`, `toml`, `xml`. |
 | `-k, --key` / `-V, --value` | Structured formats: test only keys / only scalar values. |
+| `-w, --whole` | JSON Lines: print the complete record that holds a selection (see section 7). Other formats and text: a usage error. |
 | `-o, --output FMT` | Structured formats: convert the selection to `json`, `yaml` or `toml` (milestone 4). |
 | `-r, --recursive` | Walk directory operands. Obeys `.gitignore`, skips hidden and binary files. |
 | `-g, --glob GLOB` | With `-r`: include or exclude (`!GLOB`) paths. Repeatable. |

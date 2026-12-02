@@ -939,3 +939,97 @@ fn yaml_error_positions_count_a_lone_cr() {
         stderr(&out)
     );
 }
+
+#[test]
+fn whole_json_lines_records() {
+    // -w: the complete record, hits colored, -n on the record line.
+    let out = Command::new(env!("CARGO_BIN_EXE_sect"))
+        .args(["--color", "always", "-n", "-f", "jsonl", "-w", "hit"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            c.stdin
+                .take()
+                .unwrap()
+                .write_all(b"{\"a\": 1}\n{\"a\": \"hit\", \"b\": 2}\n")?;
+            c.wait_with_output()
+        })
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("\x1b[1;31m\"hit\"\x1b[0m, \"b\": 2}\n"),
+        "{text:?}"
+    );
+    assert!(text.contains("2"), "{text:?}");
+    // CR LF stays; a .json file that holds JSON Lines is JSON Lines.
+    check(
+        &sect(
+            &["-f", "jsonl", "-w", "hit"],
+            b"{\"a\": \"hit\"}\r\n{\"b\": 1}\r\n",
+        ),
+        b"{\"a\": \"hit\"}\r\n",
+        0,
+    );
+    let d = Dir::new("whole");
+    let jsonl = d.file("r.json", b"{\"a\": 1}\n{\"b\": \"hit\"}\n");
+    let yaml = d.file("y.yaml", b"k: hit\n");
+    // Another format: an error for that input, the next input goes on.
+    let out = sect(&["-w", "hit", &yaml, &jsonl], b"");
+    check(
+        &out,
+        format!("==> {jsonl} <==\n{{\"b\": \"hit\"}}\n").as_bytes(),
+        2,
+    );
+    assert!(
+        stderr(&out).contains("--whole (-w) is only for JSON Lines input; this input is YAML"),
+        "{}",
+        stderr(&out)
+    );
+    // The prefilter skips records with no literal: the result is the same
+    // as a run with no prefilter.
+    let mut input = Vec::new();
+    for i in 0..20_000 {
+        input.extend_from_slice(format!("{{\"id\": {i}, \"tag\": \"t{}\"}}\n", i % 7).as_bytes());
+    }
+    input.extend_from_slice(b"{\"id\": 0, \"tag\": \"needle\"}\n");
+    for args in [
+        &["-f", "jsonl", "-w", "-e", "needle"][..],
+        &["-f", "jsonl", "-w", "-v", "-e", "needle"],
+        &["-f", "jsonl", "-w", "-c", "-e", "t3"],
+        &["-f", "jsonl", "-w", "-c", "-v", "-e", "t3"],
+    ] {
+        same_as_no_prefilter(args, &input);
+    }
+    check(
+        &sect(&["-f", "jsonl", "-w", "needle"], &input),
+        b"{\"id\": 0, \"tag\": \"needle\"}\n",
+        0,
+    );
+}
+
+#[test]
+fn whole_records_with_line_buffered_do_not_wait() {
+    use std::io::{BufRead, BufReader};
+    use std::time::Duration;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sect"))
+        .args(["-f", "jsonl", "--line-buffered", "-w", "hit"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(b"{\"a\": \"hit\"}\n").unwrap();
+    input.flush().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        BufReader::new(stdout).read_line(&mut line).unwrap();
+        let _ = tx.send(line);
+    });
+    let line = rx.recv_timeout(Duration::from_secs(5));
+    drop(input);
+    let _ = child.wait();
+    assert_eq!(line.as_deref(), Ok("{\"a\": \"hit\"}\n"));
+}
