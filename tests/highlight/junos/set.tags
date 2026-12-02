@@ -1,0 +1,17 @@
+[prompt][edit][/]
+[prompt]operator@example#[/] [keyword]show[/] | display set
+[keyword]set[/] system host-name example
+[keyword]set[/] interfaces [interface]ge-0/0/0[/] description [string]"Example port"[/]
+[keyword]set[/] interfaces [interface]xe-0/0/0.0[/] family inet address [address]198.51.100.1/24[/]
+[keyword]set[/] interfaces [interface]et-0/0/0[/] unit [number]0[/] family inet6 address [address]2001:db8::2/64[/]
+[keyword]set[/] interfaces [interface]ae0[/] mtu [number]1500[/]
+[keyword]set[/] interfaces [interface]lo0[/] unit [number]0[/] family inet address [address]203.0.113.1/32[/]
+[keyword]set[/] interfaces interface-range west member [interface]em0[/]
+[keyword]set[/] interfaces [interface]irb[/] unit [number]10[/] family inet address [address]192.0.2.2/24[/]
+[keyword]set[/] interfaces [interface]fxp0[/] description [string]"Management"[/]
+[keyword]set[/] system root-authentication encrypted-password [secret]"$9$EXAMPLE-ONLY"[/]
+[keyword]set[/] system login user example authentication-key [secret]$9$NOT-REAL[/]
+[negation]delete[/] interfaces [interface]irb.10[/]
+[negation]deactivate[/] interfaces [interface]ae0[/]
+[prompt][edit interfaces ae0][/]
+[prompt]operator@example#[/] [negation]delete[/] description
