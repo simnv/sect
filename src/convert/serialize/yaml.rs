@@ -13,12 +13,17 @@ pub(super) fn write(value: &Value<'_>, stream: bool, out: &mut dyn io::Write) ->
         return leaf(out, value);
     };
     let mut stack = vec![root];
+    let mut after_dash = false;
     while let Some(depth) = stack.len().checked_sub(1) {
         let Some((key, child)) = stack[depth].next_item() else {
             stack.pop();
             continue;
         };
-        indent(out, depth)?;
+        // A nested sequence item starts on the same line as its dash.
+        // Only its first entry skips the indentation at the new depth.
+        if !std::mem::take(&mut after_dash) {
+            indent(out, depth)?;
+        }
         if let Some(key) = key {
             let plain = is_plain(key);
             if !simple_key(key, plain) {
@@ -34,7 +39,8 @@ pub(super) fn write(value: &Value<'_>, stream: bool, out: &mut dyn io::Write) ->
             out.write_all(b"-")?;
         }
         if let Some(children) = Children::of(child) {
-            out.write_all(b"\n")?;
+            after_dash = key.is_none();
+            out.write_all(if after_dash { b" " } else { b"\n" })?;
             stack.push(children);
         } else {
             out.write_all(b" ")?;
