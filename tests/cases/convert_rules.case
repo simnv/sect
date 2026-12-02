@@ -1,0 +1,641 @@
+=== prune nested objects and compact array indices
+--- args
+-f
+json
+-o
+json
+-V
+hit
+--- input
+{"a":[0,{"z":"hit","gone":0},0,"hit"],"gone":99}
+--- expected
+{"a":[{"z":"hit"},"hit"]}
+=== parent inherits whole subtree
+--- args
+-f
+json
+-o
+json
+-p
+-k
+^hit$
+--- input
+{"r":{"p":{"hit":1,"keep":2},"gone":3}}
+--- expected
+{"r":{"p":{"hit":1,"keep":2}}}
+=== top inherits whole top-level member
+--- args
+-f
+json
+-o
+json
+-t
+-k
+^hit$
+--- input
+{"r":{"p":{"hit":1,"keep":2},"also":3},"gone":0}
+--- expected
+{"r":{"p":{"hit":1,"keep":2},"also":3}}
+=== preserve duplicate JSON keys and source order
+--- args
+-f
+json
+-o
+json
+-k
+^(z|a)$
+--- input
+{"z":1,"a":3,"z":2,"X":0}
+--- expected
+{"z":1,"a":3,"z":2}
+=== normalize lone surrogates but keep valid pairs
+--- args
+-f
+json
+-o
+json
+^keep$
+--- input
+{"keep":{"\uD800":"\uD800\ud83c\udf30"}}
+--- expected
+{"keep":{"�":"�🌰"}}
+=== retain exact JSON number text
+--- args
+-f
+json
+-o
+json
+^keep$
+--- input
+{"keep":[123456789012345678901234567890,-0,1.23000000000000000001E+400]}
+--- expected
+{"keep":[123456789012345678901234567890,-0,1.23000000000000000001E+400]}
+=== retain exact YAML number text
+--- args
+-f
+json
+-o
+yaml
+^keep$
+--- input
+{"keep":1.23000000000000000001E+400}
+--- expected
+keep: 1.23000000000000000001E+400
+=== retain exact TOML number text
+--- args
+-f
+json
+-o
+toml
+^keep$
+--- input
+{"keep":1.23000000000000000001E+40}
+--- expected
+keep = 1.23000000000000000001E+40
+=== TOML dates to strings and nondecimal integers to exact decimal
+--- args
+-f
+toml
+-o
+json
+^keep
+--- input
+keep_date = 2006-01-02T15:04:05Z
+keep_int = 0xffff_ffff_ffff_ffff
+--- expected
+{"keep_date":"2006-01-02T15:04:05Z","keep_int":18446744073709551615}
+=== TOML literal number and date when output supports them
+--- args
+-f
+toml
+-o
+toml
+^keep
+--- input
+keep_date = 2006-01-02T15:04:05Z
+keep_int = 0x7fff_ffff_ffff_ffff
+keep_number = +1.20_0e+12
+--- expected
+keep_date = 2006-01-02T15:04:05Z
+keep_int = 0x7fff_ffff_ffff_ffff
+keep_number = +1.20_0e+12
+=== TOML selected table and discontiguous descendants
+--- args
+-f
+toml
+-o
+json
+-k
+^a$
+--- input
+[a]
+z=1
+[b]
+skip=2
+# attached
+[a.c]
+x=3
+--- expected
+{"a":{"z":1,"c":{"x":3}}}
+=== TOML array-of-table epochs and inline dotted paths
+--- args
+-f
+toml
+-o
+json
+-k
+^keep$
+--- input
+[[r]]
+skip=4
+[r.child]
+skip=5
+[[r]]
+[r.child]
+a.b = { c.keep = 2, c.gone = 3 }
+[[r]]
+[r.child]
+keep = 7
+--- expected
+{"r":[{"child":{"a":{"b":{"c":{"keep":2}}}}},{"child":{"keep":7}}]}
+=== TOML paths in input order even if first encountered in a dropped section
+--- args
+-f
+toml
+-o
+json
+-k
+^hit$
+--- input
+[a]
+gone=1
+[b]
+hit=2
+[a.c]
+hit=3
+--- expected
+{"a":{"c":{"hit":3}},"b":{"hit":2}}
+=== TOML selected empty header
+--- args
+-f
+toml
+-o
+json
+^empty$
+--- input
+[empty]
+[not_here]
+gone=0
+--- expected
+{"empty":{}}
+=== XML repeated siblings retain their array path after pruning
+--- args
+-f
+xml
+-o
+json
+-V
+^keep$
+--- input
+<r><n>gone</n><other/><n id="2">keep</n></r>
+--- expected
+{"r":{"n":[{"@id":"2","#text":"keep"}]}}
+=== XML predefined and custom references with CDATA
+--- args
+-f
+xml
+-o
+json
+-k
+^r$
+--- input
+<!DOCTYPE r [<!ENTITY x "ignored">]><r a="a&#10;b">&x;<![CDATA[&amp;]]>&lt;</r>
+--- expected
+{"r":{"@a":"a\nb","#text":"&x;&amp;<"}}
+=== XML object order follows first occurrence of a repeated child
+--- args
+-f
+xml
+-o
+json
+-V
+^yes$
+--- input
+<r><n>no</n><m>yes</m><n>yes</n></r>
+--- expected
+{"r":{"n":[{"#text":"yes"}],"m":{"#text":"yes"}}}
+=== invert prunes from source structure without byte surgery
+--- args
+-f
+json
+-o
+json
+-v
+-k
+^gone$
+--- input
+{"left":{"gone":1},"gone":2,"right":3}
+--- expected
+{"left":{},"right":3}
+=== invert JSON Lines retains nonmatching valid records
+--- args
+-f
+jsonl
+-o
+json
+-v
+^gone$
+--- input
+{"keep":1}
+{"gone":2,"keep":3}
+
+{"gone":4}
+--- expected
+{"keep":1}
+{"keep":3}
+{}
+=== invert a scalar root removes the document
+--- args
+-f
+json
+-o
+json
+-v
+^null$
+--- input
+null
+--- expected
+--- status
+1
+=== no matches means no document
+--- args
+-f
+json
+-o
+json
+^gone$
+--- input
+{"keep":0}
+--- expected
+--- status
+1
+=== count counts selected members even if the output format cannot represent them
+--- args
+-f
+json
+-o
+toml
+-c
+null
+--- input
+[null,null,1]
+--- expected
+2
+=== inverted count is the same as byte-exact
+--- args
+-f
+json
+-o
+yaml
+-vc
+^gone$
+--- input
+{
+  "gone": 1,
+  "keep": 3
+}
+--- expected
+3
+=== TOML root must be a table
+--- args
+-f
+json
+-o
+toml
+2
+--- input
+[1,2]
+--- expected
+--- status
+2
+=== TOML null at any depth is an error
+--- args
+-f
+json
+-o
+toml
+^keep$
+--- input
+{"keep":[{"n":null}]}
+--- expected
+--- status
+2
+=== pretty overrides a pipe with 2-space indentation
+--- args
+-f
+json
+--output=json
+--pretty
+^keep$
+--- input
+{"keep":{"x":1}}
+--- expected
+{
+  "keep": {
+    "x": 1
+  }
+}
+=== compact overrides pretty
+--- args
+-f
+json
+-ojson
+--pretty
+--compact
+^keep$
+--- input
+{"keep":{"x":1}}
+--- expected
+{"keep":{"x":1}}
+=== JSON Lines output remains line delimited with pretty
+--- args
+-f
+jsonl
+-o
+json
+--pretty
+^keep$
+--- input
+{"keep":2}
+{"keep":3}
+--- expected
+{"keep":2}
+{"keep":3}
+=== JSON syntax error still prints complete selections with original paths
+--- args
+-f
+json
+-o
+json
+^keep$
+--- input
+{"a":{"keep":2,"bad":@
+--- expected
+{"a":{"keep":2}}
+--- status
+2
+=== TOML syntax error still prints complete selections
+--- args
+-f
+toml
+-o
+json
+^keep$
+--- input
+[a]
+keep=2
+bad=
+--- expected
+{"a":{"keep":2}}
+--- status
+2
+=== XML syntax error still prints closed selections and open ancestors
+--- args
+-f
+xml
+-o
+json
+^keep$
+--- input
+<r><keep/><bad><
+--- expected
+{"r":{"keep":{}}}
+--- status
+2
+=== detected structured input
+--- args
+-o
+json
+^keep$
+--- input
+{"keep":1,"gone":2}
+--- expected
+{"keep":1}
+=== explicit text is a usage error
+--- args
+-f
+text
+-o
+json
+^keep$
+--- input
+keep
+--- expected
+--- status
+2
+=== detected text is a usage error
+--- args
+-o
+json
+^keep$
+--- input
+keep
+--- expected
+--- status
+2
+=== line number is a usage error
+--- args
+-f
+json
+-o
+json
+-n
+^keep$
+--- input
+{"keep":1}
+--- expected
+--- status
+2
+=== include is a usage error
+--- args
+-f
+json
+-o
+json
+--include
+keep
+^keep$
+--- input
+{"keep":1}
+--- expected
+--- status
+2
+=== exclude is a usage error
+--- args
+-f
+json
+-o
+json
+--exclude
+keep
+^keep$
+--- input
+{"keep":1}
+--- expected
+--- status
+2
+=== invalid output format
+--- args
+-f
+json
+-o
+xml
+^keep$
+--- input
+{"keep":1}
+--- expected
+--- status
+2
+=== names and strings that look like YAML keywords stay strings
+--- args
+-f
+json
+-o
+yaml
+^keep$
+--- input
+{"keep":{"null":"yes","foo":"on","true":"42"}}
+--- expected
+keep:
+  "null": "yes"
+  foo: "on"
+  "true": "42"
+=== TOML nonfinite floats have no numeric JSON representation
+--- args
+-f
+toml
+-o
+json
+^keep
+--- input
+keep_nan = -nan
+keep_inf = +inf
+keep_bin = 0b1111_0000
+keep_dec = +1.20_0e+12
+--- expected
+{"keep_nan":"-nan","keep_inf":"+inf","keep_bin":240,"keep_dec":1.200e+12}
+=== duplicate JSON keys cannot become a TOML table
+--- args
+-f
+json
+-o
+toml
+^key$
+--- input
+{"key":1,"key":2}
+--- expected
+--- status
+2
+=== duplicate JSON keys cannot become a YAML mapping
+--- args
+-f
+json
+-o
+yaml
+^key$
+--- input
+{"key":1,"key":2}
+--- expected
+--- status
+2
+=== a wide JSON integer cannot become a TOML integer
+--- args
+-f
+json
+-o
+toml
+^key$
+--- input
+{"key":9223372036854775808}
+--- expected
+--- status
+2
+=== XML inversion keeps attribute data on retained ancestors
+--- args
+-f
+xml
+-o
+json
+-v
+-k
+^gone$
+--- input
+<r attr="x"><n><gone/></n><n><keep/><gone/></n></r>
+--- expected
+{"r":{"@attr":"x","n":[{},{"keep":{}}]}}
+=== TOML invert removes exactly the selected array-of-tables epoch
+--- args
+-f
+toml
+-o
+json
+-p
+-v
+-V
+^drop$
+--- input
+[[r]]
+name = "keep"
+[r.child]
+a = 1
+[[r]]
+name = "drop"
+[other]
+a = 2
+[r.child]
+a = 3
+[[r]]
+name = "keep-last"
+--- expected
+{"r":[{"name":"keep","child":{"a":1}},{"name":"keep-last"}],"other":{"a":2}}
+=== JSON Lines recovers from malformed selected records and continues
+--- args
+-f
+jsonl
+-o
+json
+^keep$
+--- input
+{"skip":0}
+{"keep":1,"bad":@}
+{"keep":2}
+--- expected
+{"keep":1}
+{"keep":2}
+--- status
+2
+=== small projected result does not depend on unselected nulls
+--- args
+-f
+json
+-o
+toml
+^keep$
+--- input
+{"drop":null,"keep":true,"other":{"drop":null}}
+--- expected
+keep = true
+=== TOML record separator cannot occur inside a serialized string
+--- args
+-f
+jsonl
+-o
+toml
+^keep$
+--- input
+{"keep":"first\n# ---\nlast"}
+{"keep":2}
+--- expected
+keep = "first\n# ---\nlast"
+# ---
+keep = 2

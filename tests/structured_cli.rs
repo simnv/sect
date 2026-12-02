@@ -89,8 +89,9 @@ fn extension_selects_the_format() {
     // YAML has no engine yet: text in auto mode.
     let yaml = d.file("a.yaml", b"a:\n  b: 1\nc: 2\n");
     check(&sect(&["a", &yaml], b""), b"a:\n  b: 1\n", 0);
-    // An extension wins over the sniff.
-    let text = d.file("b.json", b"{\"port\": 1}\n{\"port\": 2}\n");
+    // An extension wins over the sniff: a broken .json file is an error
+    // (here JSON Lines, so the error names line 2).
+    let text = d.file("b.json", b"{\"port\": 1}\n{\"port\": 2\n");
     let out = sect(&["port", &text], b"");
     check(&out, b"\"port\": 1\n", 2);
     // No extension: the sniff decides.
@@ -647,7 +648,7 @@ fn json_file_with_json_lines_content() {
     let file = dir.file("r.json", b"{\"a\":1}\n\n{\"needle\":2}\n");
     check(&sect(&["needle", &file], b""), b"\"needle\":2\n", 0);
     let file = dir.file("bad.json", b"{\"a\":1}\nBAD\n");
-    let out = sect(&["a", &file], b"");
+    let out = sect(&["--strict", "a", &file], b"");
     check(&out, b"\"a\":1\n", 2);
     assert!(
         stderr(&out).contains(":2:1: invalid JSON"),
@@ -663,7 +664,8 @@ fn json_file_with_json_lines_content() {
     check(&sect(&["needle", &file], b""), b"\"needle\":2\n", 0);
     // -f json does not change: the second value is an error.
     let out = sect(&["-f", "json", "a"], b"{\"a\":1}\n{\"b\":2}\n");
-    check(&out, b"", 2);
+    check(&out, b"\"a\":1\n", 2);
+    assert!(stderr(&out).contains(":2:1: invalid JSON: unexpected text"));
 }
 
 #[test]

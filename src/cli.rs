@@ -29,6 +29,14 @@ impl Format {
     }
 }
 
+/// Structured output format (`-o`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputFormat {
+    Json,
+    Yaml,
+    Toml,
+}
+
 /// All settings of one run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -49,6 +57,9 @@ pub struct Config {
     /// Flush the output after each line (`--line-buffered`).
     pub line_buffered: bool,
     pub format: Format,
+    pub output: Option<OutputFormat>,
+    /// JSON indentation override. None uses the terminal default.
+    pub pretty: Option<bool>,
     /// Structured formats: test only keys (`-k`).
     pub keys_only: bool,
     /// Structured formats: test only scalar values (`-V`).
@@ -85,6 +96,8 @@ impl Default for Config {
             tab_width: 4,
             line_buffered: false,
             format: Format::Auto,
+            output: None,
+            pretty: None,
             keys_only: false,
             values_only: false,
             strict: false,
@@ -136,6 +149,9 @@ Options:
       --line-buffered    Flush the output after each line
   -f, --format FMT       Input format: auto (default), text, json, jsonl, toml
                          or xml
+  -o, --output FMT       Convert selected structured members to json, yaml or toml
+      --pretty           Indent JSON output by two spaces (default on a terminal)
+      --compact          Use compact JSON output (always used for JSON Lines)
   -k, --key              Structured formats: test only keys
   -V, --value            Structured formats: test only scalar values
       --strict           Structured formats: parse each document and each JSON
@@ -266,12 +282,22 @@ where
                 cfg.strict = true;
             }
             Short('o') | Long("output") => {
-                let name = match arg {
-                    Short(c) => format!("-{c}"),
-                    Long(l) => format!("--{l}"),
-                    Value(_) => unreachable!(),
-                };
-                return Err(format!("option '{name}' is not supported yet"));
+                let value = text(parser.value())?;
+                cfg.output = Some(match value.as_str() {
+                    "json" => OutputFormat::Json,
+                    "yaml" => OutputFormat::Yaml,
+                    "toml" => OutputFormat::Toml,
+                    _ => {
+                        return Err(format!(
+                            "invalid output format '{value}': use json, yaml or toml"
+                        ));
+                    }
+                });
+            }
+            Long(name @ ("pretty" | "compact")) => {
+                let pretty = name == "pretty";
+                no_value(&mut parser, if pretty { "--pretty" } else { "--compact" })?;
+                cfg.pretty = Some(pretty);
             }
             Value(v) => positional.push(v),
             _ => return Err(arg.unexpected().to_string()),
@@ -285,6 +311,23 @@ where
     }
     if cfg.format.is_structured() && (cfg.begin.is_some() || cfg.until.is_some()) {
         return Err("--begin and --until cannot be used with a structured format (-f)".into());
+    }
+    if cfg.output.is_some()
+        && let Some(option) = [
+            (cfg.format == Format::Text, "-f text"),
+            (cfg.line_number, "--line-number (-n)"),
+            (!cfg.include.is_empty(), "--include"),
+            (!cfg.exclude.is_empty(), "--exclude"),
+            (cfg.begin.is_some(), "--begin"),
+            (cfg.until.is_some(), "--until"),
+        ]
+        .into_iter()
+        .find_map(|(present, option)| present.then_some(option))
+    {
+        return Err(format!("{option} cannot be used with --output (-o)"));
+    }
+    if cfg.pretty.is_some() && cfg.output != Some(OutputFormat::Json) {
+        return Err("--pretty and --compact require --output json".into());
     }
     if parent > 255 {
         return Err(format!("parent level {parent} is too large: use 1 to 255"));

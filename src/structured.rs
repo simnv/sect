@@ -27,10 +27,10 @@ use encoding_rs::{Decoder, Encoding, UTF_8};
 use crate::encoding::{InputEncoding, is_utf16};
 use memchr::memrchr;
 
-use crate::cli::{Config, Format};
+use crate::cli::{Config, Format, OutputFormat};
 use crate::detect::{self, Kind, SNIFF_LEN, Sniff};
 use crate::emit::{Emitter, LineCursor, Syntax};
-use crate::format::{Query, Scope, Selection};
+use crate::format::{FormatError, Query, Scope, Selection};
 use crate::lines::{content, line_end};
 use crate::matcher::{MatchOptions, Matcher, Target};
 use crate::prefilter::Prefilter;
@@ -182,8 +182,7 @@ impl<'c> Structured<'c> {
             },
         };
         let Some(kind) = kind else {
-            let prefix: &'p Vec<u8> = prefix;
-            return Route::Text(prefix.as_slice().chain(source));
+            return self.text(prefix, source);
         };
         if let Err(msg) = self.prepare() {
             crate::report(&[msg.as_bytes()]);
@@ -210,12 +209,21 @@ impl<'c> Structured<'c> {
             origin,
         ) {
             Some(result) => Route::Done(result),
-            None => {
-                // The sniff was wrong: the whole input goes to text mode.
-                let prefix: &'p Vec<u8> = prefix;
-                Route::Text(prefix.as_slice().chain(source))
-            }
+            // The sniff was wrong: the whole input goes to text mode.
+            None => self.text(prefix, source),
         }
+    }
+
+    /// The input as text: `prefix`, then the rest of `source`. Conversion
+    /// (`-o`) needs structured input.
+    fn text<'p, R: Read>(&self, prefix: &'p [u8], source: Fused<R>) -> Route<'p, R> {
+        if self.cfg.output.is_some() {
+            return Route::Done(Err(text::Error::Input(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--output (-o) requires structured input",
+            ))));
+        }
+        Route::Text(prefix.chain(source))
     }
 
     /// Reads at most [`SNIFF_LEN`] bytes into `prefix`, only while the
@@ -331,14 +339,19 @@ impl<'c> Structured<'c> {
             };
             return Some(self.stream(label, doc, source, sink, select_output));
         }
-        let selection = self.select(kind, text);
+        let converting = self.converting();
+        let strict = self.cfg.strict || (converting && self.cfg.invert);
+        let selection = self.select(kind, text, strict);
         let result = if origin == Origin::Sniff && selection.error.is_some() {
             None
         } else {
             select_output(sink.writer_mut(), info);
-            let written = self
-                .output(kind, text, &selection, label, 1, sink)
-                .and_then(|()| sink.chunk_done());
+            let written = if converting {
+                self.output_converted(kind, text, &selection, label, 1, sink)
+            } else {
+                self.output(kind, text, &selection, label, 1, sink)
+            }
+            .and_then(|()| sink.chunk_done());
             Some(match written {
                 Err(e) => Err(text::Error::Output(e)),
                 Ok(()) if incomplete => match sink.flush() {
@@ -358,8 +371,13 @@ impl<'c> Structured<'c> {
         self.cfg.invert || self.cfg.patterns.is_empty()
     }
 
-    /// The engine result for one document; the prefilter can skip it.
-    fn select(&mut self, kind: Kind, doc: &[u8]) -> Selection {
+    fn converting(&self) -> bool {
+        self.cfg.output.is_some() && !self.cfg.count && !self.cfg.files_with_matches
+    }
+
+    /// The engine result for one document; the prefilter can skip it
+    /// unless `strict`.
+    fn select(&mut self, kind: Kind, doc: &[u8], strict: bool) -> Selection {
         if doc
             .iter()
             .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
@@ -370,7 +388,7 @@ impl<'c> Structured<'c> {
             .prefilter
             .as_ref()
             .is_none_or(|p| p.may_match(kind, doc, &mut self.scratch));
-        if !candidate && !self.cfg.strict {
+        if !candidate && !strict {
             return Selection::default();
         }
         let matcher = self.matcher.as_ref().expect("prepared");
@@ -434,7 +452,59 @@ impl<'c> Structured<'c> {
                 sink,
             )?;
         }
-        if let Some(e) = &selection.error {
+        self.report_parse_error(kind, doc, selection.error.as_ref(), label, first_line, sink)
+    }
+
+    // Keep conversion code out of the byte-exact writer's hot path.
+    #[cold]
+    #[inline(never)]
+    fn output_converted<W: Write>(
+        &mut self,
+        kind: Kind,
+        doc: &[u8],
+        selection: &Selection,
+        label: &[u8],
+        first_line: u64,
+        sink: &mut Sink<W>,
+    ) -> io::Result<()> {
+        let format = self.cfg.output.expect("conversion was requested");
+        let pretty = self.cfg.pretty.unwrap_or_else(|| sink.interactive());
+        match crate::convert::document(kind, doc, selection, self.cfg.invert, format, pretty) {
+            Ok(Some(out)) => {
+                if kind == Kind::Jsonl && format == OutputFormat::Toml && sink.started_file_output()
+                {
+                    // TOML has no multi-document reader. Delimit each
+                    // standalone document with a reserved comment line.
+                    sink.lines(b"# ---\n", 0, false)?;
+                }
+                if self.cfg.line_buffered {
+                    for line in out.split_inclusive(|&byte| byte == b'\n') {
+                        sink.lines(line, 0, false)?;
+                    }
+                } else {
+                    sink.lines(&out, 0, false)?;
+                }
+            }
+            Ok(None) => {}
+            Err(msg) => {
+                sink.flush()?;
+                crate::report(&[label, b": ", msg.as_bytes()]);
+                self.failed = true;
+            }
+        }
+        self.report_parse_error(kind, doc, selection.error.as_ref(), label, first_line, sink)
+    }
+
+    fn report_parse_error<W: Write>(
+        &mut self,
+        kind: Kind,
+        doc: &[u8],
+        error: Option<&FormatError>,
+        label: &[u8],
+        first_line: u64,
+        sink: &mut Sink<W>,
+    ) -> io::Result<()> {
+        if let Some(e) = error {
             sink.flush()?;
             let before = &doc[..e.offset];
             let start = memrchr(b'\n', before).map_or(0, |i| i + 1);
@@ -552,6 +622,9 @@ impl<'c> Structured<'c> {
         first_line: u64,
         sink: &mut Sink<W>,
     ) -> io::Result<u64> {
+        if self.converting() {
+            return self.convert_records(label, chunk, first_line, sink);
+        }
         let fast = self.prefilter.is_some() && !self.cfg.strict;
         let invert = self.passes_lines();
         let mark = self.cfg.patterns.is_empty();
@@ -587,7 +660,7 @@ impl<'c> Structured<'c> {
             };
             let end = line_end(chunk, start);
             pos = end;
-            let selection = self.select(Kind::Jsonl, content(&chunk[start..end]));
+            let selection = self.select(Kind::Jsonl, content(&chunk[start..end]), self.cfg.strict);
             if selection.members.is_empty() && selection.error.is_none() {
                 continue;
             }
@@ -617,6 +690,25 @@ impl<'c> Structured<'c> {
         }
         sink.chunk_done()?;
         Ok(lines.line_at(chunk, chunk.len()))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn convert_records<W: Write>(
+        &mut self,
+        label: &[u8],
+        chunk: &[u8],
+        mut line: u64,
+        sink: &mut Sink<W>,
+    ) -> io::Result<u64> {
+        for doc in chunk.split_inclusive(|&byte| byte == b'\n') {
+            let doc = content(doc);
+            let selection = self.select(Kind::Jsonl, doc, self.cfg.strict || self.cfg.invert);
+            self.output_converted(Kind::Jsonl, doc, &selection, label, line, sink)?;
+            line += 1;
+        }
+        sink.chunk_done()?;
+        Ok(line)
     }
 }
 
@@ -720,26 +812,30 @@ fn decode_into(decoder: &mut Decoder, src: &[u8], out: &mut String, last: bool) 
 /// counts the output length (review: a reserve of 3 bytes for each input
 /// byte made a legacy document use 3.8 times its size).
 fn decode_whole(encoding: &'static Encoding, src: &[u8], out: &mut Vec<u8>) {
-    let mut decoder = encoding.new_decoder_without_bom_handling();
+    // The decoder can stop with output space left (it reserves the worst
+    // case for the next piece): decode through a buffer in both passes.
     let mut piece = [0u8; 16 * 1024];
-    let mut len = 0;
-    let mut at = 0;
-    loop {
-        let (result, read, written, _) = decoder.decode_to_utf8(&src[at..], &mut piece, true);
-        at += read;
-        len += written;
-        if result == encoding_rs::CoderResult::InputEmpty {
-            break;
+    let mut pass = |out: &mut dyn FnMut(&[u8])| {
+        let mut decoder = encoding.new_decoder_without_bom_handling();
+        let mut at = 0;
+        loop {
+            let (result, read, written, _) = decoder.decode_to_utf8(&src[at..], &mut piece, true);
+            at += read;
+            out(&piece[..written]);
+            if result == encoding_rs::CoderResult::InputEmpty {
+                break;
+            }
         }
-    }
+    };
+    let mut len = 0;
+    pass(&mut |bytes| len += bytes.len());
     if out.capacity() > 2 * len + 1024 {
         *out = Vec::new();
     }
     out.clear();
-    out.resize(len, 0);
-    let mut decoder = encoding.new_decoder_without_bom_handling();
-    let (_, read, written, _) = decoder.decode_to_utf8(src, out, true);
-    debug_assert_eq!((read, written), (src.len(), len));
+    out.reserve_exact(len);
+    pass(&mut |bytes| out.extend_from_slice(bytes));
+    debug_assert_eq!(out.len(), len);
 }
 
 /// A reader that converts its source to UTF-8.
