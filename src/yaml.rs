@@ -113,7 +113,7 @@ pub(crate) fn prefix_events<'a, E: Events<'a>>(input: &'a [u8], events: E, cut: 
         Ok(()) => true,
         Err(e) if cut => {
             let e = parser.cause(e);
-            e.offset == input.len() || e.quoted_eof && parser.valid == usize::MAX
+            e.offset == input.len() || e.msg == cursor::QUOTED_EOF && parser.valid == usize::MAX
         }
         Err(_) => false,
     };
@@ -576,7 +576,6 @@ impl<'a, E: Events<'a>> Parser<'a, '_, E> {
             Some(_) => Error {
                 offset: self.valid,
                 msg: self.bad,
-                quoted_eof: false,
             },
             None => return e,
         };

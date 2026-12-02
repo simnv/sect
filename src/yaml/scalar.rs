@@ -37,11 +37,7 @@ pub(crate) fn quoted(
             return err(start, "found a document indicator inside a quoted scalar");
         }
         if c.peek() == 0 {
-            return Err(super::cursor::Error {
-                offset: start,
-                msg: "found the end of the input inside a quoted scalar",
-                quoted_eof: true,
-            });
+            return err(start, super::cursor::QUOTED_EOF);
         }
         if (c.col() as isize) < indent {
             return err(start, "invalid indentation in a quoted scalar");

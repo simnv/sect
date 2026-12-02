@@ -11,17 +11,14 @@
 pub(crate) struct Error {
     pub offset: usize,
     pub msg: &'static str,
-    pub quoted_eof: bool,
 }
 
 pub(crate) type Result<T> = std::result::Result<T, Error>;
 
+pub(crate) const QUOTED_EOF: &str = "found the end of the input inside a quoted scalar";
+
 pub(crate) fn err<T>(offset: usize, msg: &'static str) -> Result<T> {
-    Err(Error {
-        offset,
-        msg,
-        quoted_eof: false,
-    })
+    Err(Error { offset, msg })
 }
 
 const BLANK: u8 = 1; // space, tab
