@@ -718,3 +718,41 @@ fn color_and_headers_pass_through_output_encoding() {
         0,
     );
 }
+
+#[test]
+fn recursive_same_preserves_the_first_read_encoding_with_color_and_file_list() {
+    let t = Tree::new("walk-color-same");
+    t.file("a.bin", b"skipped\0binary\n");
+    t.file("b.cfg", &utf16_bytes("other\n", false, true));
+    t.file("c.cfg", b"\xef\xbb\xbfrouter");
+    t.file("d.cfg", &utf16_bytes("router\n", true, true));
+    let env = &[("NO_COLOR", Some("1"))];
+    check(
+        &run_sect(
+            &["-r", "--color=always", "--output-encoding=same", "router"],
+            Some(t.path()),
+            env,
+        ),
+        &utf16_bytes(
+            "\x1b[1m==> c.cfg <==\x1b[0m\n\x1b[1;31mrouter\x1b[0m\n\n\x1b[1m==> d.cfg <==\x1b[0m\n\x1b[1;31mrouter\x1b[0m\n",
+            false,
+            true,
+        ),
+        0,
+    );
+    check(
+        &run_sect(
+            &[
+                "-r",
+                "-l",
+                "--color=always",
+                "--output-encoding=same",
+                "router",
+            ],
+            Some(t.path()),
+            env,
+        ),
+        &utf16_bytes("c.cfg\nd.cfg\n", false, true),
+        0,
+    );
+}

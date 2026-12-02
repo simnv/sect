@@ -80,9 +80,24 @@ impl Matcher {
         opts: MatchOptions,
         target: Target,
     ) -> Result<Matcher, String> {
+        Self::compile_patterns(patterns, opts, target, false)
+    }
+
+    pub(crate) fn with_cisco(patterns: &[String], opts: MatchOptions) -> Result<Matcher, String> {
+        Self::compile_patterns(patterns, opts, Target::Lines, true)
+    }
+
+    fn compile_patterns(
+        patterns: &[String],
+        opts: MatchOptions,
+        target: Target,
+        cisco: bool,
+    ) -> Result<Matcher, String> {
         let mut parsed = Vec::with_capacity(patterns.len());
         for pattern in patterns {
-            let source: Cow<str> = if opts.fixed {
+            let source: Cow<str> = if cisco {
+                Cow::Owned(crate::cisco::translate(pattern)?)
+            } else if opts.fixed {
                 Cow::Owned(regex_syntax::escape(pattern))
             } else {
                 Cow::Borrowed(pattern)
@@ -92,12 +107,38 @@ impl Matcher {
                 .case_insensitive(opts.ignore_case)
                 .build()
                 .parse(&source)
-                .map_err(|e| format!("invalid pattern: {e}"))?;
+                .map_err(|e| {
+                    if cisco {
+                        let error: &dyn std::fmt::Display = match &e {
+                            regex_syntax::Error::Parse(e) => e.kind(),
+                            regex_syntax::Error::Translate(e) => e.kind(),
+                            _ => &e,
+                        };
+                        crate::cisco::diagnostic(std::slice::from_ref(pattern), error)
+                    } else {
+                        format!("invalid pattern: {e}")
+                    }
+                })?;
             parsed.push(hir);
         }
+        let build = |hir: &Hir| {
+            meta::Builder::new()
+                .configure(meta::Config::new().utf8_empty(false))
+                .build_from_hir(hir)
+                .map_err(|e| {
+                    if cisco {
+                        // This error can apply to the whole alternative, so
+                        // report the original patterns together.
+                        let error = std::error::Error::source(&e).unwrap_or(&e);
+                        crate::cisco::diagnostic(patterns, error)
+                    } else {
+                        format!("invalid pattern: {e}")
+                    }
+                })
+        };
         if target == Target::Values {
             return Ok(Matcher {
-                re: compile(&Hir::alternation(parsed))?,
+                re: build(&Hir::alternation(parsed))?,
                 scan: Scan::Never,
             });
         }
@@ -107,12 +148,12 @@ impl Matcher {
         };
         let hir = lines(false);
         let scan = if hir.properties().look_set().contains(Look::EndLF) {
-            Scan::Lines(Some(Box::new(compile(&lines(true))?)))
+            Scan::Lines(Some(Box::new(build(&lines(true))?)))
         } else {
             Scan::Lines(None)
         };
         Ok(Matcher {
-            re: compile(&hir)?,
+            re: build(&hir)?,
             scan,
         })
     }
@@ -149,13 +190,6 @@ impl Matcher {
     pub fn find_iter<'a>(&'a self, content: &'a [u8]) -> impl Iterator<Item = (usize, usize)> + 'a {
         self.re.find_iter(content).map(|m| (m.start(), m.end()))
     }
-}
-
-fn compile(hir: &Hir) -> Result<meta::Regex, String> {
-    meta::Builder::new()
-        .configure(meta::Config::new().utf8_empty(false))
-        .build_from_hir(hir)
-        .map_err(|e| format!("invalid pattern: {e}"))
 }
 
 /// Finds matching lines in one buffer, front to back.

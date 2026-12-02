@@ -6,13 +6,13 @@ use encoding_rs::{CoderResult, Decoder, Encoding, UTF_8};
 use crate::sink::Sink;
 use crate::text::{Error, Text};
 
-use super::is_utf16;
+use super::{InputEncoding, bom, is_utf16};
 
 /// Keeps the decoder and read-ahead for one source. In particular, a second
 /// stdin operand after --until continues the same decoder.
 #[derive(Default)]
 pub(crate) struct Input {
-    initialized: bool,
+    encoding: Option<InputEncoding>,
     decoder: Option<Decode>,
 }
 
@@ -24,32 +24,34 @@ impl Input {
         rest: &mut Vec<u8>,
         text: &mut Text<'_>,
         sink: &mut Sink<W>,
-        select_output: impl FnOnce(&mut W, &'static Encoding),
+        select_output: impl FnOnce(&mut W, InputEncoding),
     ) -> Result<(), Error> {
         let mut prefetched = 0;
-        if !self.initialized {
-            if let Some(encoding) = forced.filter(|e| *e != UTF_8 && !is_utf16(e)) {
-                self.decoder = Some(Decode::new(encoding, &[]));
-            } else {
+        let input_encoding = match self.encoding {
+            Some(encoding) => encoding,
+            None => {
                 let buf = text.input_prefix();
-                let (read, bom) = probe(&mut source, buf).map_err(Error::Input)?;
-                let encoding = forced.or(bom).unwrap_or(UTF_8);
-                // Only consume the mark when it agrees with the chosen encoding.
-                let prefix = if bom == Some(encoding) {
-                    &[]
-                } else {
-                    &buf[..read]
+                let (read, marked) = probe(&mut source, buf).map_err(Error::Input)?;
+                let encoding = match (forced, marked) {
+                    (Some(forced), Some(marked)) if is_utf16(forced) && is_utf16(marked) => marked,
+                    (forced, marked) => forced.or(marked).unwrap_or(UTF_8),
                 };
+                let mark = marked
+                    .filter(|&m| m == encoding || (m == UTF_8 && !is_utf16(encoding)))
+                    .and_then(bom);
+                let prefix = if mark.is_some() { &[] } else { &buf[..read] };
                 if encoding == UTF_8 {
                     prefetched = prefix.len();
                 } else {
                     self.decoder = Some(Decode::new(encoding, prefix));
                 }
+                let info = InputEncoding { encoding, mark };
+                self.encoding = Some(info);
+                info
             }
-            self.initialized = true;
-        }
+        };
+        select_output(sink.writer_mut(), input_encoding);
         if let Some(decoder) = &mut self.decoder {
-            select_output(sink.writer_mut(), decoder.decoder.encoding());
             let mut reader = Decoded { decoder, source };
             text.process(&mut reader, rest, sink)?;
             // Return EOF to the text engine first so it can process the last
@@ -63,7 +65,6 @@ impl Input {
             }
             Ok(())
         } else {
-            select_output(sink.writer_mut(), UTF_8);
             text.process_prefetched(source, rest, prefetched, sink)
         }
     }
@@ -100,6 +101,9 @@ struct Decode {
     encoded: Box<[u8]>,
     utf8: Box<[u8]>,
     available: Range<usize>,
+    /// Bytes left to decode from the current read, if the decoder has not
+    /// returned InputEmpty yet.
+    queued: Option<Range<usize>>,
     // The initial prefix or one byte of an unfinished UTF-16 code unit.
     held: usize,
     eof: bool,
@@ -115,6 +119,7 @@ impl Decode {
             encoded,
             utf8: vec![0; DECODED_CAPACITY].into_boxed_slice(),
             available: 0..0,
+            queued: None,
             held: prefix.len(),
             eof: false,
             incomplete: false,
@@ -140,27 +145,31 @@ impl<R: Read> Read for Decoded<'_, R> {
             return Ok(0);
         }
         while d.available.is_empty() {
-            if d.eof {
-                d.incomplete = d.held != 0;
-                d.held = 0;
-                return Ok(0);
-            }
-            let read = read_retry(&mut self.source, &mut d.encoded[d.held..])?;
-            let filled = d.held + read;
-            d.held = if is_utf16(d.decoder.encoding()) {
-                filled % 2
+            let queued = if let Some(queued) = d.queued.take() {
+                queued
             } else {
-                0
+                if d.eof {
+                    d.incomplete = d.held != 0;
+                    d.held = 0;
+                    return Ok(0);
+                }
+                let read = read_retry(&mut self.source, &mut d.encoded[d.held..])?;
+                let filled = d.held + read;
+                d.held = if is_utf16(d.decoder.encoding()) {
+                    filled % 2
+                } else {
+                    0
+                };
+                d.eof = read == 0;
+                0..filled - d.held
             };
-            let usable = filled - d.held;
-            d.eof = read == 0;
             let (result, consumed, written, _) =
                 d.decoder
-                    .decode_to_utf8(&d.encoded[..usable], &mut d.utf8, d.eof);
-            debug_assert_eq!(result, CoderResult::InputEmpty);
-            debug_assert_eq!(consumed, usable);
-            if d.held != 0 {
-                d.encoded[0] = d.encoded[usable];
+                    .decode_to_utf8(&d.encoded[queued.clone()], &mut d.utf8, d.eof);
+            match result {
+                CoderResult::InputEmpty if d.held != 0 => d.encoded[0] = d.encoded[queued.end],
+                CoderResult::InputEmpty => {}
+                CoderResult::OutputFull => d.queued = Some(queued.start + consumed..queued.end),
             }
             d.available = 0..written;
         }
@@ -169,5 +178,83 @@ impl<R: Read> Read for Decoded<'_, R> {
         dst[..len].copy_from_slice(&d.utf8[d.available.start..end]);
         d.available.start = end;
         Ok(len)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use encoding_rs::{UTF_16LE, WINDOWS_1251};
+
+    #[test]
+    fn decoder_keeps_input_when_its_output_buffer_fills() {
+        let mut decode = Decode::new(WINDOWS_1251, &[]);
+        decode.utf8 = vec![0; 4].into_boxed_slice();
+        let mut out = String::new();
+        Decoded {
+            decoder: &mut decode,
+            source: &b"\xcf\xf0\xe8\xe2\xe5\xf2\r\n"[..],
+        }
+        .read_to_string(&mut out)
+        .unwrap();
+        assert_eq!(out, "Привет\r\n");
+    }
+
+    #[test]
+    fn decoder_preserves_surrogates_across_reads_and_replaces_unpaired_ones() {
+        let mut data = "💡".encode_utf16().collect::<Vec<_>>();
+        data.extend([0xd800, b'\n'.into()]);
+        let data = data
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        let mut decode = Decode::new(UTF_16LE, &[]);
+        let source = data
+            .chunks(1)
+            .fold(Box::new(io::empty()) as Box<dyn Read>, |reader, byte| {
+                Box::new(reader.chain(byte))
+            });
+        let mut out = String::new();
+        Decoded {
+            decoder: &mut decode,
+            source,
+        }
+        .read_to_string(&mut out)
+        .unwrap();
+        assert_eq!(out, "💡�\n");
+    }
+
+    #[test]
+    fn input_error_keeps_only_complete_decoded_lines() {
+        struct ReadError;
+        impl Read for ReadError {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::ConnectionReset.into())
+            }
+        }
+
+        let data = &b"\xff\xfea\0\n\0b\0"[..];
+        let mut text = Text::new(crate::text::TextOptions {
+            section: None,
+            select: crate::text::Select::Own,
+            invert: false,
+            begin: None,
+            until: None,
+            tab_width: 4,
+        });
+        let mut out = Vec::new();
+        let mut sink = Sink::new(&mut out, crate::sink::SinkOptions::default());
+        let result = Input::default().process(
+            data.chain(ReadError),
+            None,
+            &mut Vec::new(),
+            &mut text,
+            &mut sink,
+            |_, _| {},
+        );
+        assert!(
+            matches!(result, Err(Error::Input(e)) if e.kind() == io::ErrorKind::ConnectionReset)
+        );
+        assert_eq!(out, b"a\n");
     }
 }
