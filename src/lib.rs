@@ -9,6 +9,7 @@
 
 mod cisco;
 pub mod cli;
+pub mod color;
 mod encoding;
 pub mod format;
 pub mod json;
@@ -17,12 +18,14 @@ pub mod matcher;
 pub mod sink;
 pub mod text;
 pub mod toml;
+pub mod walk;
 pub mod xml;
 
 use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Read, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 use cli::{Action, Config};
@@ -109,15 +112,23 @@ fn execute(cfg: &Config) -> u8 {
             return 2;
         }
     };
+    if let Err(msg) = walk::validate_globs(&cfg.globs) {
+        report(&[msg.as_bytes()]);
+        return 2;
+    }
 
     let stdin_only = [OsStr::new("-")];
-    let inputs: Vec<&OsStr> = if cfg.files.is_empty() {
+    let cwd_only = [OsStr::new(".")];
+    let implicit_cwd = cfg.recursive && cfg.files.is_empty();
+    let inputs: Vec<&OsStr> = if implicit_cwd {
+        cwd_only.to_vec()
+    } else if cfg.files.is_empty() {
         stdin_only.to_vec()
     } else {
         cfg.files.iter().map(|f| f.as_os_str()).collect()
     };
-    let several = inputs.len() > 1;
-    let count = cfg.count.then(|| {
+    let several = cfg.recursive || inputs.len() > 1;
+    let count = (cfg.count && !cfg.files_with_matches).then(|| {
         if section.is_some() && !cfg.invert {
             Count::Sections
         } else {
@@ -126,7 +137,18 @@ fn execute(cfg: &Config) -> u8 {
     });
     let stdout = io::stdout();
     let interactive = stdout.is_terminal();
-    let output = io::BufWriter::with_capacity(256 * 1024, stdout.lock());
+    let use_color = !cfg.files_with_matches && !cfg.count && color::enabled(cfg.color, interactive);
+    let (highlight, highlight_skip_blank) = if use_color {
+        if !cfg.invert && section.is_some() {
+            (section.clone(), true)
+        } else if include.is_some() {
+            (include.clone(), false)
+        } else {
+            (None, false)
+        }
+    } else {
+        (None, false)
+    };
     let sink_options = SinkOptions {
         include,
         exclude,
@@ -136,6 +158,10 @@ fn execute(cfg: &Config) -> u8 {
         count_labels: several && !cfg.no_filename,
         flush_chunks: interactive,
         line_buffered: cfg.line_buffered,
+        files_with_matches: cfg.files_with_matches,
+        color: use_color,
+        highlight,
+        highlight_skip_blank,
     };
     let text = Text::new(TextOptions {
         section: section.as_ref(),
@@ -146,31 +172,71 @@ fn execute(cfg: &Config) -> u8 {
         tab_width: cfg.tab_width,
     });
 
-    if let Some(mode) = cfg.output_encoding {
-        let output = encoding::Writer::new(output, mode);
-        execute_inputs(
-            cfg,
-            &inputs,
-            Sink::new(output, sink_options),
-            text,
-            encoding::Writer::select,
-            encoding::Writer::finish,
-        )
-    } else {
-        execute_inputs(
-            cfg,
-            &inputs,
-            Sink::new(output, sink_options),
-            text,
-            |_, _| {},
-            |_| Ok(()),
-        )
+    match (use_color, cfg.output_encoding) {
+        (false, None) => {
+            let output = io::BufWriter::with_capacity(256 * 1024, stdout.lock());
+            execute_inputs(
+                cfg,
+                &inputs,
+                implicit_cwd,
+                Sink::new(output, sink_options),
+                text,
+                |_, _| {},
+                |_| Ok(()),
+            )
+        }
+        (true, None) => {
+            let output =
+                io::BufWriter::with_capacity(256 * 1024, color::stdout_writer(stdout.lock()));
+            execute_inputs(
+                cfg,
+                &inputs,
+                implicit_cwd,
+                Sink::new(output, sink_options),
+                text,
+                |_, _| {},
+                |_| Ok(()),
+            )
+        }
+        (false, Some(mode)) => {
+            let output = encoding::Writer::new(
+                io::BufWriter::with_capacity(256 * 1024, stdout.lock()),
+                mode,
+            );
+            execute_inputs(
+                cfg,
+                &inputs,
+                implicit_cwd,
+                Sink::new(output, sink_options),
+                text,
+                encoding::Writer::select,
+                encoding::Writer::finish,
+            )
+        }
+        (true, Some(mode)) => {
+            let output = encoding::Writer::new(
+                io::BufWriter::with_capacity(256 * 1024, color::stdout_writer(stdout.lock())),
+                mode,
+            );
+            execute_inputs(
+                cfg,
+                &inputs,
+                implicit_cwd,
+                Sink::new(output, sink_options),
+                text,
+                encoding::Writer::select,
+                encoding::Writer::finish,
+            )
+        }
     }
 }
 
+/// Processes all input operands (walking directories when `cfg.recursive` is
+/// set) and returns the exit code.
 fn execute_inputs<W: Write>(
     cfg: &Config,
     inputs: &[&OsStr],
+    implicit_cwd: bool,
     mut sink: Sink<W>,
     mut text: Text<'_>,
     select_output: impl Fn(&mut W, &'static encoding_rs::Encoding),
@@ -182,41 +248,137 @@ fn execute_inputs<W: Write>(
     let mut stdin_rest = Vec::new();
     let mut stdin_encoding = encoding::Input::default();
     let mut file_rest = Vec::new();
+    let mut walk_rest = Vec::new();
     for &input in inputs {
-        let label = label(input);
-        let result = if input == "-" {
-            sink.start_file(&label);
-            stdin_encoding.process(
+        if input == "-" {
+            let lbl = label(input);
+            sink.start_file(&lbl);
+            match stdin_encoding.process(
                 io::stdin().lock(),
                 cfg.encoding,
                 &mut stdin_rest,
                 &mut text,
                 &mut sink,
                 &select_output,
-            )
-        } else {
-            match open(input) {
-                Ok(file) => {
-                    sink.start_file(&label);
-                    let result = encoding::Input::default().process(
-                        file,
-                        cfg.encoding,
-                        &mut file_rest,
-                        &mut text,
-                        &mut sink,
-                        &select_output,
-                    );
-                    file_rest.clear();
-                    result
+            ) {
+                Ok(()) => {}
+                Err(text::Error::Input(e)) => {
+                    report(&[&lbl, b": ", message(&e).as_bytes()]);
+                    any_error = true;
+                    continue;
                 }
-                Err(e) => Err(text::Error::Input(e)),
+                Err(text::Error::Output(e)) => return output_error(&e),
             }
+            match sink.end_file() {
+                Ok(selected) => any_selected |= selected,
+                Err(e) => return output_error(&e),
+            }
+            continue;
+        }
+        if cfg.recursive {
+            let lbl = label(input);
+            match std::fs::metadata(input) {
+                Err(e) => {
+                    report(&[&lbl, b": ", message(&e).as_bytes()]);
+                    any_error = true;
+                    continue;
+                }
+                Ok(meta) if meta.is_dir() => {
+                    let walk = match walk::walk_dir(Path::new(input), &cfg.globs, implicit_cwd) {
+                        Ok(w) => w,
+                        Err(msg) => {
+                            report(&[msg.as_bytes()]);
+                            return 2;
+                        }
+                    };
+                    for item in walk {
+                        let path = match item {
+                            Ok(p) => p,
+                            Err(err) => {
+                                match err.path {
+                                    Some(p) => report(&[
+                                        &label(p.as_os_str()),
+                                        b": ",
+                                        err.message.as_bytes(),
+                                    ]),
+                                    None => report(&[err.message.as_bytes()]),
+                                }
+                                any_error = true;
+                                continue;
+                            }
+                        };
+                        let flbl = label(path.as_os_str());
+                        let mut file = match File::open(&path) {
+                            Ok(f) => f,
+                            Err(e) => {
+                                report(&[&flbl, b": ", message(&e).as_bytes()]);
+                                any_error = true;
+                                continue;
+                            }
+                        };
+                        if let Err(e) = walk::read_prefix(&mut file, &mut file_rest) {
+                            file_rest.clear();
+                            report(&[&flbl, b": ", message(&e).as_bytes()]);
+                            any_error = true;
+                            continue;
+                        }
+                        if walk::is_binary(&file_rest, cfg.encoding) {
+                            file_rest.clear();
+                            continue;
+                        }
+                        sink.start_file(&flbl);
+                        let source = io::Cursor::new(file_rest.as_slice()).chain(file);
+                        let result = encoding::Input::default().process(
+                            source,
+                            cfg.encoding,
+                            &mut walk_rest,
+                            &mut text,
+                            &mut sink,
+                            &select_output,
+                        );
+                        walk_rest.clear();
+                        file_rest.clear();
+                        match result {
+                            Ok(()) => {}
+                            Err(text::Error::Input(e)) => {
+                                report(&[&flbl, b": ", message(&e).as_bytes()]);
+                                any_error = true;
+                                continue;
+                            }
+                            Err(text::Error::Output(e)) => return output_error(&e),
+                        }
+                        match sink.end_file() {
+                            Ok(selected) => any_selected |= selected,
+                            Err(e) => return output_error(&e),
+                        }
+                    }
+                    continue;
+                }
+                Ok(_) => {}
+            }
+        }
+        let lbl = label(input);
+        let result = match open(input) {
+            Ok(file) => {
+                sink.start_file(&lbl);
+                let result = encoding::Input::default().process(
+                    file,
+                    cfg.encoding,
+                    &mut file_rest,
+                    &mut text,
+                    &mut sink,
+                    &select_output,
+                );
+                file_rest.clear();
+                result
+            }
+            Err(e) => Err(text::Error::Input(e)),
         };
         match result {
             Ok(()) => {}
             Err(text::Error::Input(e)) => {
                 // No count line for an input with a read error (spec 4.5).
-                report(&[&label, b": ", message(&e).as_bytes()]);
+                report(&[&lbl, b": ", message(&e).as_bytes()]);
                 any_error = true;
                 continue;
             }

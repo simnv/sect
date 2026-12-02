@@ -124,6 +124,9 @@ impl<'a> Text<'a> {
                     rest.extend_from_slice(&buf[stop..filled]);
                     break;
                 }
+                if sink.should_stop() {
+                    return Ok(());
+                }
                 if eof {
                     break;
                 }
@@ -145,6 +148,9 @@ impl<'a> Text<'a> {
                     return Err(Error::Input(e));
                 }
             }
+        }
+        if sink.should_stop() {
+            return Ok(());
         }
         engine.finish(sink).map_err(Error::Output)
     }
@@ -326,6 +332,9 @@ impl Stream<'_> {
                 if at < stop {
                     if self.emit_other {
                         sink.lines(&chunk[at..stop], *lineno, false)?;
+                        if sink.should_stop() {
+                            return Ok(());
+                        }
                     }
                     if numbers {
                         *lineno += count_lf(&chunk[at..stop]);
@@ -336,6 +345,10 @@ impl Stream<'_> {
                 let width = indent(content(&chunk[start..end]), self.tab);
                 self.open = Some(width.expect("a blank line never matches"));
                 sink.section();
+                if self.emit_selected && sink.stop_on_section() {
+                    sink.mark_file_matched()?;
+                    return Ok(());
+                }
                 run = start;
                 if self.emit_selected && numbers {
                     sink.line(&chunk[start..end], *lineno, true)?;
@@ -378,6 +391,9 @@ impl Stream<'_> {
                 Some(_) => {
                     // The section ends before this line; test it again.
                     self.close(chunk, run, at, sink)?;
+                    if sink.should_stop() {
+                        return Ok(());
+                    }
                     continue;
                 }
             }
@@ -531,6 +547,9 @@ impl Blocks<'_> {
                     // block (spec 4.3): print it at once (-v) or drop it.
                     if self.invert && self.emit {
                         sink.lines(&chunk[at..end], *lineno, false)?;
+                        if sink.should_stop() {
+                            return Ok(());
+                        }
                     }
                 } else {
                     self.lines.push(BlockLine {
@@ -555,6 +574,9 @@ impl Blocks<'_> {
             if self.stack.is_empty() {
                 // A line with no parent starts a new block.
                 self.end_block(&chunk[..at], sink)?;
+                if sink.should_stop() {
+                    return Ok(());
+                }
                 self.base = at;
                 self.first_lineno = *lineno;
             }
@@ -572,6 +594,10 @@ impl Blocks<'_> {
                 flags: if matched { MATCHED } else { 0 },
             });
             if matched {
+                if !self.invert && sink.stop_on_section() {
+                    sink.mark_file_matched()?;
+                    return Ok(());
+                }
                 let target_pos = depth.saturating_sub(self.level);
                 let target = if depth == 0 {
                     index

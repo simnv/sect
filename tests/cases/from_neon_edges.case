@@ -354,15 +354,6 @@ a
 --- expected
 --- status
 2
-=== unsupported option -r returns exit code 2
---- args
--r
-a
---- input
-a
---- expected
---- status
-2
 === unsupported option -V returns exit code 2
 --- args
 -V

@@ -4,6 +4,7 @@ use std::ffi::OsString;
 
 use encoding_rs::Encoding;
 
+use crate::color::ColorChoice;
 use crate::encoding;
 use crate::text::Select;
 
@@ -37,10 +38,14 @@ pub struct Config {
     /// Flush the output after each line (`--line-buffered`).
     pub line_buffered: bool,
     pub format: Format,
+    pub recursive: bool,
+    pub globs: Vec<String>,
+    pub files_with_matches: bool,
     pub encoding: Option<&'static Encoding>,
     pub output_encoding: Option<OutputEncoding>,
     pub no_filename: bool,
-    /// Input operands. Empty: stdin. `-` is stdin.
+    pub color: ColorChoice,
+    /// Input operands. Empty: stdin (or current directory with `-r`). `-` is stdin.
     pub files: Vec<OsString>,
 }
 
@@ -62,9 +67,13 @@ impl Default for Config {
             tab_width: 4,
             line_buffered: false,
             format: Format::Auto,
+            recursive: false,
+            globs: Vec::new(),
+            files_with_matches: false,
             encoding: None,
             output_encoding: None,
             no_filename: false,
+            color: ColorChoice::Auto,
             files: Vec::new(),
         }
     }
@@ -73,7 +82,7 @@ impl Default for Config {
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
-    Run(Config),
+    Run(Box<Config>),
     Help,
     Version,
     EncodingList,
@@ -105,10 +114,15 @@ Options:
       --tab-width N      Width of a tab for indentation, 1 to 255 (default 4)
       --line-buffered    Flush the output after each line
   -f, --format FMT       Input format: auto (default) or text
+  -r, --recursive        Walk directory operands (obeys .gitignore, skips hidden and binary)
+  -g, --glob GLOB        With -r: include or exclude (!GLOB) paths (repeatable)
+  -l, --files-with-matches
+                         Print only the names of files with a selection
       --encoding ENC     Input encoding (default auto; 'list' prints names)
       --output-encoding ENC
                          Output encoding, or 'same' to use the input encoding
       --no-filename      Do not print file headers
+      --color WHEN       When to use color: auto (default), always or never
   -h, --help             Print this help
       --version          Print the version
 
@@ -182,6 +196,10 @@ where
                     }
                 };
             }
+            Short('r') | Long("recursive") => cfg.recursive = true,
+            Short('g') | Long("glob") => cfg.globs.push(text(parser.value())?),
+            Short('l') | Long("files-with-matches") => cfg.files_with_matches = true,
+            Long("color" | "colour") => cfg.color = ColorChoice::parse(&text(parser.value())?)?,
             Long("encoding") => {
                 let name = text(parser.value())?;
                 cfg.encoding = match name.as_str() {
@@ -209,11 +227,7 @@ where
                 no_value(&mut parser, "--version")?;
                 return Ok(Action::Version);
             }
-            Short('r' | 'g' | 'l' | 'o' | 'k' | 'V')
-            | Long(
-                "recursive" | "glob" | "files-with-matches" | "color" | "colour" | "output" | "key"
-                | "value",
-            ) => {
+            Short('o' | 'k' | 'V') | Long("output" | "key" | "value") => {
                 let name = match arg {
                     Short(c) => format!("-{c}"),
                     Long(l) => format!("--{l}"),
@@ -249,7 +263,7 @@ where
         cfg.patterns.push(text(Ok(pattern))?);
     }
     cfg.files = operands.collect();
-    Ok(Action::Run(cfg))
+    Ok(Action::Run(Box::new(cfg)))
 }
 
 /// A parent level: a number from 1 to 255.
@@ -371,7 +385,7 @@ mod tests {
 
     fn run(args: &[&str]) -> Config {
         match parse(args) {
-            Ok(Action::Run(c)) => c,
+            Ok(Action::Run(c)) => *c,
             other => panic!("{other:?}"),
         }
     }
@@ -501,13 +515,38 @@ mod tests {
             &["--version=1"],
             &["-f", "json", "p"],
             &["-f", "csv", "p"],
-            &["-r", "p"],
             &["--cisco", "-F", "p"],
-            &["--color=never", "p"],
+            &["--color=yes", "p"],
+            &["--color"],
+            &["-g"],
             &["-c=1", "p"],
             &["-e"],
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn recursion_globs_files_and_color_options() {
+        let c = run(&[
+            "-rl",
+            "-g",
+            "*.cfg",
+            "--glob=!*.bak",
+            "--color=always",
+            "pat",
+            "dir",
+        ]);
+        assert!(c.recursive);
+        assert!(c.files_with_matches);
+        assert_eq!(c.globs, ["*.cfg", "!*.bak"]);
+        assert_eq!(c.color, ColorChoice::Always);
+        assert_eq!(c.patterns, ["pat"]);
+        assert_eq!(c.files, ["dir"]);
+
+        assert_eq!(run(&["--colour", "never", "pat"]).color, ColorChoice::Never);
+        assert_eq!(run(&["--color", "auto", "pat"]).color, ColorChoice::Auto);
+        assert_eq!(run(&["pat"]).color, ColorChoice::Auto);
+        assert_eq!(run(&["-gp2", "-e", "x"]).globs, ["p2"]);
     }
 }

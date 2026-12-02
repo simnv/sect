@@ -480,10 +480,10 @@ fn usage_errors_exit_2() {
         &["--tab-width", "256", "p"],
         &["-x", "p"],
         &["--tab-width", "0", "p"],
-        &["-r", "p"],
         &["--cisco=value", "p"],
-        &["-l", "p"],
-        &["--color", "never", "p"],
+        &["--cisco", "-F", "p"],
+        &["--color", "bogus", "p"],
+        &["-g", "[unclosed", "p"],
         &["--encoding", "invalid-charset", "p"],
         &["-o", "json", "p"],
         &["-f", "json", "p"],
@@ -500,7 +500,7 @@ fn usage_errors_exit_2() {
             stderr(&out)
         );
     }
-    assert!(stderr(&sect(&["-r", "p"], b"")).contains("not supported yet"));
+    assert!(stderr(&sect(&["-o", "json", "p"], b"")).contains("not supported yet"));
     assert!(stderr(&sect(&["-f", "yaml", "p"], b"")).contains("not supported yet"));
 }
 

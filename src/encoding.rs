@@ -32,6 +32,6 @@ pub(crate) fn named(option: &str, name: &str) -> Result<&'static Encoding, Strin
     })
 }
 
-fn is_utf16(encoding: &Encoding) -> bool {
+pub(crate) fn is_utf16(encoding: &Encoding) -> bool {
     encoding == UTF_16LE || encoding == UTF_16BE
 }

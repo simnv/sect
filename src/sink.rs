@@ -34,6 +34,14 @@ pub struct SinkOptions {
     pub flush_chunks: bool,
     /// Flush after each write of output lines (`--line-buffered`).
     pub line_buffered: bool,
+    /// Print only the names of files with a selection (`-l`).
+    pub files_with_matches: bool,
+    /// Emit ANSI colors for file headers and matched text.
+    pub color: bool,
+    /// Pattern whose matches are highlighted in bold red when `color` is true.
+    pub highlight: Option<Matcher>,
+    /// Skip blank lines when highlighting (true for section patterns).
+    pub highlight_skip_blank: bool,
 }
 
 /// The output sink.
@@ -42,6 +50,9 @@ pub struct Sink<W: Write> {
     exclude: Option<Matcher>,
     numbers: bool,
     count: Option<Count>,
+    files_with_matches: bool,
+    highlight: Option<Matcher>,
+    highlight_skip_blank: bool,
     flush_chunks: bool,
     out: Output<W>,
 }
@@ -54,6 +65,8 @@ struct Output<W: Write> {
     line_buffered: bool,
     headers: bool,
     count_labels: bool,
+    files_with_matches: bool,
+    color: bool,
     label: Vec<u8>,
     /// No output for the current file yet.
     fresh: bool,
@@ -63,26 +76,41 @@ struct Output<W: Write> {
     ends_lf: bool,
     /// Lines output or sections counted for the current file.
     n: u64,
+    /// True once `-l` has recorded a selection for the current file.
+    stop: bool,
 }
 
 impl<W: Write> Sink<W> {
     pub fn new(w: W, opts: SinkOptions) -> Sink<W> {
+        let count = if opts.files_with_matches {
+            None
+        } else {
+            opts.count
+        };
+        let color = opts.color && count.is_none() && !opts.files_with_matches;
+        let highlight = if color { opts.highlight } else { None };
         Sink {
             include: opts.include,
             exclude: opts.exclude,
             numbers: opts.line_numbers,
-            count: opts.count,
+            count,
+            files_with_matches: opts.files_with_matches,
+            highlight,
+            highlight_skip_blank: opts.highlight_skip_blank,
             flush_chunks: opts.flush_chunks,
             out: Output {
                 w,
                 line_buffered: opts.line_buffered,
-                headers: opts.headers && opts.count.is_none(),
+                headers: opts.headers && count.is_none() && !opts.files_with_matches,
                 count_labels: opts.count_labels,
+                files_with_matches: opts.files_with_matches,
+                color,
                 label: Vec::new(),
                 fresh: true,
                 wrote_any: false,
                 ends_lf: true,
                 n: 0,
+                stop: false,
             },
         }
     }
@@ -94,6 +122,7 @@ impl<W: Write> Sink<W> {
         self.out.label.extend_from_slice(label);
         self.out.fresh = true;
         self.out.n = 0;
+        self.out.stop = false;
     }
 
     /// Ends the output of one input. Prints the count with `-c`. Returns
@@ -121,7 +150,26 @@ impl<W: Write> Sink<W> {
     /// and "matched" marks.
     #[inline]
     pub fn line_numbers(&self) -> bool {
-        self.numbers && self.count.is_none()
+        self.numbers && self.count.is_none() && !self.files_with_matches
+    }
+
+    /// True once `-l` has already printed this file's name and reading can stop.
+    #[inline]
+    pub fn should_stop(&self) -> bool {
+        self.out.stop
+    }
+
+    /// True if `-l` can stop immediately on the first non-inverted section
+    /// match (no `--include` or `--exclude` can remove it).
+    #[inline]
+    pub fn stop_on_section(&self) -> bool {
+        self.files_with_matches && self.include.is_none() && self.exclude.is_none()
+    }
+
+    /// Marks the current file as matched for `-l`, printing its name once.
+    #[inline]
+    pub fn mark_file_matched(&mut self) -> io::Result<()> {
+        self.out.mark_file_matched()
     }
 
     /// Records one selected section that is not inside another one.
@@ -136,11 +184,11 @@ impl<W: Write> Sink<W> {
     /// input can have no LF). `first` is the input line number of the first
     /// line. `matched` gives the `:` mark of `-n` (else `-`) to all lines.
     pub fn lines(&mut self, bytes: &[u8], first: u64, matched: bool) -> io::Result<()> {
-        if bytes.is_empty() || self.count == Some(Count::Sections) {
+        if bytes.is_empty() || self.count == Some(Count::Sections) || self.out.stop {
             return Ok(());
         }
         let numbers = self.line_numbers();
-        if self.include.is_none() && !numbers {
+        if self.include.is_none() && !numbers && self.highlight.is_none() {
             return match &self.exclude {
                 None => self.out.bulk(bytes, self.count.is_some()),
                 Some(exclude) => {
@@ -153,6 +201,9 @@ impl<W: Write> Sink<W> {
                             return self.out.bulk(&bytes[at..], counting);
                         };
                         self.out.bulk(&bytes[at..skip], counting)?;
+                        if self.out.stop {
+                            return Ok(());
+                        }
                         at = line_end(bytes, skip);
                     }
                     Ok(())
@@ -180,10 +231,18 @@ impl<W: Write> Sink<W> {
                 .as_ref()
                 .is_some_and(|m| m.is_match(content(line)))
             {
+                if self.files_with_matches {
+                    return self.out.mark_file_matched();
+                }
                 if self.count.is_some() {
                     self.out.n += 1;
                 } else {
-                    self.out.line(line, numbers.then_some((number, matched)))?;
+                    self.out.line(
+                        line,
+                        numbers.then_some((number, matched)),
+                        self.highlight.as_ref(),
+                        self.highlight_skip_blank,
+                    )?;
                 }
             }
             number += 1;
@@ -196,8 +255,14 @@ impl<W: Write> Sink<W> {
     /// have no LF), with its input line number and "matched" mark.
     #[inline]
     pub fn line(&mut self, line: &[u8], number: u64, matched: bool) -> io::Result<()> {
+        if self.out.stop {
+            return Ok(());
+        }
         if self.include.is_some() || self.exclude.is_some() {
             return self.lines(line, number, matched);
+        }
+        if self.files_with_matches {
+            return self.out.mark_file_matched();
         }
         match self.count {
             Some(Count::Sections) => Ok(()),
@@ -207,7 +272,12 @@ impl<W: Write> Sink<W> {
             }
             None => {
                 let numbers = self.numbers.then_some((number, matched));
-                self.out.line(line, numbers)
+                self.out.line(
+                    line,
+                    numbers,
+                    self.highlight.as_ref(),
+                    self.highlight_skip_blank,
+                )
             }
         }
     }
@@ -245,11 +315,23 @@ impl<W: Write> Output<W> {
                 if self.wrote_any {
                     self.w.write_all(b"\n")?;
                 }
-                self.w.write_all(b"==> ")?;
-                self.w.write_all(&self.label)?;
-                self.w.write_all(b" <==\n")?;
+                crate::color::write_header(&mut self.w, &self.label, self.color)?;
             }
             self.wrote_any = true;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn mark_file_matched(&mut self) -> io::Result<()> {
+        if !self.stop {
+            self.stop = true;
+            self.n = 1;
+            self.w.write_all(&self.label)?;
+            self.w.write_all(b"\n")?;
+            if self.line_buffered {
+                self.w.flush()?;
+            }
         }
         Ok(())
     }
@@ -258,6 +340,9 @@ impl<W: Write> Output<W> {
     fn bulk(&mut self, bytes: &[u8], counting: bool) -> io::Result<()> {
         if bytes.is_empty() {
             return Ok(());
+        }
+        if self.files_with_matches {
+            return self.mark_file_matched();
         }
         if counting {
             self.n += count_lines(bytes);
@@ -274,7 +359,13 @@ impl<W: Write> Output<W> {
     }
 
     #[inline]
-    fn line(&mut self, line: &[u8], number: Option<(u64, bool)>) -> io::Result<()> {
+    fn line(
+        &mut self,
+        line: &[u8],
+        number: Option<(u64, bool)>,
+        highlight: Option<&Matcher>,
+        skip_blank: bool,
+    ) -> io::Result<()> {
         self.begin()?;
         if let Some((n, matched)) = number {
             let mut buf = [0u8; 21];
@@ -282,7 +373,10 @@ impl<W: Write> Output<W> {
             buf[20] = if matched { b':' } else { b'-' };
             self.w.write_all(&buf[20 - digits..])?;
         }
-        self.w.write_all(line)?;
+        match highlight {
+            Some(m) => crate::color::write_highlighted_line(&mut self.w, line, m, skip_blank)?,
+            None => self.w.write_all(line)?,
+        }
         self.ends_lf = line.last() == Some(&b'\n');
         self.n += 1;
         if self.line_buffered {
