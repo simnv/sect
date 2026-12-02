@@ -233,7 +233,7 @@ packages
         name: nginx
         state: restarted
 --- expected
-name: Install packages
+      name: Install packages
         name: "{{ packages }}"
 === -v removes the handlers
 --- args

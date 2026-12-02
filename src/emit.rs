@@ -48,6 +48,9 @@ pub struct Syntax {
     pub comments: bool,
     /// Remove the `,` that the removal of a last member leaves (JSON).
     pub trailing_comma: bool,
+    /// Block items: `- ` and `? ` marks can be before a member on its line
+    /// (YAML).
+    pub item_marks: bool,
 }
 
 impl Syntax {
@@ -57,21 +60,25 @@ impl Syntax {
                 comma: true,
                 comments: false,
                 trailing_comma: true,
+                item_marks: false,
             },
             Kind::Toml => Syntax {
                 comma: true,
                 comments: true,
                 trailing_comma: false,
+                item_marks: false,
             },
             Kind::Yaml => Syntax {
                 comma: true,
                 comments: true,
                 trailing_comma: false,
+                item_marks: true,
             },
             Kind::Xml => Syntax {
                 comma: false,
                 comments: false,
                 trailing_comma: false,
+                item_marks: false,
             },
         }
     }
@@ -109,6 +116,27 @@ pub fn expand(
         Some(_) => return None,
     };
     Some((range, comma))
+}
+
+/// The end of the last `- ` or `? ` mark if `doc[start..at]` (from a line
+/// start to a member) holds only blanks and such marks, at least one.
+fn after_item_marks(doc: &[u8], start: usize, at: usize) -> Option<usize> {
+    let mut i = start;
+    let mut mark = None;
+    loop {
+        while i < at && is_blank(doc[i]) {
+            i += 1;
+        }
+        if i == at {
+            return mark;
+        }
+        if matches!(doc[i], b'-' | b'?') && i + 1 < at && is_blank(doc[i + 1]) {
+            i += 1;
+            mark = Some(i);
+        } else {
+            return None;
+        }
+    }
 }
 
 /// Counts LF bytes. The plain loop compiles to vector code.
@@ -255,7 +283,12 @@ impl Emitter {
                         let lf = columns.end(doc, member.end);
                         let cr = lf > member.end && doc[lf - 1] == b'\r';
                         let rest = lf - member.end - usize::from(cr);
-                        let pad: &[u8] = if memchr(b'\n', &doc[member.clone()]).is_some() {
+                        // Spaces up to the column: a member with more lines,
+                        // and in YAML a member after `- ` or `? ` marks.
+                        let pad: &[u8] = if memchr(b'\n', &doc[member.clone()]).is_some()
+                            || (syntax.item_marks
+                                && after_item_marks(doc, start, member.start).is_some())
+                        {
                             columns.pad(doc, member.start)
                         } else {
                             b""
@@ -341,7 +374,7 @@ impl Emitter {
                     range
                 }
                 None => {
-                    let (range, comma) = inline(doc, member, &self.removed, syntax);
+                    let (range, comma) = inline(doc, member, start, &self.removed, syntax);
                     commas.extend(comma);
                     range
                 }
@@ -427,9 +460,23 @@ fn comma_before(doc: &[u8], at: usize, removed: &[Range<usize>]) -> Option<usize
 fn inline(
     doc: &[u8],
     member: &Range<usize>,
+    start: usize,
     removed: &[Range<usize>],
     syntax: Syntax,
 ) -> (Range<usize>, Option<usize>) {
+    // YAML: a member after a `- ` mark that ends its line goes with the
+    // blanks before it; the mark stays (spec 7).
+    if syntax.item_marks
+        && let Some(mark) = after_item_marks(doc, start, member.start)
+    {
+        let mut i = member.end;
+        while doc.get(i).is_some_and(|&b| is_blank(b)) {
+            i += 1;
+        }
+        if matches!(doc.get(i), None | Some(b'\n' | b'\r')) {
+            return (mark..i, None);
+        }
+    }
     if !syntax.comma {
         return (member.clone(), None);
     }
@@ -568,17 +615,36 @@ mod tests {
         comma: true,
         comments: false,
         trailing_comma: true,
+        item_marks: false,
     };
     const TOML: Syntax = Syntax {
         comma: true,
         comments: true,
         trailing_comma: false,
+        item_marks: false,
     };
     const XML: Syntax = Syntax {
         comma: false,
         comments: false,
         trailing_comma: false,
+        item_marks: false,
     };
+
+    #[test]
+    fn item_marks() {
+        let mark = |s: &str| {
+            let at = s.find('|').unwrap();
+            let doc = s.replace('|', "");
+            after_item_marks(doc.as_bytes(), 0, at)
+        };
+        assert_eq!(mark("- |a: 1"), Some(1));
+        assert_eq!(mark("  - ? |a"), Some(5));
+        assert_eq!(mark("- -\t|a"), Some(3));
+        assert_eq!(mark("  |a"), None);
+        assert_eq!(mark("-|a"), None);
+        assert_eq!(mark("- [|a"), None);
+        assert_eq!(mark("x: |a"), None);
+    }
 
     fn exp(doc: &[u8], member: Range<usize>, syntax: Syntax) -> Option<Range<usize>> {
         let start = memrchr(b'\n', &doc[..member.start]).map_or(0, |i| i + 1);

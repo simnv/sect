@@ -802,3 +802,66 @@ fn yaml_input() {
     check(&out, b"", 2);
     assert!(stderr(&out).contains("too large"), "{}", stderr(&out));
 }
+
+/// The output and status of `args` on `input` equal a run with no prefilter
+/// at all: one more pattern that matches nothing and has no literal (spec 7:
+/// `--strict` is not the reference of a prefilter test).
+#[track_caller]
+fn same_as_no_prefilter(args: &[&str], input: &[u8]) {
+    let fast = sect(args, input);
+    let mut reference: Vec<&str> = args.to_vec();
+    reference.extend(["-e", r"[^\s\S]"]);
+    let slow = sect(&reference, input);
+    assert_eq!(
+        (fast.status.code(), &fast.stdout, stderr(&fast)),
+        (slow.status.code(), &slow.stdout, stderr(&slow)),
+        "{args:?} {:?}",
+        String::from_utf8_lossy(input)
+    );
+}
+
+#[test]
+fn yaml_review_fixes() {
+    // A block scalar at the end of input with no line break: no final LF
+    // in the text, and the prefilter agrees with a run without it.
+    for doc in [
+        &b"k: |\n  a"[..],
+        b"k: >\n  a",
+        b"k: |+\n  a",
+        b"- >+\n  a",
+        b"k: |\r\n  a",
+    ] {
+        for pattern in ["a\\n", "^a$", "a"] {
+            same_as_no_prefilter(&["-f", "yaml", "-c", "-e", pattern], doc);
+            same_as_no_prefilter(&["-f", "yaml", "-v", "-e", pattern], doc);
+        }
+        check(&sect(&["-f", "yaml", "-c", "-e", "a\\n"], doc), b"0\n", 1);
+        check(&sect(&["-f", "yaml", "-c", "-V", "^a$"], doc), b"1\n", 0);
+    }
+    check(
+        &sect(&["-f", "yaml", "-c", "-e", "a\\n"], b"k: |\n  a\n"),
+        b"1\n",
+        0,
+    );
+    let d = Dir::new("yaml-review");
+    // Markdown, text and log files are never sniffed.
+    let front = b"---\ntitle: My post\n---\n# Heading\n\nSome paragraph text here.\n";
+    for name in [
+        "post.md",
+        "post.markdown",
+        "post.mdx",
+        "notes.txt",
+        "run.log",
+    ] {
+        let f = d.file(name, b"---\na: 1\nb: 2\n");
+        check(&sect(&["^a", &f], b""), b"a: 1\n", 0);
+        let out = sect(&["-o", "json", "a", &f], b"");
+        check(&out, b"", 2);
+    }
+    // Without the extension: the evidence after each marker.
+    let f = d.file("post", front);
+    check(&sect(&["Heading", &f], b""), b"# Heading\n", 0);
+    check(&sect(&["-c", "paragraph", &f], b""), b"1\n", 0);
+    let f = d.file("stream", b"---\na: 1\n---\n- b: 2\n");
+    check(&sect(&["-c", "^b$", &f], b""), b"1\n", 0);
+}

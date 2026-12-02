@@ -72,6 +72,15 @@ pub fn by_extension(path: &Path) -> Option<Kind> {
     })
 }
 
+/// True if the extension of `path` names a text format that is never
+/// sniffed as a structured format (Markdown front matter looks like YAML).
+pub fn never_sniffed(path: &Path) -> bool {
+    path.extension()
+        .and_then(OsStr::to_str)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|ext| matches!(ext.as_str(), "md" | "markdown" | "mdx" | "txt" | "log"))
+}
+
 /// The result of a sniff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sniff {
@@ -150,10 +159,7 @@ fn yaml(rest: &[u8], eof: bool, done: bool) -> Sniff {
             }
         }
     }
-    let is_marker = marker
-        .strip_prefix(b"---")
-        .is_some_and(|after| matches!(after.first(), None | Some(b' ' | b'\t')));
-    if !is_marker {
+    if !is_marker(marker) {
         return Sniff::Text;
     }
     loop {
@@ -168,6 +174,52 @@ fn yaml(rest: &[u8], eof: bool, done: bool) -> Sniff {
             };
         }
     }
+}
+
+/// A document start line: `---`, then only blanks and a comment.
+fn is_marker(line: &[u8]) -> bool {
+    let Some(after) = line.strip_prefix(b"---") else {
+        return false;
+    };
+    match after.iter().position(|&b| b != b' ' && b != b'\t') {
+        None => true,
+        Some(i) => i > 0 && after[i] == b'#',
+    }
+}
+
+/// True if the stream (a YAML document that the sniff selected, now in
+/// memory) has the evidence after each `---` line: the next line that is
+/// not blank and not a comment is a mapping line or a block sequence item.
+/// The sniff checked the first one; a Markdown file with front matter
+/// fails at its second `---`.
+pub fn yaml_stream_evidence(text: &[u8]) -> bool {
+    let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
+    let mut lines = YamlLines {
+        rest: text,
+        eof: true,
+    };
+    while let Some(line) = lines.next() {
+        if !line.starts_with(b"---") {
+            continue;
+        }
+        if !is_marker(line) {
+            return false;
+        }
+        let next = loop {
+            match lines.next() {
+                None => return false,
+                Some(l) if is_blank_or_comment(l) => continue,
+                Some(l) => break l,
+            }
+        };
+        let item = next.first() == Some(&b'-') && matches!(next.get(1), None | Some(b' ' | b'\t'));
+        if !(item || mapping_line(next)) {
+            return false;
+        }
+        // The line after the marker can be a marker again only if it
+        // passed as evidence: it did not.
+    }
+    true
 }
 
 /// The complete lines of a window (the last one also without LF at the end
@@ -217,12 +269,20 @@ fn mapping_line(line: &[u8]) -> bool {
                 match line.get(j) {
                     None => return false,
                     Some(b'\\') if q == b'"' => j += 2,
+                    // `''` in a single-quoted key is a quote.
+                    Some(b'\'') if q == b'\'' && line.get(j + 1) == Some(&b'\'') => j += 2,
                     Some(&b) if b == q => break j + 1,
                     Some(_) => j += 1,
                 }
             }
         }
-        Some(&b) if !b"-?:,[]{}#&*!|>'\"%@` \t".contains(&b) => {
+        // A plain key: not an indicator, but `-`, `?` and `:` can start one
+        // if a character that is not a blank follows.
+        Some(&b)
+            if !b"-?:,[]{}#&*!|>'\"%@` \t".contains(&b)
+                || (b"-?:".contains(&b)
+                    && line.get(i + 1).is_some_and(|&n| n != b' ' && n != b'\t')) =>
+        {
             let mut j = i;
             loop {
                 match line.get(j) {
@@ -518,12 +578,48 @@ mod tests {
         assert_eq!(at_eof("%YAML 1.2\na: 1\n"), Sniff::Text);
         assert_eq!(at_eof("-- x\n"), Sniff::Text);
         assert_eq!(at_eof("-1\n"), Sniff::Format(Kind::Json));
+        // Review: doubled quotes and an indicator that starts a plain key.
+        assert_eq!(at_eof("---\n'don''t': yes\n"), yaml);
+        assert_eq!(at_eof("---\n-foo: val\n"), yaml);
+        assert_eq!(at_eof("---\n:x: val\n"), yaml);
+        assert_eq!(at_eof("---\n- x: val\n"), yaml);
+        // Review: only blanks and a comment after the marker.
+        assert_eq!(at_eof("--- {\na: v\n}\n"), Sniff::Text);
+        assert_eq!(at_eof("--- text\na: v\n"), Sniff::Text);
+        assert_eq!(at_eof("---#x\na: v\n"), Sniff::Text);
         // Open evidence waits; a full window decides.
         assert_eq!(sniff(b"--", false, false), Sniff::More);
         assert_eq!(sniff(b"---\n", false, false), Sniff::More);
         assert_eq!(sniff(b"---\nkey: va", false, false), Sniff::More);
         assert_eq!(sniff(b"---\nkey: value\n", false, false), yaml);
         assert_eq!(sniff(b"---\n", false, true), Sniff::Text);
+    }
+
+    #[test]
+    fn yaml_evidence_after_each_marker() {
+        assert!(yaml_stream_evidence(
+            b"---\na: 1\n---\n- b\n--- # c\n\n# x\nc: 2\n"
+        ));
+        assert!(yaml_stream_evidence(b"\xef\xbb\xbf---\r\na: 1\r\n"));
+        assert!(yaml_stream_evidence(b"---\na: |\n  ---\n"));
+        // Markdown front matter: the body after the second marker.
+        assert!(!yaml_stream_evidence(
+            b"---\ntitle: My post\n---\n# Heading\n\nSome text.\n"
+        ));
+        assert!(!yaml_stream_evidence(b"---\na: 1\n---\n"));
+        assert!(!yaml_stream_evidence(b"---\na: 1\n--- x\nb: 2\n"));
+        assert!(!yaml_stream_evidence(b"---\na: 1\n----\n"));
+        assert!(yaml_stream_evidence(b"---\na: 1\n...\n"));
+    }
+
+    #[test]
+    fn never_sniffed_extensions() {
+        for name in ["a.md", "b.MARKDOWN", "c.mdx", "d.txt", "e.Log"] {
+            assert!(never_sniffed(Path::new(name)), "{name}");
+        }
+        for name in ["a", "a.yaml", "a.cfg", "md"] {
+            assert!(!never_sniffed(Path::new(name)), "{name}");
+        }
     }
 
     #[test]

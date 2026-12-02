@@ -289,6 +289,9 @@ pub(crate) fn block(
     let mut end = header_end;
     let mut leading_break = false;
     let mut leading_blank = false;
+    // The last content line ends the input with no line break: no final
+    // LF in the text (spec 7).
+    let mut unbroken = false;
     while c.col() == width && !is_breakz(c.peek()) {
         if width == 0 && c.is_document_indicator() {
             break;
@@ -313,6 +316,7 @@ pub(crate) fn block(
         end = to;
         leading_break = true;
         if !is_break(c.peek()) {
+            unbroken = c.at_end();
             break;
         }
         c.skip_break();
@@ -321,7 +325,7 @@ pub(crate) fn block(
             trailing_breaks += 1;
         }
     }
-    if chomp != Chomp::Strip && leading_break {
+    if chomp != Chomp::Strip && leading_break && !unbroken {
         newlines(&mut out, 1);
     }
     if chomp == Chomp::Keep {
@@ -462,6 +466,12 @@ mod tests {
         assert_eq!(blk("| # c\n"), (String::new(), 1));
         assert_eq!(blk("|2\n   a\n"), (" a\n".into(), 7));
         assert_eq!(blk("|\r\n a\r\n b\r\n"), ("a\nb\n".into(), 9));
+        // The last line has no line break: no final LF (spec 7).
+        assert_eq!(blk("|\n a"), ("a".into(), 4));
+        assert_eq!(blk("|+\n a\n b"), ("a\nb".into(), 8));
+        assert_eq!(blk(">\n a\n b"), ("a b".into(), 7));
+        assert_eq!(blk(">-\n a"), ("a".into(), 5));
+        assert_eq!(blk("|\n a\n"), ("a\n".into(), 4));
     }
 
     #[test]

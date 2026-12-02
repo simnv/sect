@@ -70,3 +70,46 @@ Peak memory for `sect needle` on the 250 MB file: 253 MB (the stream and the res
 | `interface[^Z]*65042` | cross_line_5mb.cfg | 1.07 | 1.07 | 1.00x |
 | `-t NEEDLE_AT_END` | huge_block_500mb.cfg | 0.84 | 0.84 | 1.00x |
 
+
+## Addendum: fixes after the reviews of Fable and astra
+
+Both reviews (`09y-review-fable.md`: 2 blockers, 7 majors, 6 minors; `09y-review-astra.md`: 1 blocker, 8 majors, 4 minors) are in this one section. The rulings are in spec section 7, "Rulings after the YAML integration reviews". The YAML conversion reader (`src/convert/yaml.rs`) and the YAML emitter (`src/convert/serialize.rs`) are rewritten by other workers; their defects are not in this list. Each fix has a test that failed before the fix.
+
+| Review item | Fix | Test |
+|---|---|---|
+| Fable M1, m6: the prefilter skips a block scalar at the end of input with no line break (`k: \|` + `  a`, pattern `a\n`) | Engine (`src/yaml/scalar.rs`, the smallest change): a block scalar whose last content line has no line break gets no final LF in the text. Prefilter: the end of input counts as white space in the folded search, so the argument is complete also without the engine change. The engine tests that compare with saphyr-parser accept exactly this one difference (`same` in `tests/yaml_random.rs`). | `yaml::scalar::tests::block_scalars`, `prefilter::tests::yaml_spellings`, `structured::property::block_scalars_at_the_end_of_input` (a mutation of the engine and the prefilter makes it fail), `yaml_review_fixes` |
+| Fable M2: Markdown with front matter is read as YAML | The sniff needs the evidence after each `---` line of the stream (the next line that is not blank and not a comment is a mapping line or a block sequence item); the check runs on the whole stream before the engine. If not, the input is text from its first byte. The extensions `.md`, `.markdown`, `.mdx`, `.txt` and `.log` are never sniffed. | `detect::tests::yaml_evidence_after_each_marker`, `detect::tests::never_sniffed_extensions`, `yaml_review.case`, `yaml_review_fixes` |
+| Fable M7: a one-line member after `- ` is printed at column 0 | In YAML, a member with only indentation and `- ` or `? ` marks before it on its line gets spaces up to its column, also with one line; with `-n` the spaces come after the number. | `emit::tests::item_marks`, `yaml_review.case`, `yaml_ansible.case` (one expected output changed) |
+| Fable m4, astra choice 3: `-v` leaves `- ` with a trailing blank | When `-v` removes a member after a `- ` mark and the line ends after it, the blanks between the mark and the member go too; the mark stays. Before a comment the blank stays (`-# c` would be a scalar). | `yaml_review.case` |
+| Fable m5: generated documents always end with LF | Both property tests now make YAML input without a final line break (25 %), clip block scalars in the spelling test, and patterns with LF. | `structured::property::*` |
+| Fable spec gap 8, task item 6: `--strict` is not a reference | The property tests already compare with `use_prefilter = false`. The new integration helper `same_as_no_prefilter` adds a pattern with no literal (`[^\s\S]`). | `yaml_review_fixes` |
+| astra minor (detect.rs:220): `'don''t': yes` and `-foo: val` are not evidence | A single-quoted key can hold `''`; a plain key can start with `-`, `?` or `:` when a character that is not a blank follows. | `detect::tests::yaml_needs_a_document_mark_and_a_mapping_line` |
+| astra minor (detect.rs:155): `--- {` is evidence | After `---` only blanks and a comment are permitted. | same, `yaml_review.case` |
+
+Shared items that astra found through YAML (task item 5), checked on main after the merge:
+
+- Headers in converted output for two YAML files: on main they are YAML comments (`# ==> a.yml <==`) and JSON output has no headers. Fixed on main.
+- A malformed prefix with `-o` (`a: 1` + `b: [`): no converted document, the error with its position. Fixed on main.
+- A wrong sniff with `-o`: the YAML error with its position (`xnoext:4:1: invalid YAML`). Fixed on main. A `.txt` file is now never sniffed, so `-o` there gives "requires structured input (use -f FMT ...)".
+- A second TOML document is an error; stream framing comes from the input documents. Fixed on main.
+
+Not fixed here, with the reason:
+
+- Fable B1, B2, M3, M4, M5, m1, m2, m3 and astra blocker and majors in `src/convert/yaml.rs` and `src/convert/serialize.rs` (second parser, panics, memory, anchors, collection keys inside keys, value changes, `1.0e+3`, `-0`, core tags): these files are rewritten by the YAML engine author and the i08-sol worker; the task forbids edits there.
+- astra choice 2: `-l` does not stop reading early for a YAML stream: the stream is one engine run, so the input is read to its end before the first selection is known. The exit status follows the ruling. An incremental selector is a change of the engine contract.
+
+Checks at the commit: `cargo test --release` 298 passed, 0 failed, 6 ignored (`tests/readme_examples.rs` included); `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check` and `cargo check --target x86_64-pc-windows-msvc --all-targets` clean.
+
+Text-mode A/B against main 56e01f7 (`scripts/ab.py`, interleaved, low power mode; GB/s main, then this branch, then the ratio):
+
+| Pattern | Input | main | i09 | Ratio |
+|---|---|---:|---:|---:|
+| `router bgp 65042` | cisco_1gb.cfg | 10.51 | 10.54 | 1.00x |
+| `^router bgp 65042$` | cisco_1gb.cfg | 9.26 | 9.28 | 1.00x |
+| `^interface` | cisco_1gb.cfg | 1.39 | 1.39 | 1.00x |
+| `^interface` | all_match.cfg | 1.27 | 1.28 | 1.01x |
+| `-i ROUTER BGP 65042` | cisco_1gb.cfg | 4.94 | 4.95 | 1.00x |
+| `-p activate` | cisco_1gb.cfg | 5.42 | 5.44 | 1.00x |
+| `^router bgp 65042$` | cisco_250mb_crlf.cfg | 9.46 | 9.49 | 1.00x |
+| `interface[^Z]*65042` | cross_line_5mb.cfg | 1.03 | 1.03 | 0.99x |
+| `-t NEEDLE_AT_END` | huge_block_500mb.cfg | 0.84 | 0.84 | 1.00x |

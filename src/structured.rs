@@ -180,6 +180,8 @@ impl<'c> Structured<'c> {
             Mode::Fixed(kind) => (Some(kind), Origin::Option),
             Mode::Auto => match path.and_then(detect::by_extension) {
                 Some(kind) => (Some(kind), Origin::Extension),
+                // Markdown, text and log files are never sniffed.
+                None if path.is_some_and(detect::never_sniffed) => (None, Origin::Extension),
                 None => match self.sniff(&mut source, prefix) {
                     Ok(kind) => (kind, Origin::Sniff),
                     Err(e) => return Route::Done(Err(text::Error::Input(e))),
@@ -349,6 +351,12 @@ impl<'c> Structured<'c> {
                 eof: true,
             };
             return Some(self.stream(label, doc, source, sink, select_output));
+        }
+        // YAML from the sniff needs the evidence after each `---` line;
+        // else the input is text from its first byte.
+        if origin == Origin::Sniff && kind == Kind::Yaml && !detect::yaml_stream_evidence(text) {
+            self.decoded = decoded;
+            return None;
         }
         let converting = self.converting();
         let strict = self.cfg.strict || converting;
