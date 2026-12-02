@@ -3,4 +3,8 @@
 [log-error]ERROR[/]: failure
 [log-debug]DEBUG[/] steps / [log-debug]trace[/]
 [log-error]FATAL[/] and [log-error]CRIT[/]
-INFORMATION NO_ERROR 192.0.2.1
+INFORMATION NO_ERROR [address]192.0.2.1[/]
+[time]Dec  2 08:04:09[/] example app[[number]123[/]]: [log-warn]WARN[/] [key]peer[/]=[address]2001:db8::1[/] [key]age[/]=[number]12ms[/]
+[time]*Mar  1 00:00:01.123[/]: [log-error]%LINK-3-UPDOWN[/]: Interface Gi0/1 changed state to [state-down]down[/]
+[time]*Mar  1 00:00:01.124[/]: [log-info]%SYS-5-CONFIG_I[/]: Configured by [string]"example user"[/]
+[time]2026-12-02T08:04:09.250+05:00[/] [log-debug]TRACE[/] [key]latency[/]=[number]1.5ms[/] [key]status[/]=[state-up]ok[/]

@@ -20,6 +20,7 @@
 mod registry;
 mod render;
 mod state;
+mod tokens;
 
 use std::ops::Range;
 
