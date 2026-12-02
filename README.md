@@ -4,23 +4,16 @@
 
 ## Demo
 
-Network configuration: the interfaces that are shut down, and the complete BGP block of one neighbor.
+![sect on a Cisco configuration, a Kubernetes manifest, JSON and JSON Lines, and a speed comparison with rg and jq](docs/demo/demo.gif)
 
-![sect on a Cisco configuration](docs/demo/network.gif)
+The demo shows, in this order:
 
-Kubernetes: the container that runs nginx, then only the replicas and images as JSON, with their paths.
+1. A Cisco configuration: the interfaces that are shut down, and the complete BGP block of one neighbor.
+2. A Kubernetes manifest: the container that runs nginx, then only the replicas and images as JSON, with their paths.
+3. JSON and JSON Lines: each stopped server as it is in the file and as YAML, then the complete log records with level `error`.
+4. Speed: a 944 MB configuration against `rg`, and a 238 MB JSON file against `jq`. The `jq` command selects the same records.
 
-![sect on a Kubernetes manifest](docs/demo/kubernetes.gif)
-
-JSON and JSON Lines: each stopped server as it is in the file and as YAML, then the complete log records with level `error`.
-
-![sect on JSON and JSON Lines](docs/demo/json.gif)
-
-Speed: a 944 MB configuration and a 238 MB JSON file. The `jq` command selects the same records.
-
-![sect against rg and jq](docs/demo/speed.gif)
-
-The demo files are in `docs/demo/data`. To render the GIFs again with [vhs](https://github.com/charmbracelet/vhs), run `sh docs/demo/render.sh`.
+The demo files are in `docs/demo/data`. To render the GIF again with [vhs](https://github.com/charmbracelet/vhs), run `sh docs/demo/render.sh`.
 
 ## Install
 

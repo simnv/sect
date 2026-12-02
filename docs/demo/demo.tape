@@ -1,0 +1,123 @@
+Output docs/demo/demo.gif
+Set Shell "bash"
+Set FontSize 18
+Set Width 1200
+Set Height 560
+Set Padding 24
+Set Theme "Catppuccin Mocha"
+Set TypingSpeed 35ms
+Hide
+Type "export PS1='$ ' PATH=$PWD/target/release:$PATH TIMEFORMAT='%Rs' && cd docs/demo/data && clear"
+Enter
+Sleep 500ms
+Show
+Type "# Which interfaces are shut down?"
+Enter
+Sleep 300ms
+Type "sect -p '^ shutdown' router.cfg"
+Sleep 400ms
+Enter
+Sleep 3s
+Hide
+Type "clear"
+Enter
+Sleep 300ms
+Show
+Type "# The whole BGP block for one neighbor:"
+Enter
+Sleep 300ms
+Type "sect -t 192.0.2.2 router.cfg"
+Sleep 400ms
+Enter
+Sleep 3.5s
+Hide
+Type "clear"
+Enter
+Sleep 300ms
+Show
+Type "# The container that runs nginx, with all its settings:"
+Enter
+Sleep 300ms
+Type "sect -p -V nginx k8s.yaml"
+Sleep 400ms
+Enter
+Sleep 3.5s
+Hide
+Type "clear"
+Enter
+Sleep 300ms
+Show
+Type "# Only replicas and images, as JSON, with their paths:"
+Enter
+Sleep 300ms
+Type "sect -o json -k '^(replicas|image)$' k8s.yaml"
+Sleep 400ms
+Enter
+Sleep 4s
+Hide
+Type "clear"
+Enter
+Sleep 300ms
+Show
+Type "# Every stopped server, as it is in the file:"
+Enter
+Sleep 300ms
+Type "sect -p -V '^stopped$' servers.json"
+Sleep 400ms
+Enter
+Sleep 3.5s
+Hide
+Type "clear"
+Enter
+Sleep 300ms
+Show
+Type "# The same selection, as YAML:"
+Enter
+Sleep 300ms
+Type "sect -p -V '^stopped$' -o yaml servers.json"
+Sleep 400ms
+Enter
+Sleep 3.5s
+Hide
+Type "clear"
+Enter
+Sleep 300ms
+Show
+Type "# Complete log records with level error:"
+Enter
+Sleep 300ms
+Type "sect -w -V '^error$' app.jsonl"
+Sleep 400ms
+Enter
+Sleep 3.5s
+Hide
+Type "clear"
+Enter
+Sleep 300ms
+Show
+Hide
+Type "cd /tmp/sect-demo && cat big.cfg big.json > /dev/null && sect -c x big.cfg > /dev/null && rg -c x big.cfg > /dev/null && clear"
+Enter
+Sleep 8s
+Show
+Type "du -hL big.cfg big.json"
+Sleep 300ms
+Enter
+Sleep 1.5s
+Type "time sect -c 'router bgp 65042' big.cfg"
+Sleep 300ms
+Enter
+Sleep 2s
+Type "time rg -c 'router bgp 65042' big.cfg"
+Sleep 300ms
+Enter
+Sleep 2s
+Type "time sect -p -V needle big.json > /dev/null"
+Sleep 300ms
+Enter
+Sleep 2.5s
+Type `time jq -c '.[] | select(.note | test("needle"))' big.json > /dev/null`
+Sleep 300ms
+Enter
+Sleep 7s
+Sleep 2s
