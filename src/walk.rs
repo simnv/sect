@@ -1,7 +1,8 @@
 //! Recursive directory traversal, glob filtering and binary-file detection
 //! (spec section 5).
 
-use std::fs::File;
+use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
@@ -76,6 +77,8 @@ pub struct WalkError {
 pub struct DirWalk {
     inner: ignore::Walk,
     strip_dot: bool,
+    /// The errors of a `Partial` error that are not returned yet.
+    pending: VecDeque<WalkError>,
 }
 
 /// Walks `root` recursively in sorted path order, obeying `.gitignore`,
@@ -108,6 +111,7 @@ pub fn walk_dir(root: &Path, globs: &[String], strip_dot: bool) -> Result<DirWal
     Ok(DirWalk {
         inner: builder.build(),
         strip_dot,
+        pending: VecDeque::new(),
     })
 }
 
@@ -115,6 +119,9 @@ impl Iterator for DirWalk {
     type Item = Result<PathBuf, WalkError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if let Some(err) = self.pending.pop_front() {
+            return Some(Err(err));
+        }
         for entry in self.inner.by_ref() {
             match entry {
                 Ok(dent) => {
@@ -131,7 +138,10 @@ impl Iterator for DirWalk {
                     }
                 }
                 Err(err) => {
-                    return Some(Err(format_walk_error(&err, self.strip_dot)));
+                    self.pending = walk_errors(&err, self.strip_dot).into();
+                    if let Some(err) = self.pending.pop_front() {
+                        return Some(Err(err));
+                    }
                 }
             }
         }
@@ -139,36 +149,91 @@ impl Iterator for DirWalk {
     }
 }
 
-fn format_walk_error(err: &ignore::Error, strip_dot: bool) -> WalkError {
-    let (path, msg) = extract_error_parts(err);
-    let path = path.map(|p| {
-        if strip_dot {
-            p.strip_prefix(".").map(Path::to_path_buf).unwrap_or(p)
-        } else {
-            p
+/// The errors in `err`: one for each error of a `Partial` error (report
+/// 14, neon L-3).
+fn walk_errors(err: &ignore::Error, strip_dot: bool) -> Vec<WalkError> {
+    let mut out = Vec::new();
+    collect_errors(err, None, &mut out);
+    for e in &mut out {
+        if strip_dot && let Some(p) = &e.path {
+            e.path = Some(
+                p.strip_prefix(".")
+                    .map(Path::to_path_buf)
+                    .unwrap_or(p.clone()),
+            );
         }
-    });
-    WalkError { path, message: msg }
+    }
+    out
 }
 
-fn extract_error_parts(err: &ignore::Error) -> (Option<PathBuf>, String) {
+/// Adds the errors in `err` to `out`. The outer path wins over an inner one.
+fn collect_errors(err: &ignore::Error, path: Option<&Path>, out: &mut Vec<WalkError>) {
+    let mut push = |message: String| {
+        out.push(WalkError {
+            path: path.map(Path::to_path_buf),
+            message,
+        })
+    };
     match err {
-        ignore::Error::WithPath { path, err } => {
-            let (_, msg) = extract_error_parts(err);
-            (Some(path.clone()), msg)
+        ignore::Error::WithPath { path: p, err } => collect_errors(err, path.or(Some(p)), out),
+        ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => {
+            collect_errors(err, path, out)
         }
-        ignore::Error::WithDepth { err, .. } => extract_error_parts(err),
-        ignore::Error::WithLineNumber { err, .. } => extract_error_parts(err),
-        ignore::Error::Partial(errs) => {
-            if let Some(first) = errs.first() {
-                extract_error_parts(first)
-            } else {
-                (None, strip_os_error(&err.to_string()))
+        ignore::Error::Partial(errs) if !errs.is_empty() => {
+            for e in errs {
+                collect_errors(e, path, out);
             }
         }
-        ignore::Error::Io(io_err) => (None, io_message(io_err)),
-        other => (None, strip_os_error(&other.to_string())),
+        ignore::Error::Io(io_err) => push(io_message(io_err)),
+        other => push(strip_os_error(&other.to_string())),
     }
+}
+
+/// Opens a file that the walk found. Returns `None` if the name is now a
+/// symbolic link or the opened handle is not a regular file (the tree
+/// changed after the walk read the directory): such a file is skipped, as
+/// the walk skips it (spec 9.1). On Unix the open does not follow a
+/// symbolic link in the last component and does not block on a FIFO.
+pub fn open_regular(path: &Path) -> io::Result<Option<File>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open a link itself, not its target.
+        options.custom_flags(0x0020_0000);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) => {
+            // O_NOFOLLOW on a symbolic link: skip it, as the walk does.
+            return match std::fs::symlink_metadata(path) {
+                Ok(meta) if meta.file_type().is_symlink() => Ok(None),
+                _ => Err(e),
+            };
+        }
+    };
+    let meta = file.metadata()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Ok(None);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT that is not a link (cloud files and
+        // others): the data needs a normal open. The standard library has
+        // no open relative to a handle, so this second open uses the name.
+        if meta.file_attributes() & 0x400 != 0 {
+            let file = File::open(path)?;
+            return Ok(file.metadata()?.is_file().then_some(file));
+        }
+    }
+    Ok(Some(file))
 }
 
 fn io_message(e: &io::Error) -> String {
@@ -188,6 +253,62 @@ fn strip_os_error(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_errors_are_all_reported() {
+        // Report 14 (neon L-3 item 2): each error of a Partial error.
+        let err = ignore::Error::WithPath {
+            path: PathBuf::from("./top"),
+            err: Box::new(ignore::Error::Partial(vec![
+                ignore::Error::Io(io::Error::from(io::ErrorKind::PermissionDenied)),
+                ignore::Error::WithPath {
+                    path: PathBuf::from("./top/.ignore"),
+                    err: Box::new(ignore::Error::Glob {
+                        glob: Some("a[".into()),
+                        err: "unclosed character class".into(),
+                    }),
+                },
+            ])),
+        };
+        let errors = walk_errors(&err, true);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert_eq!(errors[0].path.as_deref(), Some(Path::new("top")));
+        assert_eq!(errors[1].path.as_deref(), Some(Path::new("top")));
+        assert!(errors[1].message.contains("a["), "{:?}", errors[1]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walked_files_open_only_as_regular_files() {
+        // Reports 14 (astra M5, neon I-1 item 3): no symlink is followed,
+        // a FIFO does not block, and only a regular file is read.
+        let dir = std::env::temp_dir().join(format!("sect-walk-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("file.txt");
+        std::fs::write(&file, b"data\n").unwrap();
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let fifo = dir.join("fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert!(open_regular(&file).unwrap().is_some());
+        assert!(open_regular(&link).unwrap().is_none());
+        assert!(open_regular(&dir).unwrap().is_none());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fifo_path = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(open_regular(&fifo_path).map(|f| f.is_some()));
+        });
+        let opened = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("open of a FIFO blocks");
+        assert!(!opened.unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn binary_detection_checks_first_8k_and_utf16_boms() {

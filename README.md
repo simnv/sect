@@ -445,7 +445,7 @@ Patterns use Rust `regex` syntax over bytes (no backreferences or lookaround). `
 
 **Files**
 
-- `-r, --recursive`: Walk directory operands in sorted path order. Obeys `.gitignore`; skips hidden and binary files.
+- `-r, --recursive`: Walk directory operands in sorted path order. Obeys `.gitignore`; skips hidden and binary files, symbolic links, and special files. Each file opens without following a symbolic link and without blocking on a FIFO, and `sect` reads it only if the opened handle is a regular file. On Windows, a link (reparse point) is not followed; another reparse point (for example a cloud file) opens a second time by name.
 - `-g, --glob GLOB`: With `-r`: include or exclude (`!GLOB`) paths. Repeatable.
 - `-l, --files-with-matches`: Print only the names of files with a selection.
 - `--no-filename`: Suppress `==> FILE <==` headers and `FILE:` count prefixes.
@@ -492,9 +492,25 @@ Pass `--output-encoding NAME` to encode stdout in `NAME`, or `same` to keep the 
 
 With multiple files, exit code is `2` if any error occurred, otherwise `0` if any file had a selection, otherwise `1`. Closing stdout early (for example `sect pattern file | head -1`) exits quietly with code `0`.
 
+## Terminal safety
+
+File names in `==> FILE <==` headers, `FILE:COUNT` lines, and `-l` lists, and all messages on stderr, show control characters as escapes: C0 controls and DEL as `\x1b`, C1 controls as `\u{9b}`, and a byte from 0x80 to 0x9F that is not part of a UTF-8 character as `\x9b`. A file name with a line feed shows `\x0a`, so one name is always one line.
+
+The selected content stays byte-exact, as in `grep` and `rg`: if a file holds terminal escape sequences, `sect` writes them to the terminal. To read untrusted input on a terminal, send the output through a filter that shows control characters, for example `sect PATTERN FILE | cat -v` or `less` (without `-R`).
+
 ## Speed notes
 
-`sect` operates directly on byte slices, uses `memchr` for line boundaries, compiles one matcher per run, and writes through a large buffered locked stdout. Default and `-v` text modes and JSON Lines stream in constant memory; `-p` and `-t` buffer at most the current top-level block. Structured modes apply a sound literal prefilter that skips parsing documents or JSON Lines records that cannot match (`--strict` disables skipping).
+`sect` operates directly on byte slices, uses `memchr` for line boundaries, compiles one matcher per run, and writes through a large buffered locked stdout. Structured modes apply a sound literal prefilter that skips parsing documents or JSON Lines records that cannot match (`--strict` disables skipping).
+
+Memory use has no fixed limit. `sect` reads in chunks of 256 KiB, and the worst case for each mode is:
+
+- Text (default, `-v`, the range and line filters): one chunk, plus the longest line (the buffer grows until it holds a complete line), plus a run of blank lines inside an open section (they wait until the next line with text shows if the section continues).
+- `-p` and `-t`: the same, plus the current top-level block.
+- JSON Lines: one chunk, plus the longest record. A `.json` file that holds JSON Lines is read to the end first.
+- JSON, YAML, TOML, and XML: the whole input. With `-o`, also the selection and the tree that is converted.
+- Decoded input (UTF-16, `--encoding`): also a decoded copy of the data that is held.
+
+For unattended use on input that you do not trust, set a memory limit outside `sect`, for example with `ulimit -v` or a container limit.
 
 To measure throughput, start-up time, and peak RSS on your own hardware in normal power mode, build the release binary and run the benchmark gate scripts:
 
