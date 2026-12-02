@@ -55,7 +55,7 @@ cargo install sect-cli
 
 ## Tour
 
-### YAML
+### YAML, TOML, and XML
 
 Given `compose.yml`:
 
@@ -87,6 +87,61 @@ sect -p postgres compose.yml
     image: postgres:17
     environment:
       POSTGRES_DB: app
+```
+
+Given `config.toml`:
+
+<!-- example-file: config.toml -->
+```toml
+[server]
+host = "0.0.0.0"
+port = 8080
+
+[server.tls]
+cert = "/etc/ssl/app.pem"
+
+[logging]
+level = "info"
+```
+
+Selecting a TOML table includes its sub-tables:
+
+<!-- example-run -->
+```sh
+sect -k server config.toml
+```
+
+```toml
+[server]
+host = "0.0.0.0"
+port = 8080
+[server.tls]
+cert = "/etc/ssl/app.pem"
+```
+
+Given `app.xml`:
+
+<!-- example-file: app.xml -->
+```xml
+<config>
+  <cache name="redis" port="6379">
+    <timeout>5s</timeout>
+  </cache>
+  <metrics enabled="false"/>
+</config>
+```
+
+Match an attribute value and select its enclosing element (`-p`):
+
+<!-- example-run -->
+```sh
+sect -p redis app.xml
+```
+
+```xml
+  <cache name="redis" port="6379">
+    <timeout>5s</timeout>
+  </cache>
 ```
 
 ### Indented text
@@ -260,63 +315,6 @@ sect -w worker events.jsonl
 
 ```text
 {"level":"error","service":"worker","error":{"code":504,"msg":"timeout"}}
-```
-
-### TOML and XML
-
-Given `config.toml`:
-
-<!-- example-file: config.toml -->
-```toml
-[server]
-host = "0.0.0.0"
-port = 8080
-
-[server.tls]
-cert = "/etc/ssl/app.pem"
-
-[logging]
-level = "info"
-```
-
-Selecting a TOML table includes its sub-tables:
-
-<!-- example-run -->
-```sh
-sect -k server config.toml
-```
-
-```toml
-[server]
-host = "0.0.0.0"
-port = 8080
-[server.tls]
-cert = "/etc/ssl/app.pem"
-```
-
-Given `app.xml`:
-
-<!-- example-file: app.xml -->
-```xml
-<config>
-  <cache name="redis" port="6379">
-    <timeout>5s</timeout>
-  </cache>
-  <metrics enabled="false"/>
-</config>
-```
-
-Match an attribute value and select its enclosing element (`-p`):
-
-<!-- example-run -->
-```sh
-sect -p redis app.xml
-```
-
-```xml
-  <cache name="redis" port="6379">
-    <timeout>5s</timeout>
-  </cache>
 ```
 
 ### Conversion with `-o`
@@ -499,10 +497,6 @@ To benchmark structured formats (JSON, JSON Lines, YAML, TOML, XML):
 python3 scripts/make-structured-inputs.py /tmp/sect-structured
 python3 scripts/structured-bench.py /tmp/sect-structured
 ```
-
-## Prior art
-
-The author of `sect` had the idea of a Cisco-style `| section` filter for Unix and planned support for structured formats, not only plain text, from the start. Research before the implementation found Erik Auerswald's [`auerswal/section`](https://github.com/auerswal/section), a filter for plain text with Go, AWK, Perl, and Python implementations under GPL-3.0. `sect` is an independent Rust implementation under `MIT OR Apache-2.0`. In addition to text, it has automatic format detection, byte-exact selection in JSON, JSON Lines, YAML, TOML, and XML, and conversion of the pruned selection.
 
 ## Licence
 
