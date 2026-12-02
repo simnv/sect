@@ -1,0 +1,27 @@
+*[gl:/configure port 1/1/c1/1]
+A:example@node# info
+configure {
+    port 1/1/c1/1 {
+        admin-state enable
+        description "Example uplink
+            # Example line with \"quotes\""
+    }
+    port "1/1/2" { admin-state disable }
+    lag 1 {
+        port 1/1/c1/1 { }
+    }
+    router "Base" {
+        interface "system" {
+            # Example router address
+            ipv4 { address 192.0.2.1/32 }
+        }
+        interface lag-1 {
+            ipv6 { address 2001:db8::1/64 }
+        }
+    }
+    system {
+        name "example"
+    }
+}
+(ro)[/configure]
+B:example@node# exit all

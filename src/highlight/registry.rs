@@ -102,23 +102,14 @@ impl Marker {
     }
 }
 
-struct Stub;
-
-impl Highlighter for Stub {
-    fn line(&mut self, _: &[u8], _: &mut Vec<Span>) {}
-    fn skip(&mut self, _: &[u8]) {}
-}
-
-fn stub(_: Syntax) -> Box<dyn Highlighter> {
-    Box::new(Stub)
-}
-
 macro_rules! registry {
     ($($family:ident),+ $(,)?) => {
         $(mod $family;)+
         const FAMILIES: &[&Family] = &[$(&$family::FAMILY),+];
     };
 }
+
+mod appliance;
 
 registry! {
     ios,

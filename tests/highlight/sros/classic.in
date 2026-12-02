@@ -1,0 +1,23 @@
+# Example SR OS configuration
+A:example# configure
+    port 1/1/1
+        description "Example uplink"
+        shutdown
+    exit
+    port 1/1/c1/1
+        no shutdown
+    exit
+    lag 1
+        port 1/1/c1/1
+    exit
+    router
+        interface "system"
+            address 192.0.2.1/32
+        exit
+        interface "lag-1"
+            address 198.51.100.1/24
+            ipv6 address 2001:db8::1/64
+        exit
+    exit
+exit all
+A:example>config# exit all

@@ -1,0 +1,25 @@
+# Export by RouterOS
+/interface ethernet
+set [ find default-name=ether1 ] comment="Example # uplink"
+set [ find default-name=sfp-sfpplus1 ] disabled=yes
+/interface bridge
+add name=bridge
+/interface vlan
+add interface=bridge name=vlan10 vlan-id=10
+/ip address
+add address=192.0.2.1/24 interface=ether1 \
+    comment="Test link" disabled=no
+add address=198.51.100.1/24 interface=sfp-sfpplus1
+/ipv6 address
+add address=2001:db8::1/64 interface=wlan1
+/ip firewall filter add chain=forward comment="First line\
+    # second line with \"quotes\"" disabled=yes
+/interface bridge host
+add interface=ether1 mac-address=02:00:5e:10:00:01
+/user
+add name=example password="example only"
+set name=example secret=sample==
+set name=example password=\
+    example-only
+remove [ find name=example ] # Synthetic example
+[example@MikroTik] > /ip address print
