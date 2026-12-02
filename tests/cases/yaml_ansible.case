@@ -319,14 +319,17 @@ yaml
         name: nginx
         state: restarted
 --- expected
-- tasks:
-  - name: "Write the nginx configuration"
-    "ansible.builtin.template":
-      src: "nginx.conf.j2"
-      dest: "/etc/nginx/nginx.conf"
-    notify: "Restart nginx"
+-
+  tasks:
+    -
+      name: "Write the nginx configuration"
+      "ansible.builtin.template":
+        src: "nginx.conf.j2"
+        dest: "/etc/nginx/nginx.conf"
+      notify: "Restart nginx"
   handlers:
-  - name: "Restart nginx"
-    "ansible.builtin.service":
-      name: nginx
-      state: restarted
+    -
+      name: "Restart nginx"
+      "ansible.builtin.service":
+        name: nginx
+        state: restarted

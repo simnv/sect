@@ -1,8 +1,9 @@
+mod yaml;
+
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::{fmt, io};
 
-use libyaml_safer::{Emitter, Encoding, Event, MappingStyle, ScalarStyle, SequenceStyle};
 use serde_core::ser::{Error as _, Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::value::RawValue;
 use toml_parser::decoder::IntegerRadix;
@@ -27,12 +28,7 @@ pub(super) fn write(
             }
             out.write_all(b"\n")
         }
-        OutputFormat::Yaml => yaml(value, stream, out).map_err(|error| {
-            let kind = std::error::Error::source(&error)
-                .and_then(|source| source.downcast_ref::<io::Error>())
-                .map_or(io::ErrorKind::InvalidData, io::Error::kind);
-            io::Error::new(kind, error)
-        }),
+        OutputFormat::Yaml => yaml::write(value, stream, out),
         OutputFormat::Toml => toml(value, out),
     }
 }
@@ -104,7 +100,7 @@ impl<'a> Number<'a> {
             Self::TomlFloat("nan" | "+nan" | "-nan") => return Ok(Cow::Borrowed(".nan")),
             _ => {}
         }
-        let text = self.json()?.expect("finite number");
+        let text = self.json()?.ok_or("cannot represent this number in YAML")?;
         let Some(exp) = text.find(['e', 'E']) else {
             return Ok(text);
         };
@@ -156,84 +152,6 @@ fn without_underscores(raw: &str) -> Cow<'_, str> {
 
 fn decimal(raw: &str) -> Cow<'_, str> {
     without_underscores(raw.strip_prefix('+').unwrap_or(raw))
-}
-
-fn yaml(value: &Value<'_>, explicit: bool, out: &mut dyn io::Write) -> libyaml_safer::Result<()> {
-    let mut emitter = Emitter::new();
-    emitter.set_output(out);
-    emitter.set_unicode(true);
-    emitter.set_width(-1);
-    emitter.emit(Event::stream_start(Encoding::Utf8))?;
-    emitter.emit(Event::document_start(None, &[], !explicit))?;
-    yaml_value(&mut emitter, value)?;
-    emitter.emit(Event::document_end(true))?;
-    emitter.emit(Event::stream_end())
-}
-
-fn yaml_value(out: &mut Emitter<'_>, value: &Value<'_>) -> libyaml_safer::Result<()> {
-    match value {
-        Value::Object(fields) => {
-            out.emit(Event::mapping_start(None, None, true, MappingStyle::Block))?;
-            for (key, value) in fields {
-                yaml_string(out, key)?;
-                yaml_value(out, value)?;
-            }
-            out.emit(Event::mapping_end())
-        }
-        Value::Array(values) => {
-            out.emit(Event::sequence_start(
-                None,
-                None,
-                true,
-                SequenceStyle::Block,
-            ))?;
-            for value in values {
-                yaml_value(out, value)?;
-            }
-            out.emit(Event::sequence_end())
-        }
-        Value::String(text) => yaml_string(out, text),
-        Value::Date(text) => yaml_string(out, text),
-        Value::Number(number) => yaml_plain(out, &number.yaml().expect("number was validated")),
-        Value::Bool(true) => yaml_plain(out, "true"),
-        Value::Bool(false) => yaml_plain(out, "false"),
-        Value::Null => yaml_plain(out, "null"),
-    }
-}
-
-fn yaml_plain(out: &mut Emitter<'_>, value: &str) -> libyaml_safer::Result<()> {
-    out.emit(Event::scalar(
-        None,
-        None,
-        value,
-        true,
-        true,
-        ScalarStyle::Plain,
-    ))
-}
-
-fn yaml_string(out: &mut Emitter<'_>, value: &str) -> libyaml_safer::Result<()> {
-    // Keep strings from resolving as scalars under YAML 1.2 and 1.1.
-    let plain = value.as_bytes().split_first().is_some_and(|(first, rest)| {
-        (first.is_ascii_alphabetic() || *first == b'_')
-            && rest
-                .iter()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-    }) && !["null", "true", "false", "y", "n", "yes", "no", "on", "off"]
-        .iter()
-        .any(|keyword| value.eq_ignore_ascii_case(keyword));
-    if plain {
-        yaml_plain(out, value)
-    } else {
-        out.emit(Event::scalar(
-            None,
-            None,
-            value,
-            false,
-            true,
-            ScalarStyle::DoubleQuoted,
-        ))
-    }
 }
 
 pub(super) fn validate(value: &Value<'_>, format: OutputFormat) -> Result<()> {
