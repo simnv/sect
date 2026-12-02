@@ -110,6 +110,8 @@ Keyword lists may come from grammars with a permissive licence: mburknoe/CiscoSy
 
 Highlight the source; never render. Headings, emphasis, strong, code spans, fenced and indented code, links, list and quote markers, tables, rules, HTML comments. A fenced block with a language that `sect` knows (fence names map to section 5.1 names and aliases, plus `sh`-style names map to `text`) uses that highlighter. Other languages get the `code` class.
 
+The scanner never reads ahead, so that output streams line by line. A setext heading colors only its underline; the text line before it keeps the paragraph colors.
+
 ### 7.3 Plain text
 
 Color tokens: IPv4, IPv6, prefixes, MACs, numbers with units, dates and times, URLs, quoted strings, log levels (`ERROR`, `WARN`, `WARNING`, `INFO`, `DEBUG`, `TRACE`, `FATAL`, `CRIT`, …), Cisco `%FAC-SEV-MNEM`, the key of `key=value`, up/down words.
