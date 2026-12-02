@@ -216,11 +216,16 @@ fn quote_ambiguous_strings_in_keys_and_values() {
 }
 
 #[test]
-fn block_layout_indents_sequences_under_keys_and_keeps_empty_values_inline() {
-    let actual = convert("json", br#"{"root":{"items":[{"a":1},[],{},["x"]]}}"#);
+fn block_layout_starts_nested_items_after_the_mark_and_indents_continuations() {
+    let input = br#"{"root":{"items":[{"name":"a","count":1},[],{},[[1,2],3],"end"]}}"#;
+    let actual = convert("json", input);
     assert_eq!(
         actual,
-        "root:\n  items:\n    -\n      a: 1\n    - []\n    - {}\n    -\n      - x\n"
+        "root:\n  items:\n    - name: a\n      count: 1\n    - []\n    - {}\n    - - - 1\n        - 2\n      - 3\n    - end\n"
+    );
+    assert_eq!(
+        documents(&actual),
+        [serde_json::from_slice::<Value>(input).unwrap()]
     );
 }
 
@@ -228,13 +233,21 @@ fn block_layout_indents_sequences_under_keys_and_keeps_empty_values_inline() {
 fn explicit_keys_preserve_long_and_escape_expanded_keys() {
     // Includes a short source key whose escaped spelling exceeds the limit.
     let original = json!({
+        "\u{1f}".repeat(180): false,
         "a".repeat(1024): [0],
         "b".repeat(1025): 1,
-        "\u{1f}".repeat(180): false,
         "é".repeat(200): {},
     });
     let actual = convert("json", serde_json::to_string(&original).unwrap().as_bytes());
-    assert_eq!(documents(&actual), [original]);
+    assert_eq!(
+        documents(&actual).as_slice(),
+        std::slice::from_ref(&original)
+    );
+
+    let nested = json!([original]);
+    let actual = convert("json", serde_json::to_string(&nested).unwrap().as_bytes());
+    assert!(actual.starts_with("- ? "));
+    assert_eq!(documents(&actual), [nested]);
 }
 
 #[test]
