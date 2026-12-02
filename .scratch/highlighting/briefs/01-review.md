@@ -1,4 +1,4 @@
-Review issue 01 of the syntax highlighting feature of `sect` (Rust CLI). This is a read-only code review: do not change code. Write your report to `.scratch/highlighting/reports/01-review-fable.md` in this workspace and commit only that file.
+Review issue 01 of the syntax highlighting feature of `sect` (Rust CLI). This is a read-only code review: do not change code. Write your report to `.scratch/highlighting/reports/01-review-astra.md` in this workspace and commit only that file.
 
 Read: `.scratch/highlighting/spec.md` (the contract), `.scratch/highlighting/issues/01-core-seam.md`, then the change: `git diff 6968710..4c630de -- src tests` (commits 04bb0c4 and 4c630de). Main files: `src/highlight/`, `src/sink.rs`, `src/text.rs`, `src/structured.rs`, `src/emit.rs`, `src/cli.rs`, `tests/highlighting.rs`.
 
