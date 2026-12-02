@@ -447,3 +447,31 @@ a
 }
 --- expected
   "a": 1,
+=== a member inside a line with more than one line keeps its column
+--- args
+-p
+^x$
+--- input
+[ {"name": "x",
+    "port": 1} ]
+--- expected
+  {"name": "x",
+    "port": 1}
+=== a member inside a line on one line has no padding
+--- args
+-p
+^x$
+--- input
+[ {"name": "x", "port": 1} ]
+--- expected
+{"name": "x", "port": 1}
+=== padding with line numbers
+--- args
+-n
+^b$
+--- input
+{"a": 1, "b": [1,
+               2]}
+--- expected
+1:         "b": [1,
+2-               2]

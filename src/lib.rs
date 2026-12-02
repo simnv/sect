@@ -52,7 +52,7 @@ where
         Ok(Action::Run(cfg)) => execute(&cfg),
         Ok(Action::Help) => print(&format!("{}\n\n{}\n", cli::USAGE, cli::HELP)),
         Ok(Action::Version) => print(&format!("sect {}\n", env!("CARGO_PKG_VERSION"))),
-        Ok(Action::EncodingList) => print(&format!("{}\n", encoding::NAMES)),
+        Ok(Action::EncodingList) => print(encoding::NAMES),
         Err(msg) => {
             report(&[msg.as_bytes(), b"\nTry 'sect --help' for more information."]);
             2
@@ -91,11 +91,7 @@ fn execute(cfg: &Config) -> u8 {
         if patterns.is_empty() {
             Ok(None)
         } else if cfg.cisco {
-            let patterns = patterns
-                .iter()
-                .map(|pattern| cisco::translate(pattern))
-                .collect::<Result<Vec<_>, _>>()?;
-            Matcher::new(&patterns, opts).map(Some)
+            Matcher::with_cisco(patterns, opts).map(Some)
         } else {
             Matcher::new(patterns, opts).map(Some)
         }
@@ -250,7 +246,7 @@ fn execute_inputs<W: Write>(
     mut sink: Sink<W>,
     mut text: Text<'_>,
     mut structured: structured::Structured<'_>,
-    select_output: impl Fn(&mut W, &'static encoding_rs::Encoding),
+    select_output: impl Fn(&mut W, encoding::InputEncoding),
     finish_output: impl FnOnce(&mut W) -> io::Result<()>,
 ) -> u8 {
     let mut any_error = false;
@@ -260,12 +256,21 @@ fn execute_inputs<W: Write>(
     let mut stdin_encoding = encoding::Input::default();
     let mut file_rest = Vec::new();
     let mut walk_rest = Vec::new();
+    let start_file = |sink: &mut Sink<W>, label: &[u8]| {
+        // The raw writer preserves data bytes, but explicit output encoding
+        // still interprets file labels as UTF-8 (spec 5.1).
+        if cfg.output_encoding == Some(cli::OutputEncoding::Same) {
+            sink.start_file(String::from_utf8_lossy(label).as_bytes());
+        } else {
+            sink.start_file(label);
+        }
+    };
     let mut stdin_prefix = Vec::new();
     let mut file_prefix = Vec::new();
     for &input in inputs {
         if input == "-" {
             let lbl = label(input);
-            sink.start_file(&lbl);
+            start_file(&mut sink, &lbl);
             let stdin = io::stdin().lock();
             let routed = structured.route(
                 None,
@@ -353,7 +358,7 @@ fn execute_inputs<W: Write>(
                             file_rest.clear();
                             continue;
                         }
-                        sink.start_file(&flbl);
+                        start_file(&mut sink, &flbl);
                         let routed = structured.route(
                             Some(&path),
                             &flbl,
@@ -397,7 +402,7 @@ fn execute_inputs<W: Write>(
         let lbl = label(input);
         let result = match open(input) {
             Ok(file) => {
-                sink.start_file(&lbl);
+                start_file(&mut sink, &lbl);
                 let path = Path::new(input);
                 let routed = structured.route(
                     Some(path),

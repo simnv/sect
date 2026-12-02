@@ -22,7 +22,9 @@
 use std::io::{self, Read, Write};
 use std::path::Path;
 
-use encoding_rs::{Decoder, Encoding, UTF_8, UTF_16BE, UTF_16LE};
+use encoding_rs::{Decoder, Encoding, UTF_8};
+
+use crate::encoding::{InputEncoding, is_utf16};
 use memchr::memrchr;
 
 use crate::cli::{Config, Format};
@@ -150,7 +152,7 @@ impl<'c> Structured<'c> {
         source: R,
         prefix: &'p mut Vec<u8>,
         sink: &mut Sink<W>,
-        select_output: &impl Fn(&mut W, &'static Encoding),
+        select_output: &impl Fn(&mut W, InputEncoding),
     ) -> Route<'p, R> {
         let mut source = Fused {
             inner: source,
@@ -189,7 +191,7 @@ impl<'c> Structured<'c> {
         loop {
             let full = prefix.len() >= SNIFF_LEN;
             if !(bom_open(prefix) && !source.eof && !full) {
-                let (encoding, skip) = input_encoding(prefix, self.cfg.encoding);
+                let (encoding, skip) = convert(InputEncoding::of(self.cfg.encoding, prefix));
                 let window: &[u8] = match encoding {
                     None => &prefix[skip..],
                     Some(e) => {
@@ -242,7 +244,7 @@ impl<'c> Structured<'c> {
         prefix: &mut Vec<u8>,
         mut source: Fused<R>,
         sink: &mut Sink<W>,
-        select_output: &impl Fn(&mut W, &'static Encoding),
+        select_output: &impl Fn(&mut W, InputEncoding),
     ) -> Result<(), text::Error> {
         if let Err(msg) = self.prepare() {
             crate::report(&[msg.as_bytes()]);
@@ -268,20 +270,26 @@ impl<'c> Structured<'c> {
         prefix: &[u8],
         mut source: Fused<R>,
         sink: &mut Sink<W>,
-        select_output: &impl Fn(&mut W, &'static Encoding),
+        select_output: &impl Fn(&mut W, InputEncoding),
     ) -> Result<(), text::Error> {
         let mut doc = std::mem::take(&mut self.doc);
         doc.clear();
         doc.extend_from_slice(prefix);
         let read = source.read_to_end(&mut doc);
         let result = read.map_err(text::Error::Input).and_then(|_| {
-            let (mut encoding, skip) = input_encoding(&doc, self.cfg.encoding);
-            if kind == Kind::Xml && encoding.is_none() && skip == 0 && self.cfg.encoding.is_none() {
-                encoding = xml_declared(&doc).map_err(|msg| {
+            let mut info = InputEncoding::of(self.cfg.encoding, &doc);
+            if kind == Kind::Xml
+                && info.encoding() == UTF_8
+                && info.mark_len() == 0
+                && self.cfg.encoding.is_none()
+                && let Some(declared) = xml_declared(&doc).map_err(|msg| {
                     text::Error::Input(io::Error::new(io::ErrorKind::InvalidData, msg))
-                })?;
+                })?
+            {
+                info = InputEncoding::unmarked(declared);
             }
-            select_output(sink.writer_mut(), encoding.unwrap_or(UTF_8));
+            select_output(sink.writer_mut(), info);
+            let (encoding, skip) = convert(info);
             let Some(encoding) = encoding else {
                 return self
                     .document(kind, &doc[skip..], label, sink)
@@ -426,10 +434,11 @@ impl<'c> Structured<'c> {
         prefix: &[u8],
         source: Fused<R>,
         sink: &mut Sink<W>,
-        select_output: &impl Fn(&mut W, &'static Encoding),
+        select_output: &impl Fn(&mut W, InputEncoding),
     ) -> Result<(), text::Error> {
-        let (encoding, skip) = input_encoding(prefix, self.cfg.encoding);
-        select_output(sink.writer_mut(), encoding.unwrap_or(UTF_8));
+        let info = InputEncoding::of(self.cfg.encoding, prefix);
+        select_output(sink.writer_mut(), info);
+        let (encoding, skip) = convert(info);
         let reader = (&prefix[skip..]).chain(source);
         match encoding {
             None => self.records(label, reader, sink),
@@ -591,10 +600,6 @@ fn read_some<R: Read>(source: &mut Fused<R>, buf: &mut Vec<u8>, limit: usize) ->
     result.map(|_| ())
 }
 
-fn is_utf16(encoding: &Encoding) -> bool {
-    encoding == UTF_16LE || encoding == UTF_16BE
-}
-
 fn incomplete_utf16() -> text::Error {
     text::Error::Input(io::Error::new(
         io::ErrorKind::InvalidData,
@@ -603,33 +608,10 @@ fn incomplete_utf16() -> text::Error {
 }
 
 /// The encoding to convert from (`None`: UTF-8, no conversion) and the
-/// length of the byte-order mark to skip (spec 5.1).
-fn input_encoding(
-    bytes: &[u8],
-    forced: Option<&'static Encoding>,
-) -> (Option<&'static Encoding>, usize) {
-    let bom = Encoding::for_bom(bytes);
-    match forced {
-        None => match bom {
-            Some((e, n)) if e == UTF_8 => (None, n),
-            Some((e, n)) => (Some(e), n),
-            None => (None, 0),
-        },
-        Some(f) if f == UTF_8 => match bom {
-            Some((e, n)) if e == UTF_8 => (None, n),
-            _ => (None, 0),
-        },
-        // A UTF-16 mark of either byte order wins over a named UTF-16.
-        Some(f) if is_utf16(f) => match bom {
-            Some((e, n)) if is_utf16(e) => (Some(e), n),
-            _ => (Some(f), 0),
-        },
-        // A UTF-8 mark is skipped when a legacy encoding is named.
-        Some(f) => match bom {
-            Some((e, n)) if e == UTF_8 => (Some(f), n),
-            _ => (Some(f), 0),
-        },
-    }
+/// length of the byte-order mark to skip.
+fn convert(info: InputEncoding) -> (Option<&'static Encoding>, usize) {
+    let encoding = info.encoding();
+    ((encoding != UTF_8).then_some(encoding), info.mark_len())
 }
 
 /// The encoding that the XML declaration names, if it is not UTF-8. A
@@ -753,24 +735,19 @@ mod tests {
 
     #[test]
     fn encodings() {
-        use encoding_rs::WINDOWS_1251;
-        assert_eq!(input_encoding(b"{}", None), (None, 0));
-        assert_eq!(input_encoding(b"\xef\xbb\xbf{}", None), (None, 3));
-        assert_eq!(input_encoding(b"\xff\xfe{\0", None), (Some(UTF_16LE), 2));
+        use encoding_rs::{UTF_16BE, UTF_16LE, WINDOWS_1251};
+        let c = |bytes: &[u8], forced| convert(InputEncoding::of(forced, bytes));
+        assert_eq!(c(b"{}", None), (None, 0));
+        assert_eq!(c(b"\xef\xbb\xbf{}", None), (None, 3));
+        assert_eq!(c(b"\xff\xfe{\0", None), (Some(UTF_16LE), 2));
+        assert_eq!(c(b"\xfe\xff\0{", Some(UTF_16LE)), (Some(UTF_16BE), 2));
+        assert_eq!(c(b"{\0", Some(UTF_16LE)), (Some(UTF_16LE), 0));
         assert_eq!(
-            input_encoding(b"\xfe\xff\0{", Some(UTF_16LE)),
-            (Some(UTF_16BE), 2)
-        );
-        assert_eq!(input_encoding(b"{\0", Some(UTF_16LE)), (Some(UTF_16LE), 0));
-        assert_eq!(
-            input_encoding(b"\xef\xbb\xbf{", Some(WINDOWS_1251)),
+            c(b"\xef\xbb\xbf{", Some(WINDOWS_1251)),
             (Some(WINDOWS_1251), 3)
         );
-        assert_eq!(
-            input_encoding(b"\xff\xfe", Some(WINDOWS_1251)),
-            (Some(WINDOWS_1251), 0)
-        );
-        assert_eq!(input_encoding(b"\xff\xfe", Some(UTF_8)), (None, 0));
+        assert_eq!(c(b"\xff\xfe", Some(WINDOWS_1251)), (Some(WINDOWS_1251), 0));
+        assert_eq!(c(b"\xff\xfe", Some(UTF_8)), (None, 0));
     }
 
     #[test]
@@ -795,6 +772,7 @@ mod tests {
 
     #[test]
     fn decoding_reader_splits_anywhere() {
+        use encoding_rs::UTF_16LE;
         let text = "{\"k\":\"Привет\"}\n".repeat(5000);
         let mut raw = vec![0xff, 0xfe];
         for unit in text.encode_utf16() {

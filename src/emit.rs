@@ -55,6 +55,18 @@ pub fn expand(doc: &[u8], member: &Range<usize>, comments: bool) -> Option<Range
     }
 }
 
+/// Writes blanks for the column after `prefix` (the bytes before a member
+/// on its line): a space for each character, a tab for a tab.
+fn column(prefix: &[u8], out: &mut Vec<u8>) {
+    for &b in prefix {
+        match b {
+            b'\t' => out.push(b'\t'),
+            0x80..=0xbf => {}
+            _ => out.push(b' '),
+        }
+    }
+}
+
 /// Counts LF bytes. The plain loop compiles to vector code.
 #[inline]
 pub fn count_lf(bytes: &[u8]) -> u64 {
@@ -122,16 +134,27 @@ impl Emitter {
             if sink.should_stop() {
                 break;
             }
-            let (base, out): (usize, &[u8]) = match expand(doc, member, comments) {
-                Some(range) => (range.start, &doc[range]),
+            // `pad`: bytes in front of the member's first line (spec 7: a
+            // member inside a line with more than one line keeps its column).
+            let (base, pad, out): (usize, usize, &[u8]) = match expand(doc, member, comments) {
+                Some(range) => (range.start, 0, &doc[range]),
+                None if memchr(b'\n', &doc[member.clone()]).is_some() => {
+                    let start = memrchr(b'\n', &doc[..member.start]).map_or(0, |i| i + 1);
+                    self.scratch.clear();
+                    column(&doc[start..member.start], &mut self.scratch);
+                    let pad = self.scratch.len();
+                    self.scratch.extend_from_slice(&doc[member.clone()]);
+                    self.scratch.push(b'\n');
+                    (member.start, pad, &self.scratch)
+                }
                 None if doc.get(member.end) == Some(&b'\n') => {
-                    (member.start, &doc[member.start..member.end + 1])
+                    (member.start, 0, &doc[member.start..member.end + 1])
                 }
                 None => {
                     self.scratch.clear();
                     self.scratch.extend_from_slice(&doc[member.clone()]);
                     self.scratch.push(b'\n');
-                    (member.start, &self.scratch)
+                    (member.start, 0, &self.scratch)
                 }
             };
             if !numbers && !color {
@@ -146,7 +169,10 @@ impl Emitter {
             let mut at = 0;
             while at < out.len() {
                 let end = line_end(out, at);
-                let (from, to) = (base + at, base + end);
+                // The input range of this output line, and the offset of
+                // input byte `base` in `out`.
+                let (from, to) = (base + at.max(pad) - pad, base + end - pad);
+                let shift = pad as isize - at as isize;
                 while next_hit < hits.len() && hits[next_hit].end <= from {
                     next_hit += 1;
                 }
@@ -155,9 +181,9 @@ impl Emitter {
                 for hit in hits[next_hit..].iter().take_while(|h| h.start < to) {
                     matched = true;
                     if color {
-                        let start = hit.start.max(from) - from;
-                        let end = hit.end.min(to) - from;
-                        self.spans.push(start..end);
+                        let start = (hit.start.max(from) - base) as isize + shift;
+                        let end = (hit.end.min(to) - base) as isize + shift;
+                        self.spans.push(start as usize..end as usize);
                     }
                 }
                 let line = &out[at..end];
@@ -405,6 +431,55 @@ mod tests {
         );
         // The LF after a member is used in place.
         assert_eq!(sel("[1\n]", &[1..2], false), "1\n");
+    }
+
+    #[test]
+    fn a_member_inside_a_line_keeps_its_column() {
+        let doc = "[ {\"a\": 1,\n    \"b\": 2} ]\n";
+        let item = span(doc, "{\"a\": 1,\n    \"b\": 2}");
+        assert_eq!(
+            sel(doc, std::slice::from_ref(&item), false),
+            "  {\"a\": 1,\n    \"b\": 2}\n"
+        );
+        // One line only: no padding.
+        let one = "[ {\"a\": 1} ]\n";
+        assert_eq!(sel(one, &[span(one, "{\"a\": 1}")], false), "{\"a\": 1}\n");
+        // A tab stays a tab; a multi-byte character is one space.
+        let doc = "\té: [1,\n  2]";
+        assert_eq!(
+            sel(doc, &[span(doc, "[1,\n  2]")], false),
+            "\t   [1,\n  2]\n"
+        );
+        // Line numbers and hit colors follow the padding.
+        let doc = "- a: {x: 1,\n    y: 2}\n";
+        let member = span(doc, "a: {x: 1,\n    y: 2}");
+        let hit = span(doc, "y");
+        let mut s = Sink::new(
+            Vec::new(),
+            SinkOptions {
+                line_numbers: true,
+                color: true,
+                ..SinkOptions::default()
+            },
+        );
+        Emitter::default()
+            .selected(doc.as_bytes(), &[member], &[hit], false, 1, &mut s)
+            .unwrap();
+        assert_eq!(out(s), "1-  a: {x: 1,\n2:    \x1b[1;31my\x1b[0m: 2}\n");
+        let doc = "- a: {x: 1,\n    y: 2}\n";
+        let member = span(doc, "a: {x: 1,\n    y: 2}");
+        let hit = span(doc, "a");
+        let mut s = Sink::new(
+            Vec::new(),
+            SinkOptions {
+                color: true,
+                ..SinkOptions::default()
+            },
+        );
+        Emitter::default()
+            .selected(doc.as_bytes(), &[member], &[hit], false, 1, &mut s)
+            .unwrap();
+        assert_eq!(out(s), "  \x1b[1;31ma\x1b[0m: {x: 1,\n    y: 2}\n");
     }
 
     #[test]

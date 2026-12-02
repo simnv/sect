@@ -298,10 +298,18 @@ fn run(cfg: &Config, numbers: bool, input: &[u8], prefilter: bool) -> Run {
 }
 
 /// Each output byte comes from the input in order. An LF can be added
-/// where the input has no LF at that point (after a member inside a line).
+/// where the input has no LF at that point (after a member inside a line),
+/// and blanks at the start of an output line (the column of a member).
 fn from_input(out: &[u8], input: &[u8], added_lf: bool) -> bool {
     let mut j = 0;
+    let mut line_start = true;
     for &b in out {
+        // Blanks at the start of a line can be added (a member inside a
+        // line keeps its column).
+        if line_start && added_lf && (b == b' ' || b == b'\t') {
+            continue;
+        }
+        line_start = b == b'\n';
         if b == b'\n' && added_lf {
             if input.get(j) == Some(&b'\n') {
                 j += 1;

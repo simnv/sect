@@ -159,12 +159,26 @@ A format that is not implemented yet in the current milestone is processed as `t
 - `-v` is the input without the selected members (byte ranges removed; the result is not always a valid document).
 - `-c` counts the selected members that are not inside another selected member.
 - `--include` / `--exclude` filter the output lines.
+- A structured member that starts in the middle of a line and has more than one line (for example `a` in `- a:` followed by deeper lines) is printed with spaces up to the column of its start before its first line, so the indentation of the block stays correct.
 - JSON acceptance: the RFC 8259 grammar. No limit on the length of a number. A lone surrogate escape (`\\uD800`) is accepted and is U+FFFD in the text given to the pattern. A UTF-8 byte-order mark at the start is skipped. Duplicate keys are each tested. Bytes that are not valid UTF-8 inside a string are an error.
 - The document root is not a container: `-p` and `-t` stop at the children of the root (for XML: the child elements of the root element). Only a match on the root itself selects the root. `-p` with a level that is larger than the depth gives the same result as `-t`.
 - TOML table member: the header, its own lines, and all its sub-table sections (`[a.b]`, `[[a.c]]`) wherever they are in the file. This one definition applies to a match on a header, to each `-p` level and to `-t`; `-p` on a key in a table selects that table member. A dotted pair `a.b.c = 1` is one member. Comment lines directly above a key or header belong to it; a comment run with no blank line between two sections belongs to the next header; comment lines above an array item do not belong to the item.
 - XML acceptance: a well-formed document of XML 1.0 or 1.1. The DOCTYPE is skipped: its content is not checked and no declaration in it is read. The five predefined entities and character references are decoded. A reference to another entity is not an error when the document has a DOCTYPE: the text given to the pattern holds the reference as written (`&name;`); with no DOCTYPE it is an error. The content of the XML declaration and of processing instructions is not checked.
 - XML text: a text run is trimmed of space, tab, CR and LF on the raw bytes (so `&#32;` stays), and the hit is the trimmed raw span. CDATA, a comment or a processing instruction ends a run: `<a>foo<![CDATA[bar]]>baz</a>` has three scalars. CDATA content is tested as written.
 - Encoding of structured input: the engines read UTF-8. The integration layer looks at the byte-order mark, at `--encoding`, and for XML at the `encoding` of the XML declaration, and converts other encodings before the engine runs (the output is then UTF-8 unless `--output-encoding` says otherwise).
+- YAML rules (after the issue 06 competition; the Opus engine was selected):
+  - Leading comments: comment lines directly above a key or a block `-` at the same column, with no blank line between, belong to that member or item, in block context only. The member then starts at the `#` of the first comment line. The first key in `- key: v` cannot own comment lines.
+  - Trailing comments: comment lines inside a block member that are indented deeper than its key belong to the member, also at its end.
+  - Empty values (`key:`) are tested as the empty string, with a zero-width hit after the `:`. `~` and `null` are tested as written.
+  - Complex keys (`? [a, b]`, `{a: 1}: v`) have no special rule: their scalars are tested as items and members of their own collection, and the outer pair is their container.
+  - A pair in a flow sequence (`[a: 1]`) is a member inside the item.
+  - Block scalar: the member goes from the key to the last byte of the last content line (a line with content beyond the block indentation, a tab included); no trailing blank lines, also with `|+`. An empty block scalar ends after its header.
+  - Root scalar: the range is the scalar token only.
+  - An anchor or tag before a key or value is in the member range and never in a hit. Anchors belong to one document: an alias to an anchor of an earlier document is an error. An alias is tested as `*name`.
+  - Text for the pattern: line breaks inside a scalar are LF also for CRLF input; folding as YAML defines it.
+  - The implicit key limit is 1024 characters (not bytes), in block context and for a pair in a flow sequence only.
+  - Characters that YAML prohibits (for example unescaped C1 controls) are an error at their byte.
+  - On a syntax error, members that are complete before the error are kept (`[yes, @]` keeps `yes`).
 - JSON Lines: each line is one document. Memory is constant for input of any size.
 - A parse error: print what was selected before the error, write `sect: FILE:LINE:COL: message` to stderr, exit code 2. The message names `-f text`.
 - Recommended parsers (see `research/03-rust-tech.md`): `jiter` for JSON, `saphyr-parser` with a character-to-byte mapping for YAML, `toml_parser` for TOML, `quick-xml` for XML. No full DOM where the parser permits it.

@@ -299,3 +299,174 @@ fn color_marks_the_hits_only() {
         "  \"s\": {\n    \x1b[1;31m\"port\"\x1b[0m: \"port\"\n  }\n"
     );
 }
+
+fn utf16(text: &str, little_endian: bool, mark: bool) -> Vec<u8> {
+    let mut v = Vec::new();
+    if mark {
+        v.extend_from_slice(if little_endian {
+            b"\xff\xfe"
+        } else {
+            b"\xfe\xff"
+        });
+    }
+    for unit in text.encode_utf16() {
+        v.extend_from_slice(&if little_endian {
+            unit.to_le_bytes()
+        } else {
+            unit.to_be_bytes()
+        });
+    }
+    v
+}
+
+#[test]
+fn output_encoding_same_for_structured_input() {
+    let d = Dir::new("same");
+    let doc = "{\n  \"k\": \"знач\",\n  \"b\": 1\n}\n";
+    let member = "  \"k\": \"знач\",\n";
+    // UTF-16 with a mark: the output has the mark.
+    for le in [true, false] {
+        let f = d.file("m.json", &utf16(doc, le, true));
+        check(
+            &sect(&["--output-encoding", "same", "k", &f], b""),
+            &utf16(member, le, true),
+            0,
+        );
+    }
+    // UTF-16 without a mark, named: the output has no mark.
+    let f = d.file("nomark.json", &utf16(doc, false, false));
+    check(
+        &sect(
+            &[
+                "--encoding",
+                "utf-16be",
+                "--output-encoding",
+                "same",
+                "k",
+                &f,
+            ],
+            b"",
+        ),
+        &utf16(member, false, false),
+        0,
+    );
+    // Without --output-encoding the output is UTF-8.
+    check(
+        &sect(&["--encoding", "utf-16be", "k", &f], b""),
+        member.as_bytes(),
+        0,
+    );
+    // A UTF-16 mark of the other byte order wins over the named encoding.
+    let f = d.file("other.json", &utf16(doc, true, true));
+    check(
+        &sect(
+            &[
+                "--encoding",
+                "utf-16be",
+                "--output-encoding",
+                "same",
+                "k",
+                &f,
+            ],
+            b"",
+        ),
+        &utf16(member, true, true),
+        0,
+    );
+    // cp1251: the output is cp1251 again.
+    let (cp, _, _) = encoding_rs::WINDOWS_1251.encode(doc);
+    let (cp_member, _, _) = encoding_rs::WINDOWS_1251.encode(member);
+    let f = d.file("cp.json", &cp);
+    check(
+        &sect(
+            &[
+                "--encoding",
+                "cp1251",
+                "--output-encoding",
+                "same",
+                "знач",
+                &f,
+            ],
+            b"",
+        ),
+        &cp_member,
+        0,
+    );
+    // UTF-8 with a mark: the mark comes back only with same.
+    let mut marked = b"\xef\xbb\xbf".to_vec();
+    marked.extend_from_slice(doc.as_bytes());
+    let f = d.file("bom.json", &marked);
+    let mut want = b"\xef\xbb\xbf".to_vec();
+    want.extend_from_slice(member.as_bytes());
+    check(
+        &sect(&["--output-encoding", "same", "k", &f], b""),
+        &want,
+        0,
+    );
+    check(&sect(&["k", &f], b""), member.as_bytes(), 0);
+    // The XML declaration names the encoding of same.
+    let xml = "<?xml version=\"1.0\" encoding=\"windows-1251\"?>\n<r>\n  <к>да</к>\n</r>\n";
+    let (cp, _, _) = encoding_rs::WINDOWS_1251.encode(xml);
+    let (want, _, _) = encoding_rs::WINDOWS_1251.encode("  <к>да</к>\n");
+    let f = d.file("cp.xml", &cp);
+    check(
+        &sect(&["--output-encoding", "same", "да", &f], b""),
+        &want,
+        0,
+    );
+    // JSON Lines streams in UTF-16 without a mark.
+    let lines = "{\"a\":\"я\"}\n{\"b\":2}\n";
+    let f = d.file("l.jsonl", &utf16(lines, true, false));
+    check(
+        &sect(
+            &[
+                "--encoding",
+                "utf-16le",
+                "--output-encoding",
+                "same",
+                "я",
+                &f,
+            ],
+            b"",
+        ),
+        &utf16("\"a\":\"я\"\n", true, false),
+        0,
+    );
+}
+
+#[test]
+fn one_output_encoding_for_each_run() {
+    let d = Dir::new("one");
+    // The first input is UTF-16 with a mark; the second (UTF-8 JSON) and the
+    // third (text) are converted to it; one mark at the start.
+    let a = d.file("a.json", &utf16("{\"k\": \"я\"}\n", true, true));
+    let b = d.file("b.json", "{\"k\": \"ж\"}\n".as_bytes());
+    let c = d.file("c.txt", b"k text\n");
+    let out = sect(
+        &[
+            "--output-encoding",
+            "same",
+            "--no-filename",
+            "k",
+            &a,
+            &b,
+            &c,
+        ],
+        b"",
+    );
+    check(
+        &out,
+        &utf16("\"k\": \"я\"\n\"k\": \"ж\"\nk text\n", true, true),
+        0,
+    );
+    // The first input is text in UTF-8: the structured UTF-16 input after it
+    // is written as UTF-8.
+    let out = sect(
+        &["--output-encoding", "same", "--no-filename", "k", &c, &a],
+        b"",
+    );
+    check(&out, "k text\n\"k\": \"я\"\n".as_bytes(), 0);
+    // Headers are written in the output encoding too.
+    let out = sect(&["--output-encoding", "utf-16le", "-c", "k", &a, &b], b"");
+    check(&out, &utf16(&format!("{a}:1\n{b}:1\n"), true, true), 0);
+}

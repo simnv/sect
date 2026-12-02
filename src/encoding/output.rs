@@ -1,65 +1,67 @@
 use std::io::{self, Write};
 
-use encoding_rs::{Encoder, EncoderResult, Encoding, REPLACEMENT, UTF_8, UTF_16LE};
+use encoding_rs::{Encoder, EncoderResult, Encoding, UTF_8, UTF_16LE};
 
-use super::{OutputEncoding, is_utf16};
+use super::{InputEncoding, OutputEncoding, bom, is_utf16};
+
+enum Target {
+    Raw,
+    Utf8,
+    Utf16 { little_endian: bool },
+    Legacy(Encoder),
+}
+
+impl Target {
+    fn encoded(encoding: &'static Encoding) -> Self {
+        if encoding == UTF_8 {
+            Self::Utf8
+        } else if is_utf16(encoding) {
+            Self::Utf16 {
+                little_endian: encoding == UTF_16LE,
+            }
+        } else {
+            Self::Legacy(encoding.new_encoder())
+        }
+    }
+}
 
 /// Transcodes the bytes emitted by the sink, including its metadata.
 pub(crate) struct Writer<W> {
     inner: W,
-    mode: OutputEncoding,
-    requested: &'static Encoding,
-    active: Option<&'static Encoding>,
-    encoder: Option<Encoder>,
+    /// Unset until the first input is read with --output-encoding=same.
+    target: Option<Target>,
+    mark: Option<&'static [u8]>,
     pending: [u8; 4],
     pending_len: usize,
 }
 
 impl<W: Write> Writer<W> {
     pub(crate) fn new(inner: W, mode: OutputEncoding) -> Self {
+        let (target, mark) = match mode {
+            OutputEncoding::Named(encoding) => (
+                Some(Target::encoded(encoding)),
+                bom(encoding).filter(|_| is_utf16(encoding)),
+            ),
+            OutputEncoding::Same => (None, None),
+        };
         Self {
             inner,
-            mode,
-            requested: match mode {
-                OutputEncoding::Named(encoding) => encoding,
-                OutputEncoding::Same => UTF_8,
-            },
-            active: None,
-            encoder: None,
+            target,
+            mark,
             pending: [0; 4],
             pending_len: 0,
         }
     }
 
-    pub(crate) fn select(&mut self, input: &'static Encoding) {
-        if self.mode == OutputEncoding::Same {
-            self.requested = input;
-        }
-    }
-
-    /// Delay transitions until the sink emits something for the input.
-    fn start(&mut self) -> io::Result<()> {
-        // WHATWG's replacement encoding has a decoder only.
-        let encoding = if self.requested == REPLACEMENT {
-            UTF_8
-        } else {
-            self.requested
-        };
-        if self.active == Some(encoding) {
-            return Ok(());
-        }
-        self.finish()?;
-        if is_utf16(encoding) {
-            self.inner.write_all(if encoding == UTF_16LE {
-                b"\xff\xfe"
+    pub(crate) fn select(&mut self, input: InputEncoding) {
+        if self.target.is_none() {
+            self.mark = input.mark;
+            self.target = Some(if input.encoding == UTF_8 {
+                Target::Raw
             } else {
-                b"\xfe\xff"
-            })?;
-        } else if encoding != UTF_8 {
-            self.encoder = Some(encoding.new_encoder());
+                Target::encoded(input.encoding)
+            });
         }
-        self.active = Some(encoding);
-        Ok(())
     }
 
     pub(crate) fn finish(&mut self) -> io::Result<()> {
@@ -67,8 +69,8 @@ impl<W: Write> Writer<W> {
             self.pending_len = 0;
             self.encode("\u{fffd}")?;
         }
-        if let Some(mut encoder) = self.encoder.take() {
-            encode_legacy(&mut self.inner, &mut encoder, "", true)?;
+        if let Some(Target::Legacy(encoder)) = &mut self.target {
+            encode_legacy(&mut self.inner, encoder, "", true)?;
         }
         Ok(())
     }
@@ -77,12 +79,12 @@ impl<W: Write> Writer<W> {
         if text.is_empty() {
             return Ok(());
         }
-        if let Some(encoder) = &mut self.encoder {
-            encode_legacy(&mut self.inner, encoder, text, false)
-        } else if let Some(encoding) = self.active.filter(|encoding| is_utf16(encoding)) {
-            encode_utf16(&mut self.inner, text, encoding == UTF_16LE)
-        } else {
-            self.inner.write_all(text.as_bytes())
+        match &mut self.target {
+            Some(Target::Legacy(encoder)) => encode_legacy(&mut self.inner, encoder, text, false),
+            Some(Target::Utf16 { little_endian }) => {
+                encode_utf16(&mut self.inner, text, *little_endian)
+            }
+            _ => self.inner.write_all(text.as_bytes()),
         }
     }
 }
@@ -93,7 +95,13 @@ impl<W: Write> Write for Writer<W> {
         if size == 0 {
             return Ok(0);
         }
-        self.start()?;
+        // Empty selections leave stdout empty, even when a mark is pending.
+        if let Some(mark) = self.mark.take() {
+            self.inner.write_all(mark)?;
+        }
+        if matches!(self.target, Some(Target::Raw)) {
+            return self.inner.write(bytes);
+        }
         while self.pending_len != 0 && !bytes.is_empty() {
             let mut prefix = self.pending;
             prefix[self.pending_len] = bytes[0];

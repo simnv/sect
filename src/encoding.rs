@@ -3,7 +3,7 @@
 mod input;
 mod output;
 
-use encoding_rs::{Encoding, UTF_16BE, UTF_16LE};
+use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
 
 pub(crate) use input::Input;
 pub(crate) use output::Writer;
@@ -15,21 +15,77 @@ pub enum OutputEncoding {
     Named(&'static Encoding),
 }
 
-// Canonical WHATWG names and common aliases. Encoding::for_label also
-// accepts the other aliases in the standard.
-pub(crate) const NAMES: &str = "\
-big5, euc-jp, euc-kr, gb18030, gbk, ibm866 (cp866), iso-2022-jp,\n\
-iso-8859-2, iso-8859-3, iso-8859-4, iso-8859-5, iso-8859-6, iso-8859-7,\n\
-iso-8859-8, iso-8859-8-i, iso-8859-10, iso-8859-13, iso-8859-14, iso-8859-15,\n\
-iso-8859-16, koi8-r, koi8-u, macintosh, replacement, shift_jis, utf-8,\n\
-utf-16be, utf-16le, windows-874, windows-1250, windows-1251 (cp1251),\n\
-windows-1252 (latin1, iso-8859-1), windows-1253, windows-1254, windows-1255,\n\
-windows-1256, windows-1257, windows-1258, x-mac-cyrillic, x-user-defined";
+/// The encoding of an input and the mark consumed before its text.
+#[derive(Clone, Copy)]
+pub(crate) struct InputEncoding {
+    encoding: &'static Encoding,
+    mark: Option<&'static [u8]>,
+}
+
+impl InputEncoding {
+    /// The encoding of an input from `--encoding` and the byte-order mark at
+    /// the start of `prefix` (spec 5.1, rulings after the issue 03 review):
+    /// a UTF-16 mark wins over a named UTF-16 encoding, `--encoding` wins
+    /// over other marks, and a UTF-8 mark is skipped when a legacy encoding
+    /// is named.
+    pub(crate) fn of(forced: Option<&'static Encoding>, prefix: &[u8]) -> InputEncoding {
+        let marked = Encoding::for_bom(prefix).map(|(e, _)| e);
+        let encoding = match (forced, marked) {
+            (Some(forced), Some(marked)) if is_utf16(forced) && is_utf16(marked) => marked,
+            (forced, marked) => forced.or(marked).unwrap_or(UTF_8),
+        };
+        let mark = marked
+            .filter(|&m| m == encoding || (m == UTF_8 && !is_utf16(encoding)))
+            .and_then(bom);
+        InputEncoding { encoding, mark }
+    }
+
+    /// An encoding without a mark (for example from an XML declaration).
+    pub(crate) fn unmarked(encoding: &'static Encoding) -> InputEncoding {
+        InputEncoding {
+            encoding,
+            mark: None,
+        }
+    }
+
+    pub(crate) fn encoding(&self) -> &'static Encoding {
+        self.encoding
+    }
+
+    /// The length of the consumed byte-order mark.
+    pub(crate) fn mark_len(&self) -> usize {
+        self.mark.map_or(0, <[u8]>::len)
+    }
+}
+
+// From encoding_rs 0.8.44's label table, grouped by canonical name. Keep the
+// replacement encoding and its aliases out of this list.
+pub(crate) const NAMES: &str = include_str!("encoding/labels.txt");
 
 pub(crate) fn named(option: &str, name: &str) -> Result<&'static Encoding, String> {
-    Encoding::for_label(name.as_bytes()).ok_or_else(|| {
-        format!("{option}: unknown encoding '{name}'\nSupported encodings:\n{NAMES}")
+    Encoding::for_label_no_replacement(name.as_bytes()).ok_or_else(|| {
+        let same = if option == "--output-encoding" {
+            "\nUse 'same' to keep the input encoding."
+        } else {
+            ""
+        };
+        format!(
+            "{option}: unknown encoding '{name}'\nSupported encodings:\n{}{same}",
+            NAMES.trim_end()
+        )
     })
+}
+
+fn bom(encoding: &Encoding) -> Option<&'static [u8]> {
+    if encoding == UTF_8 {
+        Some(b"\xef\xbb\xbf")
+    } else if encoding == UTF_16LE {
+        Some(b"\xff\xfe")
+    } else if encoding == UTF_16BE {
+        Some(b"\xfe\xff")
+    } else {
+        None
+    }
 }
 
 pub(crate) fn is_utf16(encoding: &Encoding) -> bool {
