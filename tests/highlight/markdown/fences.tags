@@ -1,0 +1,72 @@
+[keyword]#[/] [heading]Fences[/]
+
+A JSON fence:
+
+[punctuation]```[/][tag]json[/]
+{
+  "name": "example",
+  "port": 8080,
+  "enabled": true,
+  "peers": ["192.0.2.10", null]
+}
+[punctuation]```[/]
+
+An IOS fence:
+
+[punctuation]~~~[/][tag]ios[/] title="router.cfg"
+!
+hostname Router
+interface GigabitEthernet0/1
+ description *uplink* to `core`
+ ip address 198.51.100.1 255.255.255.0
+ no shutdown
+!
+[punctuation]~~~[/]
+
+An unknown language:
+
+[punctuation]```[/][tag]foo[/]
+[code]*not emphasis* and `not code`[/]
+[punctuation]```[/]
+
+A shell fence:
+
+[punctuation]```[/][tag]sh[/]
+sect -e 'interface' [log-error]ERROR[/] router.cfg
+[punctuation]```[/]
+
+A longer fence holds a short one:
+
+[punctuation]````[/][tag]markdown[/]
+[keyword]#[/] [heading]Inner heading[/]
+
+[punctuation]```[/][tag]json[/]
+{"inner": true}
+[punctuation]```[/]
+[punctuation]````[/]
+
+[list-marker]1.[/] A fence in a list item:
+
+   [punctuation]```[/][tag]yaml[/]
+   key: value
+   [punctuation]```[/]
+
+   Text in the item.
+
+[list-marker]>[/] A fence in a quote:
+[list-marker]>[/]
+[list-marker]>[/] [punctuation]```[/][tag]text[/]
+[list-marker]>[/] [log-warn]WARN[/] quoted
+[list-marker]>[/] [punctuation]```[/]
+[list-marker]>[/]
+[list-marker]>[/] Quote text.
+
+[list-marker]-[/] An unclosed fence in a list item:
+
+  [punctuation]```[/]
+  [code]code[/]
+Outside text closes the item and the fence.
+
+[punctuation]```[/]
+[code]An unclosed fence at the end[/]
+[code]*code*[/]

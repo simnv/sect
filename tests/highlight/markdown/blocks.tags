@@ -1,0 +1,68 @@
+[keyword]#[/] [heading]Heading *one* with [/][code]`code`[/] [keyword]#[/]
+[keyword]##[/] [heading]C# notes[/]
+[keyword]######[/] [heading]Six[/]
+####### Seven is text
+
+Setext title
+[keyword]============[/]
+
+Second title
+[keyword]---[/]
+
+A paragraph with [emphasis]*emphasis*[/], [strong]**strong**[/], [emphasis]*[/][strong]**both**[/][emphasis]*[/], [emphasis]_under_[/] and [strong]__strong__[/].
+Intra_word_underscores stay text, and so does 2 * 3 * 4.
+Escaped \*stars\* and \`ticks\` stay text.
+A [code]`code span`[/], a [code]``double `tick` span``[/] and an `unclosed tick.
+Nested [strong]**strong with *emphasis* inside**[/] text.
+
+A [punctuation][[/][link]link[/][punctuation]]([/][link]https://example.com/docs "Title"[/][punctuation])[/], an [punctuation]![[/][link]image[/][punctuation]]([/][link]img/logo.png[/][punctuation])[/] and
+a [punctuation][[/][link]reference[/][punctuation]][[/][link]ref[/][punctuation]][/], a [punctuation][[/][link]collapsed[/][punctuation]][][/] link and a [punctuation][[/][link]badge ![alt](b.svg)[/][punctuation]]([/][link]https://example.org[/][punctuation])[/].
+An autolink [url]<https://example.net/a?b=c>[/], a mail [url]<admin@example.com>[/]
+and a bare URL [url]https://example.com/path_(one)[/]. Then text.
+An inline [comment]<!-- comment -->[/] and <!-- unclosed comment.
+
+[punctuation][[/][link]ref[/][punctuation]]:[/] [link]https://example.com/ref[/] [string]"Reference title"[/]
+[punctuation][[/][link]collapsed[/][punctuation]]:[/] [link]<https://example.com/c>[/]
+
+[list-marker]-[/] Item one
+[list-marker]-[/] Item [emphasis]*two*[/]
+  continued line
+  [list-marker]-[/] Nested item
+    [list-marker]1.[/] Ordered item
+    [list-marker]2)[/] Other item
+[list-marker]-[/] [list-marker][ ][/] Open task
+[list-marker]-[/] [list-marker][x][/] Done task
+[list-marker]*[/] Star item
+[list-marker]+[/] Plus item
+
+[list-marker]1.[/] First
+[list-marker]2.[/] Second
+
+   Paragraph in the item.
+
+       [code]Indented code in the item.[/]
+
+[list-marker]>[/] A quote with [strong]**strong**[/] text.
+[list-marker]>[/] [list-marker]>[/] A nested quote.
+[list-marker]>[/]
+[list-marker]>[/] [list-marker]-[/] A list in a quote.
+
+    [code]indented *code* block[/]
+    [code]second line[/]
+
+[punctuation]***[/]
+[punctuation]- - -[/]
+[punctuation]___[/]
+
+[punctuation]|[/] Name [punctuation]|[/] Address [punctuation]|[/]
+[punctuation]|:-----|--------:|[/]
+[punctuation]|[/] one  [punctuation]|[/] [code]`192.0.2.1`[/] [punctuation]|[/]
+[punctuation]|[/] two  [punctuation]|[/] 198.51.100.7 \| escaped [punctuation]|[/]
+
+[comment]<!-- A comment block[/]
+[comment]over *three*[/]
+[comment]lines -->[/] after
+
+Text after the comment.
+Line with trailing backslash\
+and hard break.
