@@ -9,3 +9,7 @@ Blocked by: 02, 03, 04, 05, 06, 07, 08, 09, 11
 - Cross-model final review. The security audit is issue 11 (it must be done first).
 - README: a highlighting section, flags, themes, the pipe rules; demo GIF with highlighted output (k8s YAML, Cisco, Junos, a log). GLOSSARY terms. `--help`. CHANGELOG `0.2.0` (with the security fixes already on main).
 - Release 0.2.0 (needs the user's go): version, tag, release run, Homebrew, Scoop, winget.
+
+## Progress
+
+- 2026-12-02: docs, `--help`, CHANGELOG `0.2.0 (unreleased)`, demo GIF with highlighting, and all gates of spec 11 (pass) on `simnv/hl10-docs`. Report: `reports/10-gates.md`. Left: the cross-model final review and the release (needs the user's go).

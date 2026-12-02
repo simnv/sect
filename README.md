@@ -4,12 +4,12 @@
 
 ## Demo
 
-![sect on a Kubernetes manifest, a Cisco configuration, JSON and JSON Lines, and a speed comparison with rg and jq](docs/demo/demo.gif)
+![sect with syntax colors on a Kubernetes manifest, a Cisco configuration, a log, JSON and JSON Lines, and a speed comparison with rg and jq](docs/demo/demo.gif)
 
-The demo shows, in this order:
+The demo runs in a terminal, so the output has syntax colors and the hits have their own style. It shows, in this order:
 
 1. Kubernetes manifests: the container that runs nginx, only the replicas and images as JSON with their paths, then with `-r` each container with a `:latest` image in a directory.
-2. A Cisco configuration: the interfaces that are shut down, and the complete BGP block of one neighbor.
+2. A Cisco configuration: the interfaces that are shut down, and the complete BGP block of one neighbor. Then a log line with level `ERROR` and its indented details.
 3. JSON and JSON Lines: each stopped server as it is in the file and as YAML, then the complete log records with level `error`.
 4. Speed: a 944 MB configuration against `rg`, and a 238 MB JSON file against `jq`. The `jq` command selects the same records.
 
@@ -394,6 +394,81 @@ enabled = true
 cert = "/etc/ssl/app.pem"
 ```
 
+## Syntax highlighting
+
+On a terminal, `sect` colors the printed text by its syntax: network device configurations, Markdown, plain text and logs, and the structured formats. Hits have their own style, which no syntax uses, so they stay easy to see. File headers and line numbers (`-n`) also have their own styles.
+
+### When highlighting is on
+
+- `--highlight auto` (the default): on when stdout is a terminal and color is on (`--color auto` on a terminal, or `--color always`).
+- `--highlight always`: on also in a pipe. It turns color on as `--color always` does, also when `NO_COLOR` is set. Use it to read the colors in a pager: `sect --highlight always PATTERN FILE | less -R`.
+- `--highlight never`: only hits and file headers get color, as in 0.1.
+- `--color never` always wins: `sect` writes no escape sequence.
+- In a pipe, `--color always` without `--highlight always` colors only the hits and the file headers.
+- `-c` and `-l` output has no syntax colors.
+- An output encoding that cannot carry escape sequences as plain bytes (UTF-16, and stateful encodings such as ISO-2022-JP) turns off all color.
+
+When highlighting is off, `sect` does not run the highlighting code.
+
+### Syntaxes
+
+`--syntax NAME` sets the syntax. It changes only the colors, never the mode, the format, or the selection. `sect --list-syntaxes` prints the names, their families, and their aliases.
+
+| Family | Names (aliases) |
+|---|---|
+| IOS-like | `ios` (`cisco`), `iosxe`, `nxos`, `iosxr`, `eos` (`arista`) |
+| VRP-like | `vrp` (`huawei`), `comware` (`h3c`) |
+| Junos | `junos` (`juniper`): curly hierarchy and `set` lines |
+| RouterOS | `routeros` (`mikrotik`) |
+| FortiOS | `fortios` (`fortinet`) |
+| SR OS | `sros` (`nokia`) |
+| Markdown | `markdown` (`md`) |
+| Plain text | `text` |
+| Structured | `json`, `jsonl`, `yaml`, `toml`, `xml` |
+
+The network syntaxes color comments, section commands, negations (`no`, `undo`), states (`shutdown`, `up`), interface names, addresses, MAC addresses, numbers, strings, prompts, and secrets (dim; the bytes still print). They do not check the commands. Plain text colors addresses, numbers with units, dates and times, URLs, quoted strings, log levels, Cisco `%FAC-SEV-MNEM` messages, and the key of `key=value`.
+
+Markdown shows the source; `sect` does not render it. A fenced code block uses the syntax of its language name when `sect` knows that name or alias (shell names such as `sh` and `console` use `text`). Other languages get one code style.
+
+Converted output (`-o json|yaml|toml`) gets the colors of its output format.
+
+### Detection
+
+For each input, `sect` selects the syntax in this order:
+
+1. `--syntax NAME`.
+2. Structured mode: the syntax of the detected or given format (`-f`).
+3. The extension `.md` or `.markdown`: Markdown.
+4. A score over the first 64 KiB. `sect` counts the markers of each family, for example `hostname` and `interface GigabitEthernet` lines (IOS-like), `sysname` and `undo` (VRP-like), `{` blocks and `set` lines (Junos), `/ip` (RouterOS), `config` and `edit` (FortiOS), `exit all` (SR OS), and headings and fences (Markdown). The family with the highest score above a minimum wins. Variant markers then select the variant (for example `feature` lines for NX-OS, `RP/0/` for IOS-XR), else the family default (`ios`, `vrp`).
+5. Else plain text. Short input, and input with an equal score for two families, also gets plain text.
+
+Detection does not wait for more input: on a stdin stream, it uses the bytes that `sect` has already read when the first line must be printed. If the detected syntax is not correct, set it with `--syntax`.
+
+A section can start in a banner, a code fence, a multi-line string, or a comment. It gets the colors of that context, because `sect` also scans the lines that it does not print.
+
+### Themes
+
+| Name | Variants |
+|---|---|
+| `sect` | `sect-dark`, `sect-light` (the default) |
+| `solarized` | `solarized-dark`, `solarized-light` |
+| `gruvbox` | `gruvbox-dark`, `gruvbox-light` |
+| `nord` | dark only |
+| `dracula` | dark only |
+
+- `--theme NAME` or `SECT_THEME=NAME` selects the theme. The flag wins. `sect --list-themes` prints the names.
+- A family name (`sect`, `solarized`, `gruvbox`, and the default) selects its light variant when `COLORFGBG` names a light background, else its dark variant. A `COLORFGBG` value that `sect` cannot parse means dark.
+- `sect` never queries the terminal for its background color. On a light terminal that does not set `COLORFGBG`, name the variant, for example `export SECT_THEME=sect-light` in your shell profile.
+- A `SECT_THEME` value that is not a theme name gives one warning and the default theme.
+
+### Color depth
+
+The themes are 24-bit. `sect` uses 24-bit color when `COLORTERM` is `truecolor` or `24bit` (or in Windows Terminal), 256 colors when `TERM` contains `256color`, else 16 colors. With 256 or 16 colors, each theme color changes to the nearest color of that palette. `--color-depth 24|256|16` overrides the detection.
+
+### The bytes do not change
+
+Highlighting adds escape sequences only. If you remove the style sequences that `sect` added, the remaining bytes are the same as the output of `--color never`. The tests check this property for each syntax, on the golden inputs and on random input. Each line ends with a reset before its line ending (LF or CRLF), so a style does not continue on the next line. The only exception is a line that ends inside an escape sequence of the input (see [Terminal safety](#terminal-safety)).
+
 ## Usage and options
 
 ```text
@@ -453,6 +528,12 @@ Patterns use Rust `regex` syntax over bytes (no backreferences or lookaround). `
 **Color and encoding**
 
 - `--color WHEN`: Color output: `auto` (default), `always`, or `never`. Respects `NO_COLOR`.
+- `--highlight WHEN`: Syntax colors: `auto` (default: on a terminal with color), `always` (also in a pipe and with `NO_COLOR`), or `never` (color only on hits and file headers). `--color never` wins. See [Syntax highlighting](#syntax-highlighting).
+- `--syntax NAME`: Set the syntax for the colors. It does not change the selection.
+- `--list-syntaxes`: Print the syntax names, families, and aliases, and exit.
+- `--theme NAME`: Theme of the syntax colors (also `SECT_THEME`). A family name selects its dark or light variant from `COLORFGBG`.
+- `--list-themes`: Print the theme names, families, and backgrounds, and exit.
+- `--color-depth N`: Colors of the terminal: `24` (bit), `256`, or `16`. Default from `COLORTERM` and `TERM`.
 - `--encoding ENC`: Input encoding: `auto` (default), `list`, or a WHATWG encoding name.
 - `--output-encoding ENC`: Output encoding: a WHATWG encoding name, or `same` for the input encoding.
 
@@ -496,7 +577,11 @@ With multiple files, exit code is `2` if any error occurred, otherwise `0` if an
 
 File names in `==> FILE <==` headers, `FILE:COUNT` lines, and `-l` lists, and all messages on stderr, show control characters as escapes: C0 controls and DEL as `\x1b`, C1 controls as `\u{9b}`, and a byte from 0x80 to 0x9F that is not part of a UTF-8 character as `\x9b`. A file name with a line feed shows `\x0a`, so one name is always one line.
 
-The selected content stays byte-exact, as in `grep` and `rg`: if a file holds terminal escape sequences, `sect` writes them to the terminal. To read untrusted input on a terminal, send the output through a filter that shows control characters, for example `sect PATTERN FILE | cat -v` or `less` (without `-R`).
+The selected content stays byte-exact, as in `grep` and `rg`: if a file holds terminal escape sequences, `sect` writes them to the terminal. To read untrusted input on a terminal, send the output through a filter that shows control characters, for example `sect PATTERN FILE | cat -v` or `less` (without `-R`). Without `--highlight always`, a pipe gets no syntax colors.
+
+Highlighting does not style the escape sequences of the input. Before an ESC or a C1 control of the input, `sect` ends its current style (syntax or hit). It starts a style again only after the CSI, OSC, DCS, or other ESC sequence ends, also when the sequence continues on a later line. `sect` does not change or remove these bytes.
+
+`sect` never queries the terminal. It sends no OSC 11 query, does not set raw mode, and reads no input from the terminal. The light or dark theme variant comes only from `COLORFGBG`, `--theme`, or `SECT_THEME`.
 
 ## Speed notes
 
@@ -526,6 +611,24 @@ To benchmark structured formats (JSON, JSON Lines, YAML, TOML, XML):
 python3 scripts/make-structured-inputs.py /tmp/sect-structured
 python3 scripts/structured-bench.py /tmp/sect-structured
 ```
+
+### Highlighting cost
+
+When highlighting is off (a pipe, `--highlight never`, or `--color never`), `sect` does not run the highlighting code, and the speed is the same as in 0.1. When it is on, `sect` scans the printed lines and also the lines that it does not print, so that each section gets the colors of its context.
+
+These numbers are from one Mac (Apple silicon, macOS arm64, release build, output to `/dev/null`, medians of nine runs). Retained is the throughput with `--highlight always` divided by the throughput with `--highlight never --color always` on the same input. The searches select few lines: the generated records have one hit in 10,000 records, and the 990 MB configuration is the input of the 0.1 speed gates:
+
+| Syntax | Input | With highlighting | Retained |
+|---|---|---:|---:|
+| `ios` | 990 MB configuration, `^router bgp 65042$` | 4.3 GB/s | 57% |
+| Other IOS-like, VRP-like | 192 MB of repeated records | 4.4 to 5.0 GB/s | 56% to 65% |
+| `junos`, `routeros`, `fortios`, `sros` | 192 MB of repeated records | 2.6 to 3.3 GB/s | 32% to 43% |
+| `markdown` | 192 MB of repeated records | 3.2 GB/s | 39% |
+| `text` | 192 MB of log lines | 7.9 GB/s | 99% |
+| `json`, `jsonl` | 250 MB, `needle` | 0.56 GB/s, 2.8 GB/s | 82%, 98% |
+| `yaml`, `toml`, `xml` | 250 MB, `needle` | 0.13 to 0.17 GB/s | 78% to 86% |
+
+When all lines are printed, each syntax highlights at least 140 MB/s of output.
 
 ## Licence
 

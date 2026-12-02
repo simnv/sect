@@ -7,7 +7,7 @@ Set Padding 48
 Set Theme "Catppuccin Mocha"
 Set TypingSpeed 35ms
 Hide
-Type "export PS1='$ ' PATH=$PWD/target/release:$PATH TIMEFORMAT='%Rs' && cd docs/demo/data && clear"
+Type "unset NO_COLOR SECT_THEME COLORFGBG && export PS1='$ ' PATH=$PWD/target/release:$PATH TIMEFORMAT='%Rs' COLORTERM=truecolor && cd docs/demo/data && clear"
 Enter
 Sleep 500ms
 Show
@@ -66,6 +66,18 @@ Type "sect -t 192.0.2.2 router.cfg"
 Sleep 400ms
 Enter
 Sleep 3.5s
+Hide
+Type "clear"
+Enter
+Sleep 300ms
+Show
+Type "# An error in a log, with its indented details:"
+Enter
+Sleep 300ms
+Type "sect ERROR app.log"
+Sleep 400ms
+Enter
+Sleep 3s
 Hide
 Type "clear"
 Enter

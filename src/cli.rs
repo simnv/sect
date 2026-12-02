@@ -168,7 +168,7 @@ Options:
       --line-buffered    Flush the output after each line
   -f, --format FMT       Input format: auto (default), text, json, jsonl, yaml,
                          toml or xml
-  -o, --output FMT       Convert selected structured members to json, yaml or toml
+  -o, --output FMT       Convert the structured selection to json, yaml or toml
       --pretty           With -o json: indent a single document by two spaces
                          (default on a terminal). Streams stay compact
       --compact          With -o json: compact output (default when piped or
@@ -192,10 +192,12 @@ Options:
       --color WHEN       When to use color: auto (default), always or never
                          (auto respects NO_COLOR and TERM=dumb)
       --highlight WHEN   Syntax colors: auto (default) on a terminal with color,
-                         always to force color even with NO_COLOR or a pipe,
-                         or never for the styles without syntax colors.
-                         --color never wins. -c and -l have no syntax colors
-      --syntax NAME      Set the syntax for colors only
+                         always to force color even with NO_COLOR or a pipe
+                         (for less -R), or never to color only hits and file
+                         headers. --color never wins. -c and -l have no
+                         syntax colors
+      --syntax NAME      Syntax for colors only (default: detected from the
+                         format, the extension or the content)
       --list-syntaxes    Print syntax names, families and aliases
       --theme NAME       Theme of syntax colors (also SECT_THEME). A family
                          name (sect, solarized, gruvbox) selects its light
