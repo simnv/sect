@@ -1,0 +1,26 @@
+[
+  {
+    "name": "web-1",
+    "state": "running",
+    "ip": "10.0.1.11",
+    "tags": { "team": "shop", "env": "prod" }
+  },
+  {
+    "name": "web-2",
+    "state": "stopped",
+    "ip": "10.0.1.12",
+    "tags": { "team": "shop", "env": "prod" }
+  },
+  {
+    "name": "db-1",
+    "state": "running",
+    "ip": "10.0.2.21",
+    "tags": { "team": "data", "env": "prod" }
+  },
+  {
+    "name": "batch-7",
+    "state": "stopped",
+    "ip": "10.0.3.7",
+    "tags": { "team": "data", "env": "dev" }
+  }
+]

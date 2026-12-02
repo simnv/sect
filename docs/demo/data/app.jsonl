@@ -1,0 +1,5 @@
+{"ts":"2026-12-02T07:00:01Z","level":"info","msg":"request","path":"/cart","ms":12}
+{"ts":"2026-12-02T07:00:02Z","level":"error","msg":"payment failed","order":{"id":"A-1042","total":59.9}}
+{"ts":"2026-12-02T07:00:02Z","level":"info","msg":"request","path":"/checkout","ms":48}
+{"ts":"2026-12-02T07:00:03Z","level":"warn","msg":"slow query","ms":930}
+{"ts":"2026-12-02T07:00:05Z","level":"error","msg":"timeout","upstream":"inventory"}

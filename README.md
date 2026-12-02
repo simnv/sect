@@ -2,6 +2,26 @@
 
 `sect` (also installed as `section`) is a command-line filter modeled on the Cisco IOS `| section` output modifier for Linux, macOS, and Windows. It reads files or standard input and matches lines or structured keys and values against a regular expression. For plain text, `sect` prints the matching line and the deeper-indented lines below it. Use `-p` to include the parent section. For JSON, JSON Lines, YAML, TOML, and XML, `sect` prints the matched member and its entire subtree as the original source bytes, or converts the pruned selection to JSON, YAML, or TOML with `-o`.
 
+## Demo
+
+Network configuration: the interfaces that are shut down, and the complete BGP block of one neighbor.
+
+![sect on a Cisco configuration](docs/demo/network.gif)
+
+Kubernetes: the container that runs nginx, then only the replicas and images as JSON, with their paths.
+
+![sect on a Kubernetes manifest](docs/demo/kubernetes.gif)
+
+JSON and JSON Lines: each stopped server as it is in the file and as YAML, then the complete log records with level `error`.
+
+![sect on JSON and JSON Lines](docs/demo/json.gif)
+
+Speed: a 944 MB configuration and a 238 MB JSON file. The `jq` command selects the same records.
+
+![sect against rg and jq](docs/demo/speed.gif)
+
+The demo files are in `docs/demo/data`. To render the GIFs again with [vhs](https://github.com/charmbracelet/vhs), run `sh docs/demo/render.sh`.
+
 ## Install
 
 Every package installs two identical binaries: `sect` and `section`.
