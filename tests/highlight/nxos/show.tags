@@ -1,0 +1,17 @@
+[prompt]ExampleNX#[/] [keyword]show[/] running-config
+[comment]!Command: show running-config[/]
+[comment]!Time: Wed Dec 2 12:00:00 2026[/]
+
+[keyword]version[/] 10.4(3)
+[keyword]hostname[/] ExampleNX
+[keyword]feature[/] lacp
+
+[section]interface[/] [interface]port-channel10[/]
+ [keyword]description[/] [string]Example bundle[/]
+
+[section]interface[/] [interface]Eth1/1[/]
+ [keyword]channel-group[/] [number]10[/] mode [state-up]active[/]
+
+[section]interface[/] [interface]mgmt0[/]
+ [state-down]shutdown[/]
+[prompt]ExampleNX#[/]

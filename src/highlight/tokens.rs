@@ -114,7 +114,12 @@ pub(super) fn status(word: &[u8]) -> Option<Class> {
 
 /// Get the length of a string that starts with a quote and ends on the same line.
 pub(super) fn quoted(bytes: &[u8], quote: u8) -> Option<usize> {
-    let mut at = 1;
+    quote_end(bytes.get(1..)?, quote).map(|end| end + 1)
+}
+
+/// Get the offset after the closing quote. Start after the opening quote.
+pub(super) fn quote_end(bytes: &[u8], quote: u8) -> Option<usize> {
+    let mut at = 0;
     while let Some(tail) = bytes.get(at..) {
         let next = memchr::memchr2(quote, b'\\', tail)?;
         at += next;

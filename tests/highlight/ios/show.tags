@@ -1,0 +1,14 @@
+[prompt]ExampleRouter#[/][keyword]show[/] running-config
+[keyword]Building[/] configuration...
+
+[keyword]Current[/] configuration : [number]1234[/] bytes
+[comment]![/]
+[keyword]hostname[/] ExampleRouter
+[section]interface[/] [interface]Loopback0[/]
+ [keyword]ip[/] address [address]203.0.113.1[/] [address]255.255.255.255[/]
+[comment]![/]
+[section]interface[/] [interface]Tunnel1[/]
+ [keyword]tunnel[/] source [interface]Gi0/1[/]
+ [state-down]shutdown[/]
+[keyword]end[/]
+[prompt]ExampleRouter#[/]

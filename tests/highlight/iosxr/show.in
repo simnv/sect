@@ -1,0 +1,16 @@
+RP/0/RP0/CPU0:ExampleXR#show running-config
+!! IOS XR Configuration 7.11.2
+hostname ExampleXR
+!
+interface Hu0/0/0/1
+ description Example core
+ no shutdown
+!
+router bgp 64496
+ neighbor 203.0.113.2
+  remote-as 64497
+ !
+!
+end
+RP/0/RP0/CPU0:ExampleXR(config)#commit
+RP/0/RP0/CPU0:ExampleXR#

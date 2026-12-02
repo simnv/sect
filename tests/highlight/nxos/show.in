@@ -1,0 +1,17 @@
+ExampleNX# show running-config
+!Command: show running-config
+!Time: Wed Dec 2 12:00:00 2026
+
+version 10.4(3)
+hostname ExampleNX
+feature lacp
+
+interface port-channel10
+ description Example bundle
+
+interface Eth1/1
+ channel-group 10 mode active
+
+interface mgmt0
+ shutdown
+ExampleNX#

@@ -1,0 +1,23 @@
+!
+hostname ExampleRouter
+!
+interface GigabitEthernet0/0/1
+ description Example uplink to 192.0.2.1
+ ip address 192.0.2.2 255.255.255.0
+ mac-address 0200.0000.0001
+ no shutdown
+!
+access-list 42 permit 198.51.100.0 0.0.0.255
+access-list 42 remark Example's filters
+banner motd ^C
+! Example notice, not a comment.
+interface Gi0/2 is prose here
+^C
+crypto pki certificate chain EXAMPLE
+ certificate self-signed 01
+  02010203 04050607
+  quit
+!
+line vty 0 4
+ password 7 01112233
+end

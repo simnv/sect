@@ -1,0 +1,15 @@
+[comment]! device: ExampleEOS (example, EOS-4.32.0F)[/]
+[comment]![/]
+[keyword]hostname[/] ExampleEOS
+[comment]![/]
+[section]management[/] api http-commands
+ [negation]no[/] [state-up]shutdown[/]
+[comment]![/]
+[section]interface[/] [interface]Management1[/]
+ [keyword]ip[/] address [address]192.0.2.8/24[/]
+[comment]![/]
+[section]interface[/] [interface]Ethernet1[/]
+ [keyword]description[/] [string]Example downlink[/]
+ [keyword]switchport[/] trunk allowed vlan [number]10,20-30[/]
+[comment]![/]
+[keyword]end[/]

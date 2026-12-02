@@ -1,0 +1,17 @@
+[prompt]ExampleXE#[/][keyword]show[/] run
+[keyword]Building[/] configuration...
+
+[keyword]Current[/] configuration : [number]1200[/] bytes
+[comment]![/]
+[keyword]version[/] [number]17.12[/]
+[keyword]hostname[/] ExampleXE
+[comment]![/]
+[section]interface[/] [interface]Te1/1/1[/]
+ [keyword]logging[/] event link-status
+[comment]![/]
+[section]interface[/] [interface]Port-channel10[/]
+ [keyword]switchport[/] trunk allowed vlan [number]10,20-30,40[/]
+[comment]![/]
+[keyword]banner[/] login [string]%Example use only.%[/]
+[keyword]end[/]
+[prompt]ExampleXE#[/]
