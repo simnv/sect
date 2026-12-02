@@ -121,6 +121,7 @@ pub enum Action {
     Help,
     Version,
     EncodingList,
+    ThirdPartyNotices,
 }
 
 pub const USAGE: &str = "\
@@ -153,8 +154,8 @@ Options:
   -f, --format FMT       Input format: auto (default), text, json, jsonl, yaml,
                          toml or xml
   -o, --output FMT       Convert selected structured members to json, yaml or toml
-      --pretty           With -o json: indent output by two spaces (default on
-                         a terminal)
+      --pretty           With -o json: indent a single document by two spaces
+                         (default on a terminal). Streams stay compact
       --compact          With -o json: compact output (default when piped or
                          streaming)
   -k, --key              Structured formats: test only keys
@@ -174,6 +175,8 @@ Options:
                          (respects NO_COLOR)
   -h, --help             Print this help
       --version          Print the version
+      --third-party-notices
+                         Print third-party license texts
 
 With no FILE, or FILE '-', read stdin (with -r and no FILE, search '.').
 Exit status: 0 if anything was selected, 1 if nothing matched, 2 on error.";
@@ -277,6 +280,10 @@ where
             Long("version") => {
                 no_value(&mut parser, "--version")?;
                 return Ok(Action::Version);
+            }
+            Long("third-party-notices") => {
+                no_value(&mut parser, "--third-party-notices")?;
+                return Ok(Action::ThirdPartyNotices);
             }
             Short('k') | Long("key") => cfg.keys_only = true,
             Short('V') | Long("value") => cfg.values_only = true,

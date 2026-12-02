@@ -16,6 +16,7 @@ include = [
     "/LICENSE-MIT",
     "/README.md",
     "/CHANGELOG.md",
+    "/THIRD-PARTY-NOTICES",
     "/src/**",
 ]
 

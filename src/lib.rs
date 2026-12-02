@@ -55,6 +55,7 @@ where
         Ok(Action::Help) => print(&format!("{}\n\n{}\n", cli::USAGE, cli::HELP)),
         Ok(Action::Version) => print(&format!("sect {}\n", env!("CARGO_PKG_VERSION"))),
         Ok(Action::EncodingList) => print(encoding::NAMES),
+        Ok(Action::ThirdPartyNotices) => print(include_str!("../THIRD-PARTY-NOTICES")),
         Err(msg) => {
             report(&[msg.as_bytes(), b"\nTry 'sect --help' for more information."]);
             2

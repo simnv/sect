@@ -66,6 +66,54 @@ fn stderr(out: &Output) -> String {
 }
 
 #[test]
+fn both_binaries_include_third_party_notices_for_installer_users() {
+    for bin in [env!("CARGO_BIN_EXE_sect"), env!("CARGO_BIN_EXE_section")] {
+        let out = sect_in(bin, &["--third-party-notices"], b"");
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        assert!(out.stderr.is_empty());
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("encoding_rs 0.8.44 / LICENSE-WHATWG"));
+        assert!(text.contains("Redistribution and use in source and binary forms"));
+        assert_eq!(text, fs::read_to_string("THIRD-PARTY-NOTICES").unwrap());
+    }
+}
+
+#[test]
+fn documented_format_detection_and_strict_validation() {
+    let d = Dir::new("readme-detection");
+    let sample = d.file("sample.cfg", b"---\na: yes\n");
+    check(
+        &sect(&["-o", "json", "a", &sample], b""),
+        b"{\"a\":\"yes\"}\n",
+        0,
+    );
+
+    let bad = d.file("bad.json", b"{\"x\":@}\n");
+    let out = sect(&["zzz", &bad], b"");
+    check(&out, b"", 1);
+    assert!(out.stderr.is_empty());
+    let out = sect(&["--strict", "zzz", &bad], b"");
+    check(&out, b"", 2);
+    assert!(stderr(&out).contains("bad.json:1:6: invalid JSON"));
+}
+
+#[test]
+fn documented_encoding_error_keeps_valid_utf16_prefix() {
+    let mut input = utf16("hit\n", true);
+    input.push(1);
+    let out = sect(&["-f", "text", "--encoding", "utf-16le", "hit"], &input);
+    check(&out, b"hit\n", 2);
+    assert!(stderr(&out).contains("incomplete UTF-16 code unit at end of input"));
+}
+
+#[test]
+fn json_lines_keeps_crlf_when_pruning_a_record() {
+    let input = b"{\"a\":1,\"b\":2}\r\n{\"c\":3}\r\n";
+    let out = sect(&["-f", "jsonl", "-v", "a"], input);
+    check(&out, b"{\"b\":2}\r\n{\"c\":3}\r\n", 0);
+}
+
+#[test]
 fn one_file_has_no_header() {
     let d = Dir::new("one");
     let a = d.file("a.txt", b"x\n y\nz\n");

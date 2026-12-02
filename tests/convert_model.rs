@@ -283,6 +283,76 @@ fn encoded_json_and_yaml_escape_only_unrepresentable_characters() {
 }
 
 #[test]
+fn converted_quoted_strings_round_trip_through_legacy_encoding() {
+    for (encoding, input, escaped) in [
+        ("shift_jis", "¥‾−🌰", "\\u00a5\\u203e\\u2212\\U0001f330"),
+        ("latin1", "日🌰", "\\u65e5\\U0001f330"),
+    ] {
+        let json = escaped.replace("\\U0001f330", "\\ud83c\\udf30");
+        for (format, expected) in [
+            ("json", format!("{{\"{json}\":\"{json}\"}}\n")),
+            ("yaml", format!("\"{escaped}\": \"{escaped}\"\n")),
+            ("toml", format!("\"{escaped}\" = \"{escaped}\"\n")),
+        ] {
+            let doc = format!("\"{input}\": \"{input}\"\n");
+            let out = sect(
+                &[
+                    "-f",
+                    "yaml",
+                    "-o",
+                    format,
+                    "--output-encoding",
+                    encoding,
+                    ".",
+                ],
+                doc.as_bytes(),
+            );
+            assert!(
+                out.status.success(),
+                "{encoding} {format}: {:?}",
+                out.stderr
+            );
+            assert_eq!(out.stdout, expected.as_bytes(), "{encoding} {format}");
+        }
+    }
+    // TOML keys containing a quote or backslash may otherwise be serialized
+    // as literal strings, where inserting a Unicode escape changes the key.
+    let input = br#"{"yen\"\u00a5":{"slash\\\u203e":"\u00a5"}}"#;
+    let out = sect(
+        &[
+            "-f",
+            "json",
+            "-o",
+            "toml",
+            "--output-encoding=shift_jis",
+            ".",
+        ],
+        input,
+    );
+    assert!(out.status.success());
+    assert_eq!(
+        out.stdout,
+        b"[\"yen\\\"\\u00a5\"]\n\"slash\\\\\\u203e\" = \"\\u00a5\"\n"
+    );
+
+    // Inversion without matches copies complete JSON tokens directly.
+    let out = sect(
+        &[
+            "-f",
+            "json",
+            "-o",
+            "json",
+            "--output-encoding=shift_jis",
+            "-vF",
+            "absent",
+        ],
+        r#"{"¥":"‾"}"#.as_bytes(),
+    );
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"{\"\\u00a5\":\"\\u203e\"}\n");
+}
+
+#[test]
 fn converted_files_have_format_specific_stream_framing() {
     let dir = std::env::temp_dir().join(format!("sect-convert-files-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

@@ -1,0 +1,5 @@
+# These files are read as fixed-byte fixtures, including on Windows.
+/tests/cases/** text eol=lf
+/tests/data/** text eol=lf
+/src/encoding/labels.txt text eol=lf
+/THIRD-PARTY-NOTICES text eol=lf
