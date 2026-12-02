@@ -297,7 +297,7 @@ fn execute(cfg: &Config) -> u8 {
                 cfg,
                 &inputs,
                 implicit_cwd,
-                Sink::new(output, sink_options).encoded_styles(encoding::Writer::style),
+                Sink::new(output, sink_options).with_style_writer(encoding::Writer::style),
                 text,
                 structured,
                 |sink, info| {

@@ -20,14 +20,14 @@ When the output goes to a terminal, `sect` colors the printed text by its syntax
 
 ## 3. Byte rules
 
-- Highlighting adds escape sequences only. If you remove all escape sequences from highlighted output, the result is byte for byte the output of `--color never`. This is a property test for each syntax.
+- Highlighting adds escape sequences only. Remove only the style sequences that the program added. The remaining bytes are the same as the output of `--color never`. This is a property test for each syntax.
 - Each line ends with a reset before its line ending (LF or CRLF). The next line opens its styles again. So `head`, `less -R` and a cut line never leak a style.
 - Control characters in the content stay byte-exact (spec 9.1 of the product spec). A highlighter never reads an escape in the input as its own.
 
 ## 4. Hits
 
 - The theme has a hit style that no syntax class uses (for example bold with a strong background). On the bytes of a hit, the hit style replaces the syntax style.
-- With a named output encoding or `same`, a hit on part of a character colors the full character. The byte match and the selection do not change.
+- A hit on part of a character colors the full character. The byte match and the selection do not change.
 - File headers and line numbers (`-n`) have their own theme styles.
 
 ## 5. Syntaxes

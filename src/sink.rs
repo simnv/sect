@@ -73,7 +73,6 @@ pub struct Sink<W: Write> {
 struct Output<W: Write> {
     w: W,
     escape: WriteStyle<W>,
-    align_styles: bool,
     /// Flush after each write of output lines.
     line_buffered: bool,
     headers: bool,
@@ -119,7 +118,6 @@ impl<W: Write> Sink<W> {
             out: Output {
                 w,
                 escape: color::plain_style,
-                align_styles: false,
                 line_buffered: opts.line_buffered,
                 headers: opts.headers && count.is_none() && !opts.files_with_matches,
                 count_labels: opts.count_labels,
@@ -652,9 +650,8 @@ impl<W: Write> Sink<W> {
         self.out.styled_writer()
     }
 
-    pub(crate) fn encoded_styles(mut self, escape: WriteStyle<W>) -> Self {
+    pub(crate) fn with_style_writer(mut self, escape: WriteStyle<W>) -> Self {
         self.out.escape = escape;
-        self.out.align_styles = true;
         self
     }
 
@@ -765,7 +762,6 @@ impl<W: Write> Output<W> {
     ) -> io::Result<()> {
         self.begin()?;
         let theme = self.theme;
-        let align = self.align_styles;
         let mut writer = self.styled_writer();
         if let Some((n, matched)) = number {
             let mut buf = [0u8; 21];
@@ -773,7 +769,7 @@ impl<W: Write> Output<W> {
             buf[20] = if matched { b':' } else { b'-' };
             highlight::write_style(&mut writer, theme.line_number(), &[&buf[20 - digits..]])?;
         }
-        highlight::write_line(&mut writer, line, spans, hits, theme, align)?;
+        highlight::write_line(&mut writer, line, spans, hits, theme, true)?;
         self.ends_lf = line.last() == Some(&b'\n');
         self.n += 1;
         if self.line_buffered {
@@ -822,8 +818,7 @@ impl<W: Write> Output<W> {
         }
         match highlight {
             Some(m) => {
-                let align = self.align_styles;
-                color::write_styled_line(&mut self.styled_writer(), line, m, skip_blank, align)?;
+                color::write_styled_line(&mut self.styled_writer(), line, m, skip_blank, true)?;
             }
             None => self.w.write_all(line)?,
         }

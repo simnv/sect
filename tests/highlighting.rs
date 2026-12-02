@@ -292,6 +292,7 @@ fn cli_pipe_policy() {
 fn byte_hits_keep_complete_characters_with_output_encoding() {
     let input = "INFO é €\r\n".as_bytes();
     for (encoding, expected) in [
+        ("", &b"\xc3\xa9"[..]),
         ("utf-8", &b"\xc3\xa9"[..]),
         ("windows-1252", &b"\xe9"[..]),
         ("same", &b"\xc3\xa9"[..]),
@@ -300,7 +301,10 @@ fn byte_hits_keep_complete_characters_with_output_encoding() {
             &["--highlight", "always"][..],
             &["--highlight", "never", "--color", "always"][..],
         ] {
-            let args = ["-f", "text", "--output-encoding", encoding, r"(?-u:\xA9)"];
+            let mut args = vec!["-f", "text", r"(?-u:\xA9)"];
+            if !encoding.is_empty() {
+                args.extend(["--output-encoding", encoding]);
+            }
             let plain = ok(&[&["--color", "never"], &args[..]].concat(), input);
             let colored = ok(&[flags, &args].concat(), input);
             assert_ne!(colored, plain, "{encoding} {flags:?}");

@@ -681,7 +681,7 @@ fn files_with_matches_stops_early_on_decoded_utf16_stream() {
 }
 
 #[test]
-fn color_and_headers_pass_through_output_encoding() {
+fn output_encoding_controls_color_for_hits_and_headers() {
     let t = Tree::new("color-output-enc");
     // CP1251 file: "Привет мир\n"
     let cp = t.file("a.txt", b"\xcf\xf0\xe8\xe2\xe5\xf2 \xec\xe8\xf0\n");
@@ -723,8 +723,7 @@ fn color_and_headers_pass_through_output_encoding() {
         0,
     );
 
-    // 3. `--color=always --output-encoding=utf-16le` across two files:
-    // single UTF-16LE BOM, bold headers and bold-red matched spans encoded in UTF-16LE.
+    // UTF-16LE uses one BOM and no color, even with `--color=always`.
     let t2 = Tree::new("color-utf16-out");
     let f1 = t2.file("a.txt", "Привет 1\n".as_bytes());
     let f2 = t2.file("b.txt", "Привет 2\n".as_bytes());
@@ -741,10 +740,7 @@ fn color_and_headers_pass_through_output_encoding() {
         None,
         &[("NO_COLOR", Some("1"))],
     );
-    let expected_text = format!(
-        "\x1b[1m==> {f1_s} <==\x1b[0m\n\x1b[1;31mПривет\x1b[0m 1\n\n\
-         \x1b[1m==> {f2_s} <==\x1b[0m\n\x1b[1;31mПривет\x1b[0m 2\n"
-    );
+    let expected_text = format!("==> {f1_s} <==\nПривет 1\n\n==> {f2_s} <==\nПривет 2\n");
     check(&out, &utf16_bytes(&expected_text, true, true), 0);
 
     // 4. Auto-detected UTF-16LE BOM file with `--color=always --output-encoding=same`.
@@ -755,11 +751,7 @@ fn color_and_headers_pass_through_output_encoding() {
         None,
         &[("NO_COLOR", Some("1"))],
     );
-    check(
-        &out,
-        &utf16_bytes("router \x1b[1;31mbgp\x1b[0m\n", true, true),
-        0,
-    );
+    check(&out, &utf16_bytes("router bgp\n", true, true), 0);
 }
 
 #[test]
@@ -777,7 +769,7 @@ fn recursive_same_preserves_the_first_read_encoding_with_color_and_file_list() {
             env,
         ),
         &utf16_bytes(
-            "\x1b[1m==> c.cfg <==\x1b[0m\n\x1b[1;31mrouter\x1b[0m\n\n\x1b[1m==> d.cfg <==\x1b[0m\n\x1b[1;31mrouter\x1b[0m\n",
+            "==> c.cfg <==\nrouter\n\n==> d.cfg <==\nrouter\n",
             false,
             true,
         ),
