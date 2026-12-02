@@ -11,7 +11,7 @@
 
 mod inline;
 
-use super::{Family, Highlighter, Marker, Span, Syntax, Variant};
+use super::{Family, Highlighter, MAX_NESTING, Marker, Span, Syntax, Variant};
 use crate::{highlight::Class, lines::content};
 
 pub(super) const FAMILY: Family = Family {
@@ -78,6 +78,7 @@ pub(super) struct Markdown {
     table: bool,
     /// The content columns of the open list items, in increasing order.
     lists: Vec<usize>,
+    list_overflow: bool,
     quotes: usize,
     /// True when `line` calls the scanner. False when `skip` calls it.
     emit: bool,
@@ -274,6 +275,7 @@ impl Markdown {
             pipes: false,
             table: false,
             lists: Vec::new(),
+            list_overflow: false,
             quotes: 0,
             emit: false,
             paint: Vec::new(),
@@ -332,11 +334,18 @@ impl Markdown {
         let lazy_quote = self.paragraph && quotes < self.quotes;
         if quotes != self.quotes && !lazy_quote {
             self.lists.clear();
+            self.list_overflow = false;
             self.quotes = quotes;
         }
         let (p, c) = spaces(text, at, col);
         // The content column of the container: a list item or a quote.
         let top = self.lists.last().copied().unwrap_or(col);
+        if self.list_overflow {
+            if c > top {
+                return;
+            }
+            self.list_overflow = false;
+        }
 
         if self.paragraph && c >= top && c - top <= 3 {
             if let Some(end) = setext(text, p) {
@@ -488,6 +497,10 @@ impl Markdown {
             if first && (item.empty || !item.bullet && !item.ordered_from_one) {
                 break;
             }
+            if self.lists.len() == MAX_NESTING {
+                self.list_overflow = true;
+                return;
+            }
             in_item = true;
             self.paint(p, item.end, Class::ListMarker);
             let marker_col = c + (item.end - p);
@@ -598,4 +611,27 @@ fn task_box(text: &[u8], at: usize) -> Option<usize> {
         && tail[2] == b']'
         && matches!(tail[3], b' ' | b'\t'))
     .then_some(at + 3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_nesting_has_bounded_capacity() {
+        let mut md = Markdown::new(0);
+        for depth in 0..1_200 {
+            let mut line = vec![b'\t'; depth];
+            line.extend_from_slice(b"-   item\n");
+            md.skip(&line);
+        }
+        assert!(md.lists.capacity() <= 1_024);
+        let mut deep = vec![b'\t'; 1_200];
+        deep.extend_from_slice(b"-   **item**\n");
+        let mut spans = Vec::new();
+        md.line(&deep, &mut spans);
+        assert!(spans.is_empty());
+        md.line(b"# Heading\n", &mut spans);
+        assert!(spans.contains(&Span::new(0, 1, Class::Keyword)));
+    }
 }

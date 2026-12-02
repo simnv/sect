@@ -8,6 +8,7 @@ use std::{
 use super::{Highlighter, Span};
 
 pub(super) const SAMPLE_LEN: usize = 64 * 1024;
+const MAX_NESTING: usize = 1_024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Syntax(&'static str);

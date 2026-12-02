@@ -177,6 +177,9 @@ Ruling after the security audit (`reports/11-security-*.md`, user decision 2026-
 - Start-up: no measurable added cost.
 - Binary size: at most 600 KB more than 0.1.0 (2.9 MB).
 - Every scanner is linear in time on hostile input (long lines, many quotes, deep nesting, a missing banner delimiter).
+- JSON, JSON Lines, YAML and TOML store at most 1,024 container frames. Above that depth, they omit syntax styles until the excess containers close.
+- A new JSON Lines record or a YAML document marker outside a quoted scalar can also end this fallback.
+- Markdown stores at most 1,024 open list items. It omits deep list styles until a line returns to a known indentation or leaves the quote container.
 
 ## 12. Tests
 

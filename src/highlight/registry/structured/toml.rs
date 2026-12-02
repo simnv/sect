@@ -1,4 +1,4 @@
-use super::{Class, Lexer, Span, quote_end, space, span};
+use super::{Class, Lexer, Nesting, Span, quote_end, space, span};
 
 #[derive(Clone, Copy)]
 enum Frame {
@@ -9,7 +9,7 @@ enum Frame {
 
 #[derive(Default)]
 pub(super) struct Toml {
-    frames: Vec<Frame>,
+    frames: Nesting<Frame>,
     quote: Option<u8>,
 }
 
@@ -22,11 +22,14 @@ impl Lexer for Toml {
         let mut value = self.quote.is_some();
         let mut header = false;
         while at < line.len() {
+            let deep = self.frames.overflow();
             if let Some(q) = self.quote {
                 let end = multiline_end(line, at, q);
                 self.quote = end.is_none().then_some(q);
                 let stop = end.unwrap_or(line.len());
-                span::<EMIT>(spans, at, stop, String);
+                if !deep {
+                    span::<EMIT>(spans, at, stop, String);
+                }
                 at = stop;
                 continue;
             }
@@ -34,7 +37,7 @@ impl Lexer for Toml {
             let Some(&b) = line.get(at) else { break };
             let start = at;
             at += 1;
-            let key = match self.frames.last() {
+            let key = !deep && match self.frames.last() {
                 Some(frame) => matches!(frame, Frame::TableKey),
                 None => !value,
             };
@@ -119,7 +122,9 @@ impl Lexer for Toml {
                     }
                 }
             };
-            span::<EMIT>(spans, start, at, class);
+            if !deep && !self.frames.overflow() {
+                span::<EMIT>(spans, start, at, class);
+            }
         }
     }
 }
@@ -178,4 +183,27 @@ fn multiline_end(line: &[u8], mut at: usize, quote: u8) -> Option<usize> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collection_nesting_has_bounded_capacity() {
+        let mut toml = Toml::default();
+        toml.skip(b"values = [\n");
+        for _ in 1..4_096 {
+            toml.skip(b"[\n");
+        }
+        assert!(toml.frames.capacity() <= 1_024);
+        let mut spans = Vec::new();
+        toml.scan::<true>(b"{deep = 0}", &mut spans);
+        assert!(spans.is_empty());
+        for _ in 0..4_096 {
+            toml.skip(b"]\n");
+        }
+        toml.scan::<true>(b"key = 0", &mut spans);
+        assert!(spans.contains(&Span::new(0, 3, Class::Key)));
+    }
 }

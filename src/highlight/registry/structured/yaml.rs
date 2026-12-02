@@ -1,6 +1,6 @@
 use memchr::memchr;
 
-use super::{Class, Lexer, Span, quote_end, space, span};
+use super::{Class, Lexer, Nesting, Span, quote_end, space, span};
 
 struct Block {
     minimum: usize,
@@ -16,7 +16,7 @@ struct Flow {
 
 #[derive(Default)]
 pub(super) struct Yaml {
-    flow: Vec<Flow>,
+    flow: Nesting<Flow>,
     quote: Option<(u8, Class)>,
     block: Option<Block>,
     // The column of a key or dash with no value on its line.
@@ -38,6 +38,9 @@ impl Lexer for Yaml {
         };
         let indent = bom + line[bom..].iter().take_while(|&&b| b == b' ').count();
         let document = indent == bom && document_marker(&line[bom..]).is_some();
+        if document && self.quote.is_none() && self.flow.overflow() {
+            self.flow.clear();
+        }
         if let Some(block) = &mut self.block {
             if indent == line.len() {
                 if let Some(width) = block.width {
@@ -90,11 +93,14 @@ impl Lexer for Yaml {
         }
 
         while let Some(&b) = line.get(at) {
+            let deep = self.flow.overflow();
             if let Some((q, class)) = self.quote {
                 let end = yaml_quote_end(line, at, q);
                 self.quote = end.is_none().then_some((q, class));
                 let stop = end.unwrap_or(line.len());
-                span::<EMIT>(spans, at, stop, class);
+                if !deep {
+                    span::<EMIT>(spans, at, stop, class);
+                }
                 adjacent = end.is_some();
                 at = stop;
                 continue;
@@ -107,7 +113,9 @@ impl Lexer for Yaml {
                 // Quotes and property markers in its body are ordinary text.
                 let stop = plain_end(line, at, flow);
                 if stop > at {
-                    span::<EMIT>(spans, at, trimmed_end(line, at, stop), class);
+                    if !deep {
+                        span::<EMIT>(spans, at, trimmed_end(line, at, stop), class);
+                    }
                     at = space(line, stop);
                     if at == line.len() {
                         self.plain = Some(class);
@@ -151,9 +159,10 @@ impl Lexer for Yaml {
                     Punctuation
                 }
                 b',' if flow => {
-                    let frame = self.flow.last_mut().expect("flow collection");
-                    frame.value = false;
-                    frame.explicit_key = false;
+                    if let Some(frame) = self.flow.last_mut() {
+                        frame.value = false;
+                        frame.explicit_key = false;
+                    }
                     adjacent = false;
                     string_tag = false;
                     Punctuation
@@ -162,7 +171,7 @@ impl Lexer for Yaml {
                     if let Some(frame) = self.flow.last_mut() {
                         frame.value = true;
                         frame.explicit_key = false;
-                    } else {
+                    } else if !flow {
                         base = last_key.take().or(Some(start - bom));
                         self.explicit = None;
                         self.pending = base;
@@ -174,7 +183,7 @@ impl Lexer for Yaml {
                 b'-' | b'?' if separator(line, at, false) && (b == b'?' || !flow) => {
                     if let Some(frame) = self.flow.last_mut() {
                         frame.explicit_key = true;
-                    } else {
+                    } else if !flow {
                         base = Some(start - bom);
                         self.pending = base;
                         if b == b'?' {
@@ -252,7 +261,9 @@ impl Lexer for Yaml {
                     class
                 }
             };
-            span::<EMIT>(spans, start, at, class);
+            if !deep && !self.flow.overflow() {
+                span::<EMIT>(spans, start, at, class);
+            }
             if class != Tag {
                 property_start = None;
                 string_tag = false;
@@ -389,4 +400,26 @@ fn decimal(mut s: &[u8]) -> bool {
 
 fn digits(s: &[u8]) -> usize {
     s.iter().take_while(|b| b.is_ascii_digit()).count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flow_nesting_has_bounded_capacity() {
+        let mut yaml = Yaml::default();
+        for _ in 0..4_096 {
+            yaml.skip(b"[\n");
+        }
+        assert!(yaml.flow.capacity() <= 1_024);
+        let mut spans = Vec::new();
+        yaml.scan::<true>(b"{deep: 0}", &mut spans);
+        assert!(spans.is_empty());
+        for _ in 0..4_096 {
+            yaml.skip(b"]\n");
+        }
+        yaml.scan::<true>(b"key: 0", &mut spans);
+        assert!(spans.contains(&Span::new(0, 3, Class::Key)));
+    }
 }
