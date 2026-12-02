@@ -224,10 +224,10 @@ fn input_escapes_have_no_style_in_any_syntax() {
         (b" ", true),
         (b"\xc2\x9b31m", false),
         (b" ", true),
-        (b"\x9dtitle\x9c", false),
+        (b"\xc2\x9dtitle\xc2\x9c", false),
         (b" ", true),
-        (b"\x84", false),
-        (b" ERROR \xe2\x80\x9b", true),
+        (b"\xc2\x84", false),
+        (b" ERROR \xe2\x80\x9b \x84", true),
     ];
     let mut line = Vec::new();
     let mut expected = Vec::new();
@@ -274,7 +274,7 @@ fn input_escapes_have_no_style_in_any_syntax() {
 
 #[test]
 fn input_control_string_across_output_lines_has_no_style() {
-    let input = b"ERROR \x1b]title\r\nINFO 42\x07 ERROR\n";
+    let input = b"ERROR \x1b]title\r\nINFO \x9c 42\x07 ERROR\n";
     let out = ok(
         &[
             "-f",
@@ -290,9 +290,93 @@ fn input_control_string_across_output_lines_has_no_style() {
         ],
         input,
     );
-    let control = b"\x1b]title\r\nINFO 42\x07";
+    let control = b"\x1b]title\r\nINFO \x9c 42\x07";
     assert!(out.windows(control.len()).any(|bytes| bytes == control));
     assert!(out.ends_with(&[Theme::DARK.style(Class::LogError), b"ERROR\x1b[0m\n"].concat()));
+}
+
+#[test]
+fn legacy_bytes_do_not_hide_styles_on_later_lines_or_files() {
+    for (encoding, word) in [
+        ("Shift_JIS", &b"\x93\x8c\x8b\x9e\x96{\x8e\xd0"[..]),
+        ("Windows-1252", &b"caf\x9e"[..]),
+        ("CP866", &b"\x90\x93\x91\x91\x8a\x88\x89"[..]),
+    ] {
+        let line = [&b"ERROR "[..], word, b" needle\nINFO needle\n"].concat();
+        assert_input_styles(encoding, &line, Some(word));
+    }
+}
+
+#[test]
+fn unterminated_osc_does_not_hide_styles_in_next_file() {
+    assert_input_styles("OSC", b"INFO needle \x1b]title\nERROR needle\n", None);
+}
+
+fn assert_input_styles(case: &str, first_bytes: &[u8], legacy_word: Option<&[u8]>) {
+    let dir = std::env::temp_dir().join(format!("sect-highlighting-{}-{case}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let first = dir.join("first.txt");
+    let second = dir.join("second.txt");
+    fs::write(&first, first_bytes).unwrap();
+    fs::write(&second, b"ERROR needle\n").unwrap();
+    let run = |color| {
+        Command::new(env!("CARGO_BIN_EXE_sect"))
+            .args(["-f", "text", "--syntax", "text", "--highlight", "always"])
+            .args([
+                "--theme",
+                "sect-dark",
+                "--color-depth",
+                "24",
+                "--color",
+                color,
+            ])
+            .args(["-n", "-e", "needle", "--include", ".*"])
+            .args([&first, &second])
+            .output()
+            .unwrap()
+    };
+    let styled = run("always");
+    let plain = run("never");
+    fs::remove_dir_all(dir).unwrap();
+    assert!(styled.status.success(), "{case}: {:?}", styled.stderr);
+    assert_eq!(styled.status, plain.status);
+    assert_eq!(strip_sgr(&styled.stdout), plain.stdout, "{case}");
+    let theme = &Theme::DARK;
+    let header = [
+        theme.file_header(),
+        b"==> ",
+        second.as_os_str().as_encoded_bytes(),
+        b" <==\x1b[0m\n",
+    ]
+    .concat();
+    let line = [
+        theme.line_number(),
+        b"1:\x1b[0m",
+        theme.style(Class::LogError),
+        b"ERROR\x1b[0m ",
+        theme.hit(),
+        b"needle\x1b[0m\n",
+    ]
+    .concat();
+    let hit = [theme.hit(), b"needle\x1b[0m"].concat();
+    let hits = styled
+        .stdout
+        .windows(hit.len())
+        .filter(|w| *w == hit)
+        .count();
+    assert_eq!(hits, if legacy_word.is_some() { 3 } else { 2 }, "{case}");
+    assert!(styled.stdout.ends_with(&[header, line].concat()), "{case}");
+    if let Some(word) = legacy_word {
+        assert!(
+            styled.stdout.windows(word.len()).any(|w| w == word),
+            "{case}"
+        );
+        let later = [theme.style(Class::LogInfo), b"INFO\x1b[0m ", &hit].concat();
+        assert!(
+            styled.stdout.windows(later.len()).any(|w| w == later),
+            "{case}"
+        );
+    }
 }
 
 #[test]
@@ -782,6 +866,45 @@ fn cli_flags_and_format_precedence() {
     assert_ne!(themed, structured);
     assert_eq!(strip_sgr(&themed), strip_sgr(&structured));
     assert!(ok(&["--list-themes"], b"").starts_with(b"sect-dark\tsect\tdark\n"));
+}
+
+#[test]
+fn cli_and_detect_choose_extension_before_content_score() {
+    let dir = std::env::temp_dir().join(format!("sect-detect-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let sample = b"# Example\n!\nhostname Router\ninterface GigabitEthernet0/0\n";
+    let run = |path: &Path, syntax: Option<Syntax>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_sect"));
+        cmd.args([
+            "-f",
+            "text",
+            "--highlight",
+            "always",
+            "--theme",
+            "sect-dark",
+        ]);
+        if let Some(syntax) = syntax {
+            cmd.args(["--syntax", syntax.name()]);
+        }
+        let out = cmd.args(["-v", "^absent$"]).arg(path).output().unwrap();
+        assert!(out.status.success(), "{:?}", out.stderr);
+        out.stdout
+    };
+    for (name, expected) in [("sample.MD", "markdown"), ("sample.txt", "ios")] {
+        let path = dir.join(name);
+        fs::write(&path, sample).unwrap();
+        let detected = highlight::detect(Some(&path), sample);
+        assert_eq!(detected.name(), expected);
+        let auto = run(&path, None);
+        assert_eq!(auto, run(&path, Some(detected)));
+        let other = if detected == Syntax::MARKDOWN {
+            "ios"
+        } else {
+            "markdown"
+        };
+        assert_ne!(auto, run(&path, Syntax::parse(other)));
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

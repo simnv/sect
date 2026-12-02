@@ -96,9 +96,12 @@ impl ColorChoice {
             "auto" => Ok(ColorChoice::Auto),
             "always" => Ok(ColorChoice::Always),
             "never" => Ok(ColorChoice::Never),
-            _ => Err(format!(
-                "invalid color mode '{value}': use auto, always or never"
-            )),
+            _ => {
+                let value = crate::escape_diagnostic_value(value);
+                Err(format!(
+                    "invalid color mode '{value}': use auto, always or never"
+                ))
+            }
         }
     }
 }

@@ -1,9 +1,9 @@
 //! Theme selection: the color depth and the light or dark variant
 //! (spec 9.2 and 9.3).
 //!
-//! `sect` never queries the terminal (spec 9.3): it does not write a query,
-//! read from the terminal, or change the terminal mode. Only the environment
-//! and the flags select the theme.
+//! `sect` does not send terminal queries or read terminal input (spec 9.3).
+//! The flags and environment select the theme. The Windows output adapter
+//! limits the color depth on a console without virtual terminal support.
 //!
 //! The functions with an `env` argument do not read the process
 //! environment, so that the tests can give each case its own values.
@@ -120,7 +120,7 @@ pub(crate) fn select(flag: Option<&str>, depth_flag: Option<u16>, env: Env) -> S
 /// Write a warning to stderr if `SECT_THEME` is not a theme name.
 pub(crate) fn theme_for_run(flag: Option<&str>, depth_flag: Option<u16>) -> &'static Theme {
     let env = |key: &str| std::env::var_os(key);
-    let depth_flag = depth_flag.or_else(|| legacy_console().then_some(16));
+    let depth_flag = console_depth(depth_flag, legacy_console());
     let selection = select(flag, depth_flag, &env);
     if let Some(warning) = selection.warning {
         crate::report(&[warning.as_bytes()]);
@@ -128,9 +128,13 @@ pub(crate) fn theme_for_run(flag: Option<&str>, depth_flag: Option<u16>) -> &'st
     selection.theme
 }
 
+fn console_depth(flag: Option<u16>, legacy: bool) -> Option<u16> {
+    if legacy { Some(16) } else { flag }
+}
+
 /// True on a Windows console without virtual terminal support. There,
 /// `anstream` shows only the 16 ANSI colors.
-pub(crate) fn legacy_console() -> bool {
+fn legacy_console() -> bool {
     cfg!(windows)
         && anstream::AutoStream::always(std::io::stdout()).current_choice()
             == anstream::ColorChoice::Always
@@ -167,6 +171,15 @@ mod tests {
         assert_eq!(d(Some(16), &[("COLORTERM", "truecolor")]), Depth::Ansi16);
         assert_eq!(d(Some(256), &[]), Depth::Ansi256);
         assert_eq!(d(Some(24), &[]), Depth::True);
+    }
+
+    #[test]
+    fn legacy_console_caps_the_depth_even_with_a_flag() {
+        let env = env_of(&[("COLORTERM", "truecolor")]);
+        for flag in [None, Some(16), Some(256), Some(24)] {
+            assert_eq!(depth(console_depth(flag, true), &env), Depth::Ansi16);
+            assert_eq!(depth(console_depth(flag, false), &env), depth(flag, &env));
+        }
     }
 
     #[test]

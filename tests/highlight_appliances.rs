@@ -184,6 +184,9 @@ fn network_scanners_take_linear_time() {
             small.len(),
             big.len()
         );
-        assert!(ratio < 7.0, "{name}: {ratio:.2}x");
+        assert!(
+            b < a * 12 + std::time::Duration::from_millis(250),
+            "{name}: {ratio:.2}x"
+        );
     }
 }

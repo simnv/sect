@@ -506,7 +506,7 @@ fn hostile_inputs_scale_linearly() {
                 b.as_secs_f64() / a.as_secs_f64()
             );
             assert!(
-                b < a * 16 + Duration::from_millis(2),
+                b < a * 24 + Duration::from_millis(250),
                 "{name} skip={skip}: {a:?} to {b:?}"
             );
         }

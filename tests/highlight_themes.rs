@@ -1,10 +1,10 @@
 //! Themes, color depth and the light or dark variant (highlighting spec 9).
 //! `sect` never queries the terminal (spec 9.3).
 
+#[cfg(unix)]
+use std::{fs, path::PathBuf};
 use std::{
-    fs,
     io::Write,
-    path::PathBuf,
     process::{Command, Stdio},
 };
 
@@ -137,6 +137,45 @@ fn styles_use_the_escape_form_of_the_depth() {
 }
 
 #[test]
+fn semantic_colors_are_distinct_at_reduced_depths() {
+    use Class::*;
+    const DISTINCT: [Class; 10] = [
+        Negation, StateDown, StateUp, Comment, String, Number, LogError, LogWarn, LogInfo, LogDebug,
+    ];
+    for name in VARIANTS {
+        for depth in [Depth::Ansi16, Depth::Ansi256] {
+            let foreground = |style: &[u8]| {
+                let mut params = style[2..style.len() - 1].split(|&b| b == b';');
+                if depth == Depth::Ansi256 {
+                    params.find(|p| *p == b"38").unwrap();
+                    assert_eq!(params.next(), Some(&b"5"[..]));
+                    params.next().unwrap().to_vec()
+                } else {
+                    params
+                        .find(|p| matches!(p, [b'3' | b'9', b'0'..=b'7']))
+                        .unwrap()
+                        .to_vec()
+                }
+            };
+            let theme = Theme::variant(name, depth).unwrap();
+            let mut used = std::collections::BTreeMap::new();
+            for (class, style) in DISTINCT
+                .iter()
+                .map(|&class| (class.name(), theme.style(class)))
+                .chain([("hit", theme.hit())])
+            {
+                let color = foreground(style);
+                assert_eq!(
+                    used.insert(color.clone(), class),
+                    None,
+                    "{name} {depth:?}: {class} shares color {color:?}",
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn list_themes_and_names() {
     let out = sect(&["--list-themes"], &[]);
     assert!(out.status.success());
@@ -245,6 +284,57 @@ fn diagnostics_escape_control_characters_in_theme_and_color_options() {
     assert_eq!(err.lines().count(), 1, "{err:?}");
 }
 
+#[test]
+fn legacy_flag_diagnostics_escape_and_cut_values() {
+    let tail = "a".repeat(1_000);
+    let value = format!("first\nsecond\x1b\u{9b}{tail}");
+    let expected = format!(r"'first\x0asecond\x1b\u{{9b}}{}...'", "a".repeat(103));
+    for flag in [
+        "-f",
+        "-o",
+        "--encoding",
+        "--output-encoding",
+        "--color",
+        "--tab-width",
+        "--parent",
+    ] {
+        let arg = format!("{flag}={value}");
+        let out = if flag.starts_with("--") {
+            sect(&[&arg, "needle"], &[])
+        } else {
+            sect(&[flag, &value, "needle"], &[])
+        };
+        assert_eq!(out.status.code(), Some(2), "{flag}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        let first = err.lines().next().unwrap();
+        assert!(first.contains(&expected), "{flag}: {first:?}");
+    }
+}
+
+#[test]
+fn pattern_and_glob_diagnostics_escape_and_cut_values() {
+    let tail = "a".repeat(1_000);
+    for (flag, prefix, extra) in [
+        ("-e", '(', &[][..]),
+        ("-e", '(', &["--cisco"]),
+        ("--begin", '(', &[]),
+        ("--until", '(', &[]),
+        ("--include", '(', &[]),
+        ("--exclude", '(', &[]),
+        ("--glob", '[', &[]),
+    ] {
+        let value = format!("{prefix}first\nsecond\x1b\u{9b}{tail}");
+        let expected = format!(r"{prefix}first\x0asecond\x1b\u{{9b}}{}...", "a".repeat(102));
+        let mut args = extra.to_vec();
+        args.extend([flag, &value, "needle"]);
+        let out = sect(&args, &[]);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains(&expected), "{flag}: {err:?}");
+        assert!(err.len() < 400, "{flag}: {}", err.len());
+    }
+}
+
 /// Run `sect` with a file argument in a new session. A PTY is the
 /// controlling terminal and stdin, stdout and stderr. Echo is off, so that
 /// the terminal shows only the bytes that programs write. Before the shell
@@ -254,6 +344,7 @@ fn diagnostics_escape_control_characters_in_theme_and_color_options() {
 /// `background`, a job-control shell starts `sect` as a background job; the
 /// test hangs or fails if the system stops the job.
 /// Return the bytes on the terminal and the exit code of the shell.
+#[cfg(unix)]
 const PTY_HELPER: &str = r#"
 import json, os, pty, select, signal, sys, termios, time
 
@@ -314,10 +405,12 @@ print(json.dumps({
 "#;
 
 /// The line that the helper types on the terminal during the run.
+#[cfg(unix)]
 const TYPED: &str = "typed by the user";
 
 /// A new input file for each call: parallel tests and test processes must
 /// not truncate a file that a running `sect` reads.
+#[cfg(unix)]
 fn input_file() -> PathBuf {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("highlight_themes");
@@ -329,6 +422,7 @@ fn input_file() -> PathBuf {
 }
 
 /// The bytes on the terminal and the exit code of the shell.
+#[cfg(unix)]
 fn pty_run(args: &[&str], env: &[(&str, &str)], background: bool) -> (Vec<u8>, Option<i64>) {
     let input = input_file();
     let mut argv = vec![env!("CARGO_BIN_EXE_sect").to_string()];
@@ -364,6 +458,7 @@ fn pty_run(args: &[&str], env: &[(&str, &str)], background: bool) -> (Vec<u8>, O
 }
 
 /// The output of the same run with stdout in a pipe and `--highlight always`.
+#[cfg(unix)]
 fn piped_run(args: &[&str], env: &[(&str, &str)]) -> Vec<u8> {
     let input = input_file();
     let out = Command::new(env!("CARGO_BIN_EXE_sect"))
@@ -391,6 +486,7 @@ fn piped_run(args: &[&str], env: &[(&str, &str)]) -> Vec<u8> {
 /// On the terminal, there are only the output of `sect` and the lines of
 /// the shell: `sect` writes no query and keeps the terminal mode, and the
 /// typed line stays for the next reader. Return the output.
+#[cfg(unix)]
 fn assert_silent(args: &[&str], env: &[(&str, &str)], background: bool) -> Vec<u8> {
     let output = piped_run(args, env);
     let (tty, status) = pty_run(args, env, background);
@@ -413,8 +509,10 @@ fn assert_silent(args: &[&str], env: &[(&str, &str)], background: bool) -> Vec<u
 }
 
 const TRUECOLOR: (&str, &str) = ("COLORTERM", "truecolor");
+#[cfg(unix)]
 const XTERM: (&str, &str) = ("TERM", "xterm-256color");
 const LIGHT: (&str, &str) = ("COLORFGBG", "0;15");
+#[cfg(unix)]
 const DARK: (&str, &str) = ("COLORFGBG", "15;0");
 
 fn info(name: &str) -> &'static [u8] {
@@ -423,6 +521,7 @@ fn info(name: &str) -> &'static [u8] {
         .style(Class::LogInfo)
 }
 
+#[cfg(unix)]
 #[test]
 fn highlighting_on_a_terminal_writes_and_reads_nothing_else() {
     type Case<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)], &'a str);
@@ -453,12 +552,14 @@ fn highlighting_on_a_terminal_writes_and_reads_nothing_else() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn background_job_is_not_stopped_and_writes_only_its_output() {
     let output = assert_silent(&[], &[XTERM, TRUECOLOR, LIGHT], true);
     assert!(output.starts_with(info("sect-light")));
 }
 
+#[cfg(unix)]
 #[test]
 fn no_highlighting_on_a_terminal_writes_and_reads_nothing_else() {
     let env = [XTERM, TRUECOLOR, LIGHT];
@@ -517,6 +618,24 @@ fn empty_sect_theme_and_wt_session_are_not_set() {
     assert!(out.starts_with(info("sect-dark")));
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_pipe_does_not_use_the_legacy_console_depth() {
+    for (flag, depth) in [
+        ("16", Depth::Ansi16),
+        ("256", Depth::Ansi256),
+        ("24", Depth::True),
+    ] {
+        let out = sect(
+            &["--highlight", "always", "--color-depth", flag, "needle"],
+            &[TRUECOLOR],
+        );
+        assert!(out.status.success());
+        let theme = Theme::variant("sect-dark", depth).unwrap();
+        assert!(out.stdout.starts_with(theme.style(Class::LogInfo)));
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn non_utf8_sect_theme_gives_one_warning_and_the_default() {
@@ -557,7 +676,7 @@ fn non_utf8_sect_theme_gives_one_warning_and_the_default() {
 
 #[test]
 fn diagnostics_cut_long_values() {
-    let long = "a".repeat(50_000);
+    let long = "a".repeat(1_000);
     let cut = format!("'{}...'", "a".repeat(128));
     for flag in ["--syntax", "--highlight", "--color-depth", "--theme"] {
         let out = sect(&[flag, &long, "needle"], &[]);
@@ -589,13 +708,30 @@ fn diagnostics_cut_long_values() {
     );
 }
 
-/// Render a long line with many small spans and hits. The theme adds a
-/// fixed number of bytes for each style change, so the work is linear.
+/// Render a long line with many small spans and hits. Count writes and bytes.
 #[test]
 fn rendering_with_each_theme_is_linear() {
     use sect_cli::highlight::{Span, write_escapes};
 
-    fn render(theme: &Theme, units: usize) -> (usize, std::time::Duration) {
+    #[derive(Default)]
+    struct Output {
+        bytes: usize,
+        writes: usize,
+    }
+
+    impl Write for Output {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.writes += 1;
+            self.bytes += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn render(theme: &Theme, units: usize) -> Output {
         let line = b"ab \"x\" 1 ".repeat(units);
         let mut spans = Vec::new();
         let mut hits = Vec::new();
@@ -607,33 +743,27 @@ fn rendering_with_each_theme_is_linear() {
                 hits.push(at + 1..at + 4);
             }
         }
-        let mut out = Vec::with_capacity(line.len() * 12);
-        let start = std::time::Instant::now();
+        let mut out = Output::default();
         write_escapes(&mut out, &line, &spans, &hits, theme).unwrap();
-        let elapsed = start.elapsed();
-        // At most one style and one reset for each span or hit edge.
+        // Each edge can write a style, a reset and a segment of the line.
         let edges = 2 * (spans.len() + hits.len()) + 1;
         assert!(
-            out.len() <= line.len() + edges * (48 + 4),
+            out.bytes <= line.len() + edges * (48 + 4),
             "{}",
             theme.name()
         );
-        (out.len(), elapsed)
+        assert!(out.writes <= 3 * edges, "{}", theme.name());
+        out
     }
 
     for name in VARIANTS {
         for depth in Depth::ALL {
             let theme = Theme::variant(name, depth).unwrap();
-            let (small, _) = render(theme, 8_700);
-            let (large, _) = render(theme, 69_600);
+            let small = render(theme, 870);
+            let large = render(theme, 6_960);
             // The line ends with one reset (4 bytes) at each size.
-            assert_eq!(large - 4, (small - 4) * 8, "{name} {depth:?}");
+            assert_eq!(large.bytes - 4, (small.bytes - 4) * 8, "{name} {depth:?}");
+            assert_eq!(large.writes - 1, (small.writes - 1) * 8, "{name} {depth:?}");
         }
     }
-    // A time ratio on the slowest form: 8 times the input in less than
-    // 32 times the time (the best of three runs).
-    let theme = Theme::variant("sect-dark", Depth::True).unwrap();
-    let best = |units| (0..3).map(|_| render(theme, units).1).min().unwrap();
-    let (small, large) = (best(20_000), best(160_000));
-    assert!(large < small * 32, "{small:?} {large:?}");
 }

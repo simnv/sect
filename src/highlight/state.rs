@@ -34,16 +34,15 @@ impl State {
     }
 
     pub(crate) fn text_input(&mut self, path: Option<&Path>) {
-        if let Some(syntax) = self
-            .explicit
-            .or_else(|| path.and_then(registry::by_extension))
-        {
+        if let Some(syntax) = registry::select(self.explicit, None, path, None) {
             self.select(syntax);
         }
     }
 
     pub(crate) fn structured_input(&mut self, syntax: Syntax) {
-        self.select(self.explicit.unwrap_or(syntax));
+        self.select(
+            registry::select(self.explicit, Some(syntax), None, None).expect("known format"),
+        );
     }
 
     pub(crate) fn needs_sample(&self) -> bool {
@@ -61,9 +60,8 @@ impl State {
     }
 
     fn detect(&mut self) {
-        let syntax = self
-            .explicit
-            .unwrap_or_else(|| registry::score(&self.sample));
+        let syntax = registry::select(self.explicit, None, None, Some(&self.sample))
+            .expect("the sample gives at least plain text");
         self.select(syntax);
     }
 

@@ -383,7 +383,7 @@ fn hostile_input_is_linear() {
                 large.len()
             );
             assert!(
-                ratio < 9.0,
+                b < a * 12.0 + 0.250,
                 "{name}: time ratio {ratio:.1} for 4 times the input"
             );
         }

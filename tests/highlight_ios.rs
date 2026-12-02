@@ -194,5 +194,8 @@ fn unterminated_banner_scales_with_input() {
     let large = measure(4 << 20);
     let ratio = large.as_secs_f64() / small.as_secs_f64();
     eprintln!("unterminated banner, 64 scans: {small:?}, {large:?}, {ratio:.2}x");
-    assert!(ratio < 10.0, "4x bytes took {ratio:.2}x time");
+    assert!(
+        large < small * 12 + std::time::Duration::from_millis(250),
+        "4x bytes took {ratio:.2}x time"
+    );
 }

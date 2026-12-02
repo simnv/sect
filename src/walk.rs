@@ -59,9 +59,13 @@ pub fn validate_globs(globs: &[String]) -> Result<(), String> {
 fn build_overrides(root: &Path, globs: &[String]) -> Result<Override, String> {
     let mut builder = OverrideBuilder::new(root);
     for glob in globs {
-        builder
-            .add(glob)
-            .map_err(|e| format!("invalid glob '{glob}': {e}"))?;
+        builder.add(glob).map_err(|e| {
+            let glob = crate::escape_diagnostic_value(glob);
+            match e {
+                ignore::Error::Glob { err, .. } => format!("invalid glob '{glob}': {err}"),
+                _ => format!("invalid glob '{glob}': {e}"),
+            }
+        })?;
     }
     builder.build().map_err(|e| format!("invalid glob: {e}"))
 }
@@ -308,6 +312,37 @@ mod tests {
             .expect("open of a FIFO blocks");
         assert!(!opened.unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_open_regular_reads_files_without_following_symlinks() {
+        use std::{fs, io::Read, os::windows::fs::symlink_file};
+
+        let dir = std::env::temp_dir().join(format!("sect-walk-open-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("file.txt");
+        let link = dir.join("link.txt");
+        fs::write(&path, b"data\n").unwrap();
+        let mut bytes = Vec::new();
+        open_regular(&path)
+            .unwrap()
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, b"data\n");
+        match symlink_file(&path, &link) {
+            Ok(()) => {
+                assert!(open_regular(&link).unwrap().is_none());
+                fs::remove_file(&path).unwrap();
+                assert!(open_regular(&link).unwrap().is_none());
+            }
+            Err(err) if err.raw_os_error() == Some(1314) => {
+                eprintln!("Symlink checks need Windows symlink permission.");
+            }
+            Err(err) => panic!("cannot create test symlink: {err}"),
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -2,8 +2,7 @@
 //!
 //! Implement [Highlighter] in one file per syntax family. Expose a
 //! `FAMILY` constant with its variants, detection markers and constructor.
-//! Add the module name to `registry!` in `registry.rs`. For an existing
-//! family, replace its stub constructor in that family's file.
+//! Add the module name to `registry!` in `registry.rs`.
 //!
 //! The constructor receives the requested [Syntax]. Use it to select the
 //! variant's keywords. Do not select sections or interpret terminal escapes.
@@ -17,22 +16,22 @@
 //! `SECT_REGENERATE_TAGS=1 cargo test --test highlighting goldens` to
 //! regenerate tags. Check the tags before you add them.
 
+mod environment;
 mod input_escape;
 mod registry;
 mod render;
 mod state;
-mod terminal;
 mod theme;
 mod tokens;
 
 use std::ops::Range;
 
+pub(crate) use environment::theme_for_run;
 pub(crate) use input_escape::InputEscape;
 pub use registry::{Syntax, detect, list_syntaxes};
 pub use render::{write_escapes, write_tags};
 pub(crate) use render::{write_line, write_style};
 pub(crate) use state::State;
-pub(crate) use terminal::theme_for_run;
 pub use theme::{Depth, Theme, is_theme, list_themes};
 
 /// The value of `--highlight`.

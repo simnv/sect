@@ -123,14 +123,21 @@ pub(super) fn quoted(bytes: &[u8], quote: u8) -> Option<usize> {
 pub(super) fn quote_end(bytes: &[u8], quote: u8) -> Option<usize> {
     let mut at = 0;
     while let Some(tail) = bytes.get(at..) {
-        let next = memchr::memchr2(quote, b'\\', tail)?;
-        at += next;
+        let next = memchr::memchr2(quote, b'\\', tail);
+        #[cfg(test)]
+        QUOTE_BYTES.with(|n| n.set(n.get() + next.map_or(tail.len(), |i| i + 1)));
+        at += next?;
         if bytes[at] == quote {
             return Some(at + 1);
         }
         at += 2;
     }
     None
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static QUOTE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[inline]

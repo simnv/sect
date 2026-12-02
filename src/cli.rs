@@ -231,7 +231,7 @@ where
     let mut top = false;
     let args = split_parent_levels(args.into_iter().map(Into::into).collect());
     let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+    while let Some(arg) = parser.next().map_err(argument_error)? {
         match arg {
             Short('e') | Long("regexp") => cfg.patterns.push(text(parser.value())?),
             Short('i') | Long("ignore-case") => cfg.ignore_case = true,
@@ -260,6 +260,7 @@ where
                 cfg.tab_width = match value.parse::<u8>() {
                     Ok(n) if n > 0 => usize::from(n),
                     _ => {
+                        let value = crate::escape_diagnostic_value(&value);
                         return Err(format!(
                             "invalid tab width '{value}': use a number from 1 to 255"
                         ));
@@ -277,6 +278,7 @@ where
                     "xml" => Format::Xml,
                     "yaml" | "yml" => Format::Yaml,
                     _ => {
+                        let value = crate::escape_diagnostic_value(&value);
                         return Err(format!(
                             "invalid format '{value}': use auto, text, json, jsonl, yaml, toml or xml"
                         ));
@@ -370,6 +372,7 @@ where
                     "yaml" => OutputFormat::Yaml,
                     "toml" => OutputFormat::Toml,
                     _ => {
+                        let value = crate::escape_diagnostic_value(&value);
                         return Err(format!(
                             "invalid output format '{value}': use json, yaml or toml"
                         ));
@@ -382,7 +385,7 @@ where
                 cfg.pretty = Some(pretty);
             }
             Value(v) => positional.push(v),
-            _ => return Err(arg.unexpected().to_string()),
+            _ => return Err(argument_error(arg.unexpected())),
         }
     }
     if cfg.cisco && cfg.fixed_strings {
@@ -452,9 +455,12 @@ where
 fn level(value: &str) -> Result<u32, String> {
     match value.parse::<u8>() {
         Ok(n) if n > 0 => Ok(u32::from(n)),
-        _ => Err(format!(
-            "invalid parent level '{value}': use a number from 1 to 255"
-        )),
+        _ => {
+            let value = crate::escape_diagnostic_value(value);
+            Err(format!(
+                "invalid parent level '{value}': use a number from 1 to 255"
+            ))
+        }
     }
 }
 
@@ -559,10 +565,25 @@ fn no_value(parser: &mut lexopt::Parser, name: &str) -> Result<(), String> {
 
 /// An option value or pattern as UTF-8 text.
 fn text(value: Result<OsString, lexopt::Error>) -> Result<String, String> {
-    value
-        .map_err(|e| e.to_string())?
-        .into_string()
-        .map_err(|v| format!("argument is not valid UTF-8: {}", v.to_string_lossy()))
+    value.map_err(argument_error)?.into_string().map_err(|v| {
+        let value = crate::escape_diagnostic_bytes(v.as_encoded_bytes());
+        format!("argument is not valid UTF-8: {value}")
+    })
+}
+
+fn argument_error(error: lexopt::Error) -> String {
+    match error {
+        lexopt::Error::UnexpectedOption(option) => {
+            let option = crate::escape_diagnostic_value(&option);
+            format!("invalid option '{option}'")
+        }
+        lexopt::Error::UnexpectedValue { option, value } => {
+            let option = crate::escape_diagnostic_value(&option);
+            let value = crate::escape_diagnostic_bytes(value.as_encoded_bytes());
+            format!("unexpected argument for option '{option}': \"{value}\"")
+        }
+        _ => error.to_string(),
+    }
 }
 
 #[cfg(test)]
