@@ -23,7 +23,7 @@
 //! The scanner does not decode scalars: it finds their extent only (see
 //! [`super::scalar`]).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use super::cursor::{
     Cursor, Error, Result, err, is_blank, is_blankz, is_break, is_breakz, is_flow, is_tag_char,
@@ -37,6 +37,10 @@ pub(crate) const NONE: usize = usize::MAX;
 /// Implicit keys are limited to 1024 characters (YAML 1.2, section 7.4.2),
 /// in block context and for a pair in a flow sequence.
 const KEY_LIMIT: usize = 1024;
+
+/// An inserted token moves at most this many queued tokens; past it, the
+/// token waits beside the queue (see [`Scanner::insert`]).
+const MOVE_LIMIT: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -81,6 +85,8 @@ pub(crate) struct Token {
     /// indentation, to decode the scalar again.
     pub line_start: usize,
     pub indent: isize,
+    /// Tokens wait beside the queue, to go before this one.
+    inserted: bool,
 }
 
 impl Token {
@@ -93,6 +99,7 @@ impl Token {
             lead: NONE,
             line_start: 0,
             indent: 0,
+            inserted: false,
         }
     }
 }
@@ -116,7 +123,14 @@ struct Indent {
 pub(crate) struct Scanner<'a> {
     c: Cursor<'a>,
     tokens: VecDeque<Token>,
+    /// The number of the front token. The numbers count the tokens in the
+    /// queue, not the ones beside it; they wrap.
     tokens_parsed: usize,
+    /// Inserted tokens that wait beside the queue, by the start of the
+    /// queued token that they go before, the last one first.
+    beside: HashMap<usize, Vec<Token>>,
+    /// `MOVE_LIMIT` (the tests change it).
+    move_limit: usize,
     token_available: bool,
     adjacent_value_allowed_at: usize,
     simple_key_allowed: bool,
@@ -158,6 +172,8 @@ impl<'a> Scanner<'a> {
             c: Cursor::new(s, bom, bom),
             tokens: VecDeque::new(),
             tokens_parsed: 0,
+            beside: HashMap::new(),
+            move_limit: MOVE_LIMIT,
             token_available: false,
             adjacent_value_allowed_at: NONE,
             simple_key_allowed: true,
@@ -210,18 +226,46 @@ impl<'a> Scanner<'a> {
     pub fn skip(&mut self) {
         self.tokens.pop_front();
         self.token_available = false;
-        self.tokens_parsed += 1;
+        self.tokens_parsed = self.tokens_parsed.wrapping_add(1);
+        if self.tokens.front().is_some_and(|t| t.inserted) {
+            self.take_beside();
+        }
     }
 
     fn push(&mut self, t: Token) {
         self.tokens.push_back(t);
     }
 
-    /// Inserts a token before the queued token number `n`.
+    /// Inserts a token before the queued token number `n`, also before the
+    /// tokens inserted there earlier (a block start goes before its `Key`).
+    /// Constant time: an insert near an end of the queue moves at most
+    /// `MOVE_LIMIT` tokens; one in the middle (the key of a nested flow
+    /// mapping, whose content is queued) waits beside the queue until the
+    /// token after it is at the front.
     fn insert(&mut self, n: usize, t: Token) {
-        match n - self.tokens_parsed {
-            0 => self.tokens.push_front(t),
-            i => self.tokens.insert(i, t),
+        let i = n.wrapping_sub(self.tokens_parsed);
+        if i == 0 {
+            self.tokens.push_front(t);
+        } else if i.min(self.tokens.len() - i) <= self.move_limit {
+            self.tokens.insert(i, t);
+        } else {
+            let next = &mut self.tokens[i];
+            next.inserted = true;
+            self.beside.entry(next.start).or_default().push(t);
+        }
+    }
+
+    /// Puts the tokens that wait for the front token before it. They do
+    /// not change the numbers.
+    #[cold]
+    #[inline(never)]
+    fn take_beside(&mut self) {
+        let front = self.tokens.front_mut().expect("a front token");
+        front.inserted = false;
+        let tokens = self.beside.remove(&front.start).unwrap_or_default();
+        self.tokens_parsed = self.tokens_parsed.wrapping_sub(tokens.len());
+        for t in tokens {
+            self.tokens.push_front(t);
         }
     }
 
@@ -378,7 +422,7 @@ impl<'a> Scanner<'a> {
         self.simple_keys[idx] = SimpleKey {
             possible: true,
             required,
-            token_number: self.tokens_parsed + self.tokens.len(),
+            token_number: self.tokens_parsed.wrapping_add(self.tokens.len()),
             pos: self.c.pos,
             line_start: self.c.line_start,
             lead: self.lead_here(),
@@ -1189,5 +1233,66 @@ fn is_version(s: &[u8]) -> bool {
                 && minor.iter().all(u8::is_ascii_digit)
         }
         None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A token: kind, start, end, lead.
+    type Seen = (Kind, usize, usize, usize);
+
+    /// The tokens of an input and the error.
+    fn tokens(input: &[u8], move_limit: usize) -> (Vec<Seen>, Option<Error>) {
+        let mut sc = Scanner::new(input);
+        sc.move_limit = move_limit;
+        let mut out = Vec::new();
+        loop {
+            match sc.peek() {
+                Ok(t) => {
+                    out.push((t.kind, t.start, t.end, t.lead));
+                    sc.skip();
+                    if t.kind == Kind::StreamEnd {
+                        return (out, None);
+                    }
+                }
+                Err(e) => return (out, Some(e)),
+            }
+        }
+    }
+
+    /// Neon H-2: a token that waits beside the queue comes at the place
+    /// where an insert into the queue puts it.
+    #[test]
+    fn tokens_beside_the_queue_keep_their_place() {
+        let mut inputs: Vec<Vec<u8>> = [
+            "{{{a}:1}:1}",
+            "[ {a}: 1, { {b}: 2 } : 3 ]",
+            "{ a: 1, {b: 2}: 3, [c]: 4 }",
+            "x: { {a: [b, {c: d}]}: e, f: g }\ny: &a { !t k: v }\n",
+            "{ ? a : b, &x {c}: *x, \"q\": 'r' }",
+            "- {a: {b: {c: 1}}}: x\n",
+            "{ {a}: 1, {b",
+        ]
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+        inputs.extend(
+            crate::yaml::tests::suite()
+                .into_iter()
+                .map(|(_, _, input)| input),
+        );
+        for input in inputs {
+            let (want, want_error) = tokens(&input, usize::MAX);
+            let (got, got_error) = tokens(&input, 0);
+            assert_eq!(got, want, "{:?}", String::from_utf8_lossy(&input));
+            assert_eq!(
+                got_error.map(|e| (e.offset, e.msg)),
+                want_error.map(|e| (e.offset, e.msg)),
+                "{:?}",
+                String::from_utf8_lossy(&input)
+            );
+        }
     }
 }

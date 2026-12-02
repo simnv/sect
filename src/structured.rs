@@ -447,6 +447,19 @@ impl<'c> Structured<'c> {
         if !candidate && !strict {
             return Selection::default();
         }
+        self.select_with(kind, doc, candidate, None)
+    }
+
+    /// The engine result for one document, with the matcher only if the
+    /// document is a `candidate` of the prefilter. `yaml`: the validity of
+    /// YAML input from an earlier check.
+    fn select_with(
+        &self,
+        kind: Kind,
+        doc: &[u8],
+        candidate: bool,
+        yaml: Option<crate::yaml::Validity>,
+    ) -> Selection {
         let matcher = self.matcher.as_ref().expect("prepared");
         let test = |text: &[u8]| matcher.is_match(text);
         let never = |_: &[u8]| false;
@@ -467,7 +480,10 @@ impl<'c> Structured<'c> {
             Kind::Json | Kind::Jsonl => crate::json::select(doc, &query),
             Kind::Toml => crate::toml::select(doc, &query),
             Kind::Xml => crate::xml::select(doc, &query),
-            Kind::Yaml => crate::yaml::select(doc, &query),
+            Kind::Yaml => match yaml {
+                Some(validity) => crate::yaml::select_valid(doc, &query, validity),
+                None => crate::yaml::select(doc, &query),
+            },
         }
     }
 
@@ -530,6 +546,9 @@ impl<'c> Structured<'c> {
         let mut first_line = first_line;
         let mut selection = std::borrow::Cow::Borrowed(selection);
         let mut restarted = false;
+        // YAML after a syntax error: the offset of `doc` in the input, and
+        // the validity of the input (one check for all of the stream).
+        let mut checked: Option<(usize, crate::yaml::Validity)> = None;
         loop {
             let restart = if kind == Kind::Yaml {
                 selection
@@ -558,6 +577,9 @@ impl<'c> Structured<'c> {
                 encoding: self.conversion_encoding,
                 line_buffered: self.cfg.line_buffered,
             };
+            // The located errors come in input order: their lines are
+            // counted on from the error before.
+            let mut lines = (0, first_line);
             for document in one.into_iter().chain(many.into_iter().flatten()) {
                 let document = document.and_then(|document| {
                     if format == OutputFormat::Toml && self.converted_any {
@@ -594,7 +616,11 @@ impl<'c> Structured<'c> {
                                 crate::report(&[label, b": ", msg.as_bytes()])
                             }
                             crate::convert::Error::Located { offset, message } => {
-                                let (line, column) = position(kind, doc, offset, first_line);
+                                if offset < lines.0 {
+                                    lines = (0, first_line);
+                                }
+                                let (line, column) = position(kind, doc, offset, lines);
+                                lines = (offset, line);
                                 let msg = format!(":{line}:{column}: {message}");
                                 crate::report(&[label, msg.as_bytes()]);
                             }
@@ -605,9 +631,16 @@ impl<'c> Structured<'c> {
             }
             self.report_parse_error(kind, doc, selection.error.as_ref(), label, first_line, sink)?;
             let Some(next) = restart else { return Ok(()) };
-            first_line += line_breaks(kind, doc, next);
+            first_line += line_breaks(kind, doc, 0..next);
+            let (start, validity) =
+                checked.get_or_insert_with(|| (0, crate::yaml::Validity::of(doc)));
+            *start += next;
             doc = &doc[next..];
-            selection = std::borrow::Cow::Owned(self.select(kind, doc, true));
+            // The rest of the stream: without the prefilter and the check of
+            // the input, which read all of the rest (the matcher gives the
+            // same result).
+            let validity = Some(validity.after(*start));
+            selection = std::borrow::Cow::Owned(self.select_with(kind, doc, true, validity));
             restarted = true;
         }
     }
@@ -630,7 +663,7 @@ impl<'c> Structured<'c> {
         }
         if let Some(e) = error {
             sink.flush()?;
-            let (line, column) = position(kind, doc, e.offset, first_line);
+            let (line, column) = position(kind, doc, e.offset, (0, first_line));
             let name = if kind == Kind::Jsonl {
                 "JSON"
             } else {
@@ -932,22 +965,25 @@ fn not_json_lines(format: &str) -> text::Error {
     ))
 }
 
-/// The number of line breaks in `doc[..end]`: LF, and for YAML also a lone
+/// The number of line breaks in `doc[range]`: LF, and for YAML also a lone
 /// CR (YAML reads CR, LF and CR LF as line breaks).
-fn line_breaks(kind: Kind, doc: &[u8], end: usize) -> u64 {
-    let lf = crate::emit::count_lf(&doc[..end]);
+fn line_breaks(kind: Kind, doc: &[u8], range: std::ops::Range<usize>) -> u64 {
+    let start = range.start;
+    let lf = crate::emit::count_lf(&doc[range.clone()]);
     if kind != Kind::Yaml {
         return lf;
     }
-    let lone_cr = memchr::memchr_iter(b'\r', &doc[..end])
-        .filter(|&i| doc.get(i + 1) != Some(&b'\n'))
+    let lone_cr = memchr::memchr_iter(b'\r', &doc[range])
+        .filter(|&i| doc.get(start + i + 1) != Some(&b'\n'))
         .count() as u64;
     lf + lone_cr
 }
 
-/// The 1-based line and column (in characters) of `doc[offset]`; the first
-/// line of `doc` is `first_line`.
-fn position(kind: Kind, doc: &[u8], offset: usize, first_line: u64) -> (u64, usize) {
+/// The 1-based line and column (in characters) of `doc[offset]`. `from`:
+/// an offset not after `offset` and its line (`(0, first line of doc)`),
+/// where the count of lines starts.
+fn position(kind: Kind, doc: &[u8], offset: usize, from: (usize, u64)) -> (u64, usize) {
+    let (from, first_line) = from;
     let before = &doc[..offset];
     let start = if kind == Kind::Yaml {
         before
@@ -959,7 +995,7 @@ fn position(kind: Kind, doc: &[u8], offset: usize, first_line: u64) -> (u64, usi
     } else {
         memrchr(b'\n', before).map_or(0, |i| i + 1)
     };
-    let line = first_line + line_breaks(kind, doc, offset);
+    let line = first_line + line_breaks(kind, doc, from..offset);
     // The column counts characters, not bytes.
     let column = 1 + before[start..]
         .iter()
