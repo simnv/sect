@@ -1,0 +1,89 @@
+=== AS boundaries
+--- args
+--cisco
+_65001_
+--- input
+65001
+650010
+x65001
+{65001,65002}
+(65002 65001)
+x_65001_y
+--- expected
+65001
+{65001,65002}
+(65002 65001)
+=== start boundary, escape and character class
+--- args
+--cisco
+-e
+^_65001$
+-e
+^x\_65001$
+-e
+^[_a]65001$
+--- input
+65001
+(65001
+_65001
+x_65001
+x 65001
+a65001
+b65001
+--- expected
+65001
+(65001
+_65001
+x_65001
+a65001
+=== all line filter patterns use Cisco syntax
+--- args
+--cisco
+--begin
+_start_
+--until
+_stop_
+--include
+_65001_
+--exclude
+_omit_
+--- input
+before 65001
+{start}
+65001,ok
+65001 omit
+_65001_
+(stop) 65001
+after 65001
+--- expected
+65001,ok
+(stop) 65001
+=== fixed strings conflict
+--- args
+--cisco
+-F
+_x_
+--- input
+_x_
+--- expected
+--- status
+2
+=== regex syntax and free spacing
+--- args
+--cisco
+(?x) ^ (?<route_name> route ) _65001$ | ^[a-z&&[_]]$
+--- input
+route 65001
+route_65001
+_
+--- expected
+route 65001
+=== an escaped backslash does not escape the next underscore
+--- args
+--cisco
+^\\_65001$
+--- input
+\ 65001
+\_65001
+--- expected
+\ 65001

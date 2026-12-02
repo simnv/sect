@@ -1,0 +1,2581 @@
+--- case 12 pat='1' scope=p1 sides=kv
+---
+"a b": [{a: x}, 1, 'q']
+image: a b c
+env: true
+---
+- port:
+    port: x
+    # comment x
+    image: {k: 1, x: 1, x: 1}
+    labels:
+      items:
+        - héllo: *ref  # trailing
+  {pp: true
+- x: x
+  port:
+  - a b c
+  -
+    - nginx:1.2
+  image:
+    items:
+      -
+        - env: x # not comment?
+          port: true
+          app: x
+          x: a b c
+        - app: ~
+          items: true  # trailing
+    image: *ref
+    héllo:
+      name:
+      - ~
+      - a b c
+      image: héllo wörld  # trailing
+      env: 1
+    port:
+      spec:
+        x: *ref
+        items: *ref
+        labels: nginx:1.2
+        port: *ref
+- héllo wörld
+<<<
+  [sol] rc=0
+    M 4..27 "\"a b\": [{a: x}, 1, 'q']"
+    M 75..120 "    # comment x\n    image: {k: 1, x: 1, x: 1}"
+    H 20..21
+    H 106..107
+    H 112..113
+    H 118..119
+    E error
+  [neon] rc=0
+    M 4..27 "\"a b\": [{a: x}, 1, 'q']"
+    M 79..120 "# comment x\n    image: {k: 1, x: 1, x: 1}"
+    H 20..21
+    H 106..107
+    H 112..113
+    H 118..119
+    E error
+  [opus] rc=0
+    M 4..27 "\"a b\": [{a: x}, 1, 'q']"
+    M 79..120 "# comment x\n    image: {k: 1, x: 1, x: 1}"
+    H 20..21
+    H 106..107
+    H 112..113
+    H 118..119
+    E error
+--- case 68 pat='1' scope=own sides=kv
+---
+spec: true  # trailing
+x:
+  spec:
+    -
+      -
+        # comment x
+        x: nginx:1.2
+        env: héllo wörld
+        items: nginx:1.2
+"a b":
+  "a b": "dq \n x"
+---
+env: "dq \n x"
+héllo: ~
+<<<
+  [sol] rc=0
+    M 52..92 "        # comment x\n        x: nginx:1.2"
+    M 128..144 "items: nginx:1.2"
+    H 83..92
+    H 135..144
+  [neon] rc=0
+    M 60..92 "# comment x\n        x: nginx:1.2"
+    M 128..144 "items: nginx:1.2"
+    H 83..92
+    H 135..144
+  [opus] rc=0
+    M 60..92 "# comment x\n        x: nginx:1.2"
+    M 128..144 "items: nginx:1.2"
+    H 83..92
+    H 135..144
+--- case 185 pat='.' scope=own sides=k
+port:
+  labels:
+    spec: ['q', {a: x}]
+    "a b": true
+    # comment x
+    image:
+      items: [1, 1, x]
+  "a b":
+    # comment x
+    port: >+
+        deeper x
+        deeper x
+
+    items:
+    - a b c
+    -
+      # comment x
+      x: 'quoted x'
+
+      labels: *ref  # trailing
+      name: 0x1F
+    spec:
+    - x: a b c
+    - name: true
+      x: héllo wörld
+      image: *ref  # trailing
+    # comment x
+    labels: 1
+  spec: a b c
+<<<
+  [sol] rc=0
+    M 8..105 "labels:\n    spec: ['q', {a: x}]\n    \"a b\": true\n    # comment x\n    image:\n      items: [1, 1, x]"
+    M 115..177 "    # comment x\n    port: >+\n        deeper x\n        deeper x"
+    M 208..245 "      # comment x\n      x: 'quoted x'"
+    H 8..14
+    H 20..24
+    H 33..34
+    H 44..49
+    H 76..81
+    H 89..94
+    H 135..139
+    H 232..233
+    E error
+  [neon] rc=0
+    M 8..105 "labels:\n    spec: ['q', {a: x}]\n    \"a b\": true\n    # comment x\n    image:\n      items: [1, 1, x]"
+    M 119..177 "# comment x\n    port: >+\n        deeper x\n        deeper x"
+    M 214..245 "# comment x\n      x: 'quoted x'"
+    H 8..14
+    H 20..24
+    H 33..34
+    H 44..49
+    H 76..81
+    H 89..94
+    H 135..139
+    H 232..233
+    E error
+  [opus] rc=0
+    M 8..105 "labels:\n    spec: ['q', {a: x}]\n    \"a b\": true\n    # comment x\n    image:\n      items: [1, 1, x]"
+    M 119..177 "# comment x\n    port: >+\n        deeper x\n        deeper x"
+    M 214..245 "# comment x\n      x: 'quoted x'"
+    H 8..14
+    H 20..24
+    H 33..34
+    H 44..49
+    H 76..81
+    H 89..94
+    H 135..139
+    H 232..233
+    E error
+--- case 332 pat='^x$' scope=p1 sides=kv
+---
+spec:
+  env: 0x1F
+port:
+  -
+    - "dq \n x"
+    - nginx:1.2
+    - app:
+        -
+
+          spec: "dq \n x"
+          # comment x
+          name: héllo wörld
+          image: ~
+          port: nginx:1.2
+        - héllo: a b c  # trailing
+        - x
+      "a b":
+        # comment x
+        env: x
+        image: x # not comment?
+      spec:
+
+        app: "dq \n x"
+        port: 1
+        spec: ~
+        # comment x
+        items: nginx:1.2
+      # comment x
+      name:
+        héllo: a b c
+        # comment x
+        port: x
+
+items: 0x1F
+<<<
+  [sol] rc=0
+    M 77..272 "app:\r\n        -\r\n\r\n          spec: \"dq \\n x\"\r\n          # comment x\r\n          name: héllo wörld\r\n          image: ~\r\n          port: nginx:1.2\r\n        - héllo: a b c  # trailing\r\n        - x"
+    M 280..341 "\"a b\":\r\n        # comment x\r\n        env: x\r\n        image: x"
+    M 478..569 "      # comment x\r\n      name:\r\n        héllo: a b c\r\n        # comment x\r\n        port: x"
+    H 271..272
+    H 322..323
+    H 340..341
+    H 568..569
+  [neon] rc=0
+    M 77..272 "app:\r\n        -\r\n\r\n          spec: \"dq \\n x\"\r\n          # comment x\r\n          name: héllo wörld\r\n          image: ~\r\n          port: nginx:1.2\r\n        - héllo: a b c  # trailing\r\n        - x"
+    M 280..341 "\"a b\":\r\n        # comment x\r\n        env: x\r\n        image: x"
+    M 484..569 "# comment x\r\n      name:\r\n        héllo: a b c\r\n        # comment x\r\n        port: x"
+    H 271..272
+    H 322..323
+    H 340..341
+    H 568..569
+  [opus] rc=0
+    M 77..272 "app:\r\n        -\r\n\r\n          spec: \"dq \\n x\"\r\n          # comment x\r\n          name: héllo wörld\r\n          image: ~\r\n          port: nginx:1.2\r\n        - héllo: a b c  # trailing\r\n        - x"
+    M 280..341 "\"a b\":\r\n        # comment x\r\n        env: x\r\n        image: x"
+    M 484..569 "# comment x\r\n      name:\r\n        héllo: a b c\r\n        # comment x\r\n        port: x"
+    H 271..272
+    H 322..323
+    H 340..341
+    H 568..569
+--- case 387 pat='nginx' scope=p2 sides=kv
+---
+# comment x
+x:
+- x
+- 'quoted x'
+---
+labels:
+  env:
+  - name:
+      "a b": ~
+      items: 1  # trailing
+      spec: "dq \n x"
+    # comment x
+    "a b":
+      - app: 'quoted x'
+        port: nginx:1.2
+      - items: x # not comment?
+        port: ~
+  - 0x1F
+  x:
+    app: *ref
+    items:
+      app:
+        name: héllo wörld
+        image: 'quoted x'
+      # comment x
+      labels:
+        - x # not comment?
+        - 'quoted x'
+        - x
+      image:
+        - 0x1F
+    "a b":
+    -
+      - 1
+      -
+        # comment x
+        x: héllo wörld  # trailing
+        name: nginx:1.2
+      - image: 0x1F
+        spec: 0x1F
+        items: 0x1F
+        name: ~
+    # comment x
+    labels:
+      name:
+        image: nginx:1.2
+        items: a b c
+      env: ~
+      "a b":
+        -
+          # comment x
+          name: 'quoted x'
+          "a b": nginx:1.2
+        - "dq \n x"
+        - true
+  # comment x
+  items: |+
+      deeper x
+    x line
+
+<<<
+  [sol] rc=0
+    M 141..268 "    # comment x\r\n    \"a b\":\r\n      - app: 'quoted x'\r\n        port: nginx:1.2\r\n      - items: x # not comment?\r\n        port: ~"
+    H 209..218
+    E error
+  [neon] rc=0
+    M 145..268 "# comment x\r\n    \"a b\":\r\n      - app: 'quoted x'\r\n        port: nginx:1.2\r\n      - items: x # not comment?\r\n        port: ~"
+    H 209..218
+    E error
+  [opus] rc=0
+    M 145..268 "# comment x\r\n    \"a b\":\r\n      - app: 'quoted x'\r\n        port: nginx:1.2\r\n      - items: x # not comment?\r\n        port: ~"
+    H 209..218
+    E error
+--- case 450 pat='.' scope=own sides=kv
+---
+- 1
+- app: 'quoted x'
+  items:
+  -
+    # comment x
+    items: 0x1F
+    # comment x
+    spec:
+      x: x # not comment?
+      app: true
+      items: 'quoted x'
+    x:
+      spec: 0x1F
+      items: x # not comment?
+
+      name: x
+      "a b": ~
+    "a b": 0x1F
+  -
+    - *ref
+  - *ref
+  x: [x]
+---
+# comment x
+spec:
+  items:
+  -
+    -
+
+      name: 'quoted x'
+    - port: "dq \n x"
+      items: 0x1F
+  -
+    - *ref
+    - nginx:1.2
+    - x
+  labels: ~
+<<<
+  [sol] rc=0
+    M 4..7 "- 1"
+    M 10..25 "app: 'quoted x'"
+    M 39..70 "    # comment x\n    items: 0x1F"
+    M 71..162 "    # comment x\n    spec:\n      x: x # not comment?\n      app: true\n      items: 'quoted x'"
+    M 167..246 "x:\n      spec: 0x1F\n      items: x # not comment?\n\n      name: x\n      \"a b\": ~"
+    M 251..262 "\"a b\": 0x1F"
+    H 6..7
+    H 10..13
+    H 15..25
+    H 59..64
+    H 66..70
+    H 91..95
+    H 103..104
+    H 106..107
+    H 129..132
+    H 134..138
+    H 145..150
+    H 152..162
+    H 167..168
+    H 176..180
+    H 182..186
+    H 193..198
+    H 200..201
+    H 224..228
+    H 230..231
+    H 238..243
+    H 245..246
+    H 251..256
+    H 258..262
+    E error
+  [neon] rc=0
+    M 4..7 "- 1"
+    M 10..25 "app: 'quoted x'"
+    M 43..70 "# comment x\n    items: 0x1F"
+    M 75..162 "# comment x\n    spec:\n      x: x # not comment?\n      app: true\n      items: 'quoted x'"
+    M 167..246 "x:\n      spec: 0x1F\n      items: x # not comment?\n\n      name: x\n      \"a b\": ~"
+    M 251..262 "\"a b\": 0x1F"
+    H 6..7
+    H 10..13
+    H 15..25
+    H 59..64
+    H 66..70
+    H 91..95
+    H 103..104
+    H 106..107
+    H 129..132
+    H 134..138
+    H 145..150
+    H 152..162
+    H 167..168
+    H 176..180
+    H 182..186
+    H 193..198
+    H 200..201
+    H 224..228
+    H 230..231
+    H 238..243
+    H 245..246
+    H 251..256
+    H 258..262
+    E error
+  [opus] rc=0
+    M 4..7 "- 1"
+    M 10..25 "app: 'quoted x'"
+    M 43..70 "# comment x\n    items: 0x1F"
+    M 75..162 "# comment x\n    spec:\n      x: x # not comment?\n      app: true\n      items: 'quoted x'"
+    M 167..246 "x:\n      spec: 0x1F\n      items: x # not comment?\n\n      name: x\n      \"a b\": ~"
+    M 251..262 "\"a b\": 0x1F"
+    H 6..7
+    H 10..13
+    H 15..25
+    H 59..64
+    H 66..70
+    H 91..95
+    H 103..104
+    H 106..107
+    H 129..132
+    H 134..138
+    H 145..150
+    H 152..162
+    H 167..168
+    H 176..180
+    H 182..186
+    H 193..198
+    H 200..201
+    H 224..228
+    H 230..231
+    H 238..243
+    H 245..246
+    H 251..256
+    H 258..262
+    E error
+--- case 497 pat='héllo' scope=own sides=v
+"a b":
+-
+  - spec: |+
+      x line
+      text here
+      text here
+    x: []
+    labels: x
+    image: >
+      x line
+- image: [1]
+  # comment x
+  app:
+    spec:
+
+      héllo: "dq \n x"
+      image: 'quoted x'
+      # comment x
+      "a b": héllo wörld
+    items: >
+      first
+
+      x line
+  # comment x
+
+  name:
+  - héllo: héllo wörld
+    image: nginx:1.2
+name: |-
+  x line
+    deeper x
+
+héllo:
+  port:
+    spec: >
+        deeper x
+
+    port: []
+    image:
+      - spec: 'quoted x'
+        "a b": 0x1F
+        name: "dq \n x"
+        # comment x
+        image: x # not comment?
+    name: 0x1F
+  labels:
+    labels:
+    -
+      - "dq \n x"
+      - true
+      -
+
+        env: *ref
+        spec: 0x1F
+
+        x: 0x1F
+    # comment x
+    "a b": [{a: x}]
+  items:
+    name:
+    - nginx:1.2
+    - nginx:1.2
+<<<
+  [sol] rc=0
+    M 210..254 "      # comment x\n      \"a b\": héllo wörld"
+    M 321..342 "héllo: héllo wörld"
+    H 241..254
+    H 329..342
+    E error
+  [neon] rc=0
+    M 216..254 "# comment x\n      \"a b\": héllo wörld"
+    M 321..342 "héllo: héllo wörld"
+    H 241..254
+    H 329..342
+    E error
+  [opus] rc=0
+    M 216..254 "# comment x\n      \"a b\": héllo wörld"
+    M 321..342 "héllo: héllo wörld"
+    H 241..254
+    H 329..342
+    E error
+--- case 508 pat='^x$' scope=own sides=kv
+items: []
+héllo:
+  # comment x
+  labels:
+    labels: true
+    # comment x
+    image:
+      # comment x
+      x: [1, 'q', 'q']  # trailing
+      image:
+        image: 'quoted x'
+        x: nginx:1.2
+        # comment x
+        app: héllo wörld
+      env: 'quoted x'
+      name:
+        env: 'quoted x'
+    "a b": x
+  name: "dq \n x"
+"a b": |-
+  text here
+  text here
+<<<
+  [sol] rc=0
+    M 86..126 "      # comment x\n      x: [1, 'q', 'q']"
+    M 186..198 "x: nginx:1.2"
+    M 308..316 "\"a b\": x"
+    H 110..111
+    H 186..187
+    H 315..316
+  [neon] rc=0
+    M 92..126 "# comment x\n      x: [1, 'q', 'q']"
+    M 186..198 "x: nginx:1.2"
+    M 308..316 "\"a b\": x"
+    H 110..111
+    H 186..187
+    H 315..316
+  [opus] rc=0
+    M 92..126 "# comment x\n      x: [1, 'q', 'q']"
+    M 186..198 "x: nginx:1.2"
+    M 308..316 "\"a b\": x"
+    H 110..111
+    H 186..187
+    H 315..316
+--- case 539 pat='héllo' scope=own sides=k
+-
+  -
+    # comment x
+    héllo: |+
+        deeper x
+
+    env: 0x1F
+- nginx:1.2
+-
+  # comment x
+  port: [x, 'q']
+  labels: ~
+<<<
+  [sol] rc=0
+    M 6..53 "    # comment x\n    héllo: |+\n        deeper x"
+    H 26..32
+  [neon] rc=0
+    M 10..53 "# comment x\n    héllo: |+\n        deeper x"
+    H 26..32
+  [opus] rc=0
+    M 10..53 "# comment x\n    héllo: |+\n        deeper x"
+    H 26..32
+--- case 549 pat='a' scope=own sides=k
+---
+labels: true
+app: "dq \n x"
+name: ~
+env: |
+  first
+---
+
+labels: 0x1F
+items:
+  héllo:
+
+    "a b": nginx:1.2
+    spec:
+      app: a b c
+      # comment x
+      "a b": a b c
+    héllo: "dq \n x"
+
+  env:
+    # comment x
+    name: 0x1F
+  app:
+    name:
+      # comment x
+      image:
+      -
+        # comment x
+        name: x
+        port: héllo wörld
+        spec: x
+
+        items: a b c
+    "a b": true
+    # comment x
+    env: |-
+        deeper x
+      text here
+      x line
+  items:
+    héllo:
+      x: "dq \n x"
+      # comment x
+      "a b":
+      - nginx:1.2
+    # comment x
+    env:
+      spec:
+      - spec: nginx:1.2
+        items: *ref
+        port: x # not comment?
+      - a b c
+      - héllo: true
+      port: "dq \n x"
+    "a b":
+      - a b c
+      -
+        - x # not comment?
+    # comment x
+    labels:
+      - x
+"a b":
+  name: 'quoted x'
+  labels: nginx:1.2
+# comment x
+x:
+  name: *ref
+<<<
+  [sol] rc=0
+    M 4..16 "labels: true"
+    M 17..31 "app: \"dq \\n x\""
+    M 32..39 "name: ~"
+    M 60..72 "labels: 0x1F"
+    M 95..111 "\"a b\": nginx:1.2"
+    M 128..138 "app: a b c"
+    M 139..175 "      # comment x\n      \"a b\": a b c"
+    M 206..236 "    # comment x\n    name: 0x1F"
+    M 248..394 "name:\n      # comment x\n      image:\n      -\n        # comment x\n        name: x\n        port: héllo wörld\n        spec: x\n\n        items: a b c"
+    M 399..410 "\"a b\": true"
+    H 4..10
+    H 17..20
+    H 32..36
+    H 60..66
+    H 95..100
+    H 128..131
+    H 163..168
+    H 226..230
+    H 248..252
+    H 278..283
+    H 321..325
+    H 399..404
+    E error
+  [neon] rc=0
+    M 4..16 "labels: true"
+    M 17..31 "app: \"dq \\n x\""
+    M 32..39 "name: ~"
+    M 60..72 "labels: 0x1F"
+    M 95..111 "\"a b\": nginx:1.2"
+    M 128..138 "app: a b c"
+    M 145..175 "# comment x\n      \"a b\": a b c"
+    M 210..236 "# comment x\n    name: 0x1F"
+    M 248..394 "name:\n      # comment x\n      image:\n      -\n        # comment x\n        name: x\n        port: héllo wörld\n        spec: x\n\n        items: a b c"
+    M 399..410 "\"a b\": true"
+    H 4..10
+    H 17..20
+    H 32..36
+    H 60..66
+    H 95..100
+    H 128..131
+    H 163..168
+    H 226..230
+    H 248..252
+    H 278..283
+    H 321..325
+    H 399..404
+    E error
+  [opus] rc=0
+    M 4..16 "labels: true"
+    M 17..31 "app: \"dq \\n x\""
+    M 32..39 "name: ~"
+    M 60..72 "labels: 0x1F"
+    M 95..111 "\"a b\": nginx:1.2"
+    M 128..138 "app: a b c"
+    M 145..175 "# comment x\n      \"a b\": a b c"
+    M 210..236 "# comment x\n    name: 0x1F"
+    M 248..394 "name:\n      # comment x\n      image:\n      -\n        # comment x\n        name: x\n        port: héllo wörld\n        spec: x\n\n        items: a b c"
+    M 399..410 "\"a b\": true"
+    H 4..10
+    H 17..20
+    H 32..36
+    H 60..66
+    H 95..100
+    H 128..131
+    H 163..168
+    H 226..230
+    H 248..252
+    H 278..283
+    H 321..325
+    H 399..404
+    E error
+--- case 561 pat='héllo' scope=own sides=kv
+spec:
+  items:
+    x: 1
+  spec:
+    -
+      # comment x
+      port: héllo wörld
+
+      "a b": nginx:1.2
+    - x
+  image: 'quoted x'
+# comment x
+name:
+  spec:
+  - héllo wörld
+  - *ref
+  -
+    - spec: nginx:1.2
+      items: true  # trailing
+      héllo: héllo wörld
+<<<
+  [sol] rc=0
+    M 38..81 "      # comment x\n      port: héllo wörld"
+    M 162..177 "- héllo wörld"
+    H 68..81
+    H 164..177
+    E error
+  [neon] rc=0
+    M 44..81 "# comment x\n      port: héllo wörld"
+    M 162..177 "- héllo wörld"
+    H 68..81
+    H 164..177
+    E error
+  [opus] rc=0
+    M 44..81 "# comment x\n      port: héllo wörld"
+    M 162..177 "- héllo wörld"
+    H 68..81
+    H 164..177
+    E error
+--- case 624 pat='^x$' scope=own sides=k
+---
+app:
+  name: {x: x}
+  app: 0x1F
+  spec:
+    - x # not comment?
+env:
+  "a b": nginx:1.2
+  # comment x
+  name: x  # trailing
+  port:
+    image: nginx:1.2
+    app: héllo wörld
+labels:
+  - héllo: x
+    app: héllo wörld  # trailing
+
+    image: {x: 1, x: x, a: 1}
+  - name:
+    - "a b": 1
+      name: nginx:1.2
+    - "dq \n x"
+    items:
+      port:
+        - spec: 'quoted x'
+        - héllo: 1
+          name: ~  # trailing
+    spec: nginx:1.2
+    # comment x
+    x:
+    - 'quoted x'
+  - app:
+      - name: true
+        image: nginx:1.2
+        env: 1
+      - items: x # not comment?
+        image: *ref
+        # comment x
+        labels: ~  # trailing
+<<<
+  [sol] rc=0
+    M 18..22 "x: x"
+    M 249..253 "x: 1"
+    M 255..259 "x: x"
+    M 450..489 "    # comment x\n    x:\n    - 'quoted x'"
+    H 18..19
+    H 249..250
+    H 255..256
+    H 470..471
+    E error
+  [neon] rc=0
+    M 18..22 "x: x"
+    M 249..253 "x: 1"
+    M 255..259 "x: x"
+    M 454..489 "# comment x\n    x:\n    - 'quoted x'"
+    H 18..19
+    H 249..250
+    H 255..256
+    H 470..471
+    E error
+  [opus] rc=0
+    M 18..22 "x: x"
+    M 249..253 "x: 1"
+    M 255..259 "x: x"
+    M 454..489 "# comment x\n    x:\n    - 'quoted x'"
+    H 18..19
+    H 249..250
+    H 255..256
+    H 470..471
+    E error
+--- case 689 pat='x' scope=p2 sides=kv
+env:
+  # comment x
+  name: {a: 1}
+  env: x # not comment?
+app:
+
+  héllo:
+    name: {}
+    # comment x
+    app:
+      héllo:
+      - héllo: true
+      - x
+      - image: "dq \n x"
+        name: 0x1F
+        env: 'quoted x'
+        spec: 'quoted x'
+    env:
+      # comment x
+      labels: a b c
+      app:
+        héllo: *ref
+        x: true
+        items: 1
+<<<
+  [sol] rc=0
+    M 0..42 "env:\n  # comment x\n  name: {a: 1}\n  env: x"
+    M 87..249 "    # comment x\n    app:\n      héllo:\n      - héllo: true\n      - x\n      - image: \"dq \\n x\"\n        name: 0x1F\n        env: 'quoted x'\n        spec: 'quoted x'"
+    H 41..42
+    H 155..156
+    H 172..181
+    H 196..200
+    H 214..224
+    H 239..249
+    E error
+  [neon] rc=0
+    M 0..42 "env:\n  # comment x\n  name: {a: 1}\n  env: x"
+    M 91..249 "# comment x\n    app:\n      héllo:\n      - héllo: true\n      - x\n      - image: \"dq \\n x\"\n        name: 0x1F\n        env: 'quoted x'\n        spec: 'quoted x'"
+    H 41..42
+    H 155..156
+    H 172..181
+    H 196..200
+    H 214..224
+    H 239..249
+    E error
+  [opus] rc=0
+    M 0..42 "env:\n  # comment x\n  name: {a: 1}\n  env: x"
+    M 91..249 "# comment x\n    app:\n      héllo:\n      - héllo: true\n      - x\n      - image: \"dq \\n x\"\n        name: 0x1F\n        env: 'quoted x'\n        spec: 'quoted x'"
+    H 41..42
+    H 155..156
+    H 172..181
+    H 196..200
+    H 214..224
+    H 239..249
+    E error
+--- case 704 pat='x' scope=p2 sides=kv
+---
+image:
+
+  image: "dq \n x"
+  env: {k: [x, 2]}
+  spec: a b c
+  x:
+    # comment x
+
+    <<<
+  [sol] rc=0
+    M 4..84 "image:\n\n  image: \"dq \\n x\"\n  env: {k: [x, 2]}\n  spec: a b c\n  x:\n    # comment x"
+    H 21..30
+    H 43..44
+    H 66..67
+  [neon] rc=0
+    M 4..84 "image:\n\n  image: \"dq \\n x\"\n  env: {k: [x, 2]}\n  spec: a b c\n  x:\n    # comment x"
+    H 21..30
+    H 43..44
+    H 66..67
+  [opus] rc=0
+    M 4..68 "image:\n\n  image: \"dq \\n x\"\n  env: {k: [x, 2]}\n  spec: a b c\n  x:"
+    H 21..30
+    H 43..44
+    H 66..67
+--- case 710 pat='a' scope=own sides=kv
+---
+name: 'quoted x'
+héllo:
+  "a b":
+    env: [{a: x}, x]
+    port: |
+      first
+  items:
+    image: ~
+
+    spec: 1
+    env: héllo wörld
+  port: |+
+      deeper x
+
+      deeper x
+---
+name:
+  labels: héllo wörld
+  # comment x
+  name: héllo wörld
+  items: x # not comment?
+  # comment x
+  app:
+  -
+
+    héllo: 1
+    labels:
+      # comment x
+      héllo: *ref
+    env:
+      spec: 0x1F
+labels: *ref
+port: true
+"a b":<<<
+  [sol] rc=0
+    M 4..20 "name: 'quoted x'"
+    M 31..82 "\"a b\":\n    env: [{a: x}, x]\n    port: |\n      first"
+    M 96..104 "image: ~"
+    M 195..216 "labels: héllo wörld"
+    M 217..252 "  # comment x\n  name: héllo wörld"
+    H 4..8
+    H 31..36
+    H 49..50
+    H 96..101
+    H 195..201
+    H 233..237
+    E error
+  [neon] rc=0
+    M 4..20 "name: 'quoted x'"
+    M 31..82 "\"a b\":\n    env: [{a: x}, x]\n    port: |\n      first"
+    M 96..104 "image: ~"
+    M 195..216 "labels: héllo wörld"
+    M 219..252 "# comment x\n  name: héllo wörld"
+    H 4..8
+    H 31..36
+    H 49..50
+    H 96..101
+    H 195..201
+    H 233..237
+    E error
+  [opus] rc=0
+    M 4..20 "name: 'quoted x'"
+    M 31..82 "\"a b\":\n    env: [{a: x}, x]\n    port: |\n      first"
+    M 96..104 "image: ~"
+    M 195..216 "labels: héllo wörld"
+    M 219..252 "# comment x\n  name: héllo wörld"
+    H 4..8
+    H 31..36
+    H 49..50
+    H 96..101
+    H 195..201
+    H 233..237
+    E error
+--- case 765 pat='a' scope=own sides=kv
+- a b c
+-
+  # comment x
+  labels: <<<
+  [sol] rc=0
+    M 0..7 "- a b c"
+    M 10..33 "  # comment x\n  labels:"
+    H 2..7
+    H 26..32
+  [neon] rc=0
+    M 0..7 "- a b c"
+    M 12..33 "# comment x\n  labels:"
+    H 2..7
+    H 26..32
+  [opus] rc=0
+    M 0..7 "- a b c"
+    M 12..33 "# comment x\n  labels:"
+    H 2..7
+    H 26..32
+--- case 914 pat='a' scope=own sides=k
+items:
+-
+  - 1
+-
+  # comment x
+  app: x # not comment?
+- spec:
+    # comment x
+
+    items:
+      labels: "dq \n x"
+      spec: x # not comment?
+
+    app:
+      héllo: 0x1F
+      name: true
+    image:
+      items: 'quoted x'
+      spec: *ref
+      "a b": 0x1F
+      # comment x
+      port: 0x1F
+  labels: héllo wörld
+x:
+- x
+- 'quoted x'
+image:
+  items:
+  - items: |-
+        deeper x
+      x line
+      text here
+  spec: x
+labels: true
+<<<
+  [sol] rc=0
+    M 17..39 "  # comment x\n  app: x"
+    M 97..114 "labels: \"dq \\n x\""
+    M 149..189 "app:\n      héllo: 0x1F\n      name: true"
+    H 33..36
+    H 97..103
+    H 149..152
+    H 179..183
+    E error
+  [neon] rc=0
+    M 19..39 "# comment x\n  app: x"
+    M 97..114 "labels: \"dq \\n x\""
+    M 149..189 "app:\n      héllo: 0x1F\n      name: true"
+    H 33..36
+    H 97..103
+    H 149..152
+    H 179..183
+    E error
+  [opus] rc=0
+    M 19..39 "# comment x\n  app: x"
+    M 97..114 "labels: \"dq \\n x\""
+    M 149..189 "app:\n      héllo: 0x1F\n      name: true"
+    H 33..36
+    H 97..103
+    H 149..152
+    H 179..183
+    E error
+--- case 964 pat='a' scope=own sides=v
+"a b":
+  # comment x
+  x: a b c
+  app: *ref
+x:
+- héllo wörld
+- 1
+- *ref
+# comment x
+name: 'quoted x'
+<<<
+  [sol] rc=0
+    M 7..31 "  # comment x\n  x: a b c"
+    H 26..31
+    E error
+  [neon] rc=0
+    M 9..31 "# comment x\n  x: a b c"
+    H 26..31
+    E error
+  [opus] rc=0
+    M 9..31 "# comment x\n  x: a b c"
+    H 26..31
+    E error
+--- case 985 pat='1' scope=own sides=kv
+---
+labels:
+  - true
+spec:
+- 1
+héllo:
+  port:
+  - "dq \n x"
+  - env: true
+  - héllo:
+      - env: 0x1F
+      - héllo: 'quoted x'
+        # comment x
+        labels: nginx:1.2
+        port: ~
+        app: a b c
+      - héllo: 'quoted x'
+        image: x
+        labels: 0x1F
+        "a b": a b c
+    app: ~
+  items: "dq \n x"
+
+  héllo: *ref
+  # comment x
+
+  spec: true
+<<<
+  [sol] rc=0
+    M 27..30 "- 1"
+    M 95..104 "env: 0x1F"
+    M 132..177 "        # comment x\n        labels: nginx:1.2"
+    M 265..277 "labels: 0x1F"
+    H 29..30
+    H 100..104
+    H 168..177
+    H 273..277
+    E error
+  [neon] rc=0
+    M 27..30 "- 1"
+    M 95..104 "env: 0x1F"
+    M 140..177 "# comment x\n        labels: nginx:1.2"
+    M 265..277 "labels: 0x1F"
+    H 29..30
+    H 100..104
+    H 168..177
+    H 273..277
+    E error
+  [opus] rc=0
+    M 27..30 "- 1"
+    M 95..104 "env: 0x1F"
+    M 140..177 "# comment x\n        labels: nginx:1.2"
+    M 265..277 "labels: 0x1F"
+    H 29..30
+    H 100..104
+    H 168..177
+    H 273..277
+    E error
+--- case 1128 pat='x' scope=own sides=kv
+
+port:
+  x:
+    env:
+    - 'quoted x'
+    - port: "dq \n x"
+      x: x # not comment?
+    - nginx:1.2
+  env: >
+    first
+
+    text here
+  # comment x
+
+  image:
+    - 0x1F
+    -
+      - x: a b c
+        # comment x
+        héllo: 0x1F
+      -
+        # comment x
+        spec: true
+
+  name:
+    items:
+    -
+      - x: 0x1F  # trailing
+        labels: héllo wörld
+        env: true
+        spec: x  # trailing
+    x:
+      items: 'quoted x'
+      spec: ~
+    port: a b c
+spec: x # not comment?
+<<<
+  [sol] rc=0
+    M 9..101 "x:\n    env:\n    - 'quoted x'\n    - port: \"dq \\n x\"\n      x: x # not comment?\n    - nginx:1.2"
+    M 104..135 "env: >\n    first\n\n    text here"
+    M 164..170 "- 0x1F"
+    M 185..193 "x: a b c"
+    M 194..234 "        # comment x\n        héllo: 0x1F"
+    M 316..323 "x: 0x1F"
+    M 392..399 "spec: x"
+    M 416..456 "x:\n      items: 'quoted x'\n      spec: ~"
+    M 473..480 "spec: x"
+    H 9..10
+    H 27..37
+    H 50..59
+    H 66..67
+    H 69..70
+    H 92..101
+    H 109..135
+    H 166..170
+    H 185..186
+    H 230..234
+    H 316..317
+    H 319..323
+    H 398..399
+    H 416..417
+    H 432..442
+    H 479..480
+  [neon] rc=0
+    M 9..101 "x:\n    env:\n    - 'quoted x'\n    - port: \"dq \\n x\"\n      x: x # not comment?\n    - nginx:1.2"
+    M 104..135 "env: >\n    first\n\n    text here"
+    M 164..170 "- 0x1F"
+    M 185..193 "x: a b c"
+    M 202..234 "# comment x\n        héllo: 0x1F"
+    M 316..323 "x: 0x1F"
+    M 392..399 "spec: x"
+    M 416..456 "x:\n      items: 'quoted x'\n      spec: ~"
+    M 473..480 "spec: x"
+    H 9..10
+    H 27..37
+    H 50..59
+    H 66..67
+    H 69..70
+    H 92..101
+    H 109..135
+    H 166..170
+    H 185..186
+    H 230..234
+    H 316..317
+    H 319..323
+    H 398..399
+    H 416..417
+    H 432..442
+    H 479..480
+  [opus] rc=0
+    M 9..101 "x:\n    env:\n    - 'quoted x'\n    - port: \"dq \\n x\"\n      x: x # not comment?\n    - nginx:1.2"
+    M 104..135 "env: >\n    first\n\n    text here"
+    M 164..170 "- 0x1F"
+    M 185..193 "x: a b c"
+    M 202..234 "# comment x\n        héllo: 0x1F"
+    M 316..323 "x: 0x1F"
+    M 392..399 "spec: x"
+    M 416..456 "x:\n      items: 'quoted x'\n      spec: ~"
+    M 473..480 "spec: x"
+    H 9..10
+    H 27..37
+    H 50..59
+    H 66..67
+    H 69..70
+    H 92..101
+    H 109..135
+    H 166..170
+    H 185..186
+    H 230..234
+    H 316..317
+    H 319..323
+    H 398..399
+    H 416..417
+    H 432..442
+    H 479..480
+--- case 1245 pat='.' scope=p2 sides=v
+image: ~
+env: >
+  x <<<
+  [sol] rc=0
+    M 0..8 "image: ~"
+    M 9..20 "env: >\n  x "
+    H 7..8
+    H 14..20
+  [neon] rc=0
+    M 0..8 "image: ~"
+    M 9..20 "env: >\n  x "
+    H 7..8
+    H 14..20
+  [opus] rc=0
+    M 0..8 "image: ~"
+    M 9..19 "env: >\n  x"
+    H 7..8
+    H 14..19
+--- case 1266 pat='1' scope=own sides=v
+spec: x # not comment?
+# comment x
+name:
+  # comment x
+  "a b": 1
+  x:
+    - 1
+  image:
+    x: 'quoted x'
+    image:
+
+      name: [x, 1]  # trailing
+      spec: {a: x, k: 1, a: x}
+      port: a b c
+      app:
+        items: x
+        héllo: *ref
+        port: 0x1F  # trailing
+    "a b": "dq \n x"
+<<<
+  [sol] rc=0
+    M 41..65 "  # comment x\n  \"a b\": 1"
+    M 75..78 "- 1"
+    M 134..135 "1"
+    M 168..172 "k: 1"
+    H 64..65
+    H 77..78
+    H 134..135
+    H 171..172
+    E error
+  [neon] rc=0
+    M 43..65 "# comment x\n  \"a b\": 1"
+    M 75..78 "- 1"
+    M 134..135 "1"
+    M 168..172 "k: 1"
+    H 64..65
+    H 77..78
+    H 134..135
+    H 171..172
+    E error
+  [opus] rc=0
+    M 43..65 "# comment x\n  \"a b\": 1"
+    M 75..78 "- 1"
+    M 134..135 "1"
+    M 168..172 "k: 1"
+    H 64..65
+    H 77..78
+    H 134..135
+    H 171..172
+    E error
+--- case 1308 pat='x' scope=p9 sides=v
+---
+app: |
+  text here
+    deeper x
+---
+# comme
+t x
+labels: {a: x, k: 1, x: [x, 2]}  # trailing
+name:
+  port: nginx:1.2
+  env: "dq \n x"
+  labels:
+    - spec: héllo wörld
+      name:
+      - 1
+      - name: a b c
+        image: 'quoted x'
+        héllo: "dq \n x"
+      image:
+        name: true
+        items: *ref
+x: ~
+env:
+  -
+    - x: 'quoted x'
+      "a b": 1
+  -
+    - nginx:1.2
+    - ~
+<<<
+  [sol] rc=0
+    M 4..35 "app: |\n  text here\n    deeper x"
+    M 48..58 "t x\nlabels"
+    H 9..35
+    H 48..58
+    E error
+  [neon] rc=0
+    M 4..35 "app: |\n  text here\n    deeper x"
+    M 40..58 "# comme\nt x\nlabels"
+    H 9..35
+    H 48..58
+    E error
+  [opus] rc=0
+    M 4..35 "app: |\n  text here\n    deeper x"
+    M 48..58 "t x\nlabels"
+    H 9..35
+    H 48..58
+    E error
+--- case 1340 pat='1' scope=own sides=kv
+# comment x
+"a b": 0x1F
+name:
+- héllo:
+    app:
+      # comment x
+      héllo: x
+      image: true
+      # comment x
+      labels: 0x1F
+    port:
+      # comment x
+      "a b": 1  # trailing
+      env: x # not comment?
+      port: 1
+  env: |+
+    text here
+- ~
+-
+  - labels: [1, 1, 1]
+    # comment x
+    port: "dq \n x"
+# comment x
+port: nginx:1.2
+<<<
+  [sol] rc=0
+    M 0..23 "# comment x\n\"a b\": 0x1F"
+    M 101..137 "      # comment x\n      labels: 0x1F"
+    M 148..180 "      # comment x\n      \"a b\": 1"
+    M 227..234 "port: 1"
+    M 278..279 "1"
+    M 281..282 "1"
+    M 284..285 "1"
+    M 323..350 "# comment x\nport: nginx:1.2"
+    H 19..23
+    H 133..137
+    H 179..180
+    H 233..234
+    H 278..279
+    H 281..282
+    H 284..285
+    H 341..350
+  [neon] rc=0
+    M 0..23 "# comment x\n\"a b\": 0x1F"
+    M 107..137 "# comment x\n      labels: 0x1F"
+    M 154..180 "# comment x\n      \"a b\": 1"
+    M 227..234 "port: 1"
+    M 278..279 "1"
+    M 281..282 "1"
+    M 284..285 "1"
+    M 323..350 "# comment x\nport: nginx:1.2"
+    H 19..23
+    H 133..137
+    H 179..180
+    H 233..234
+    H 278..279
+    H 281..282
+    H 284..285
+    H 341..350
+  [opus] rc=0
+    M 0..23 "# comment x\n\"a b\": 0x1F"
+    M 107..137 "# comment x\n      labels: 0x1F"
+    M 154..180 "# comment x\n      \"a b\": 1"
+    M 227..234 "port: 1"
+    M 278..279 "1"
+    M 281..282 "1"
+    M 284..285 "1"
+    M 323..350 "# comment x\nport: nginx:1.2"
+    H 19..23
+    H 133..137
+    H 179..180
+    H 233..234
+    H 278..279
+    H 281..282
+    H 284..285
+    H 341..350
+--- case 1353 pat='^x$' scope=p1 sides=v
+héllo:
+  items: 0x1F
+  labels: ~
+app: 1
+labels:
+  port:
+    image: a b c
+    x: true
+  labels: true
+  "a b":
+  - 1
+  - héllo wörld
+  image:
+    name:
+    - 0x1F
+    -
+      -
+        - héllo wörld
+        - a b c
+        - ~
+    -
+      - 'quoted x'
+      - 'quoted x'
+      - x
+    # comment x
+    "a b":
+      env: x
+      "a b":
+        héllo: 'quoted x'
+        port: nginx:1.2
+        labels: 'quoted x'
+      name: x #<<<
+  [sol] rc=0
+    M 234..283 "-\n      - 'quoted x'\n      - 'quoted x'\n      - x"
+    M 284..428 "    # comment x\n    \"a b\":\n      env: x\n      \"a b\":\n        héllo: 'quoted x'\n        port: nginx:1.2\n        labels: 'quoted x'\n      name: x"
+    H 282..283
+    H 322..323
+    H 427..428
+  [neon] rc=0
+    M 234..283 "-\n      - 'quoted x'\n      - 'quoted x'\n      - x"
+    M 288..428 "# comment x\n    \"a b\":\n      env: x\n      \"a b\":\n        héllo: 'quoted x'\n        port: nginx:1.2\n        labels: 'quoted x'\n      name: x"
+    H 282..283
+    H 322..323
+    H 427..428
+  [opus] rc=0
+    M 234..283 "-\n      - 'quoted x'\n      - 'quoted x'\n      - x"
+    M 288..428 "# comment x\n    \"a b\":\n      env: x\n      \"a b\":\n        héllo: 'quoted x'\n        port: nginx:1.2\n        labels: 'quoted x'\n      name: x"
+    H 282..283
+    H 322..323
+    H 427..428
+--- case 1433 pat='nginx' scope=own sides=v
+x:
+  -
+    - port:
+        # comment x
+        x: nginx::.2
+        items: "dq \n x"
+        port: 0x1F
+        name: "dq \n x"
+    -
+      -
+
+        name: a b c
+        image: héllo wörld
+        labels: héllo wörld  # trailing
+      - *ref
+  - 1
+app: {a: 1}
+spec: true<<<
+  [sol] rc=0
+    M 19..59 "        # comment x\n        x: nginx::.2"
+    H 50..59
+    E error
+  [neon] rc=0
+    M 27..59 "# comment x\n        x: nginx::.2"
+    H 50..59
+    E error
+  [opus] rc=0
+    M 27..59 "# comment x\n        x: nginx::.2"
+    H 50..59
+    E error
+--- case 1489 pat='a' scope=p1 sides=kv
+---
+"a b":
+  -
+    # comment x
+    héllo:
+      "a b": x
+      env: héllo wörld
+    spec:
+      env: {}
+      name:
+        - nginx:1.2
+        -
+          # comment x
+          image: *ref
+          labels: x
+          app: 1
+          items: ~
+      spec:
+        -
+          - nginx:1.2
+          - x
+        - héllo wörld
+    "a b":
+    - 0x1F
+    - app: true
+      spec: true
+    - port: 1
+      x: ~
+    image:
+      - 0x1F
+  - 'quoted x'
+  - spec:
+      - true
+      - a b c
+    name:
+      -
+        -
+          - "dq \n x"
+          - héllo wörld
+        -
+          # comment x
+          "a b": 0x1F
+
+          x: x # not comment?
+      - 0x1F
+      - app: 0x1F
+        name: 'quoted x'
+        port: 1
+
+        labels: 'quoted x'
+    x:
+      spec:
+      -
+        - héllo wörld
+      - app: 1
+      port:
+      -
+        - a b c
+        - x # not comment?
+        - "dq \n x"
+      - nginx:1.2
+      - x # not comment?
+      app: 1
+x:
+  -
+    -
+      - items: "dq \n x"
+        env: a b c  # trailing
+        labels: 0x1F
+        héllo: x # not comment?
+      -
+        -
+          - "dq \n x"
+          - x
+        -
+          - *ref
+          - 0x1F
+        - 0x1F
+    - héllo:
+        env: 1
+        "a b": x # not comment?
+      app:
+        # comment x
+        "a b": héllo wörld
+
+        image: "dq \n x"
+        spec: *ref
+app:
+  labels: héllo wörld
+  env: [{a: x}]
+  name: ~
+  héllo:
+    -
+      -
+        - ~
+        -
+          - "dq \n x"
+          - ~
+        - a b c
+      - labels: 0x1F
+        spec: a b c
+        name: 0x1F
+      - spec: *ref
+        x: true
+        "a b": 'quoted x'
+    - héllo:
+        # comment x
+        name: 1
+        labels: héllo wörld
+        image: true
+---
+# comment x
+
+spec: |
+  text here
+  text here
+port:
+-
+  # comment x
+  app: 'quoted x'
+  "a b":
+  - héllo wörld
+  - x # not comment?
+- x
+- x:
+    - image: true
+    - x
+  port:
+  - env: "dq \n x"
+    héllo: *ref
+    port: 'quoted x'
+  - x # not comment?
+env: true
+<<<
+  [sol] rc=0
+    M 15..82 "    # comment x\n    héllo:\n      \"a b\": x\n      env: héllo wörld"
+    H 49..54
+    E error
+  [neon] rc=0
+    M 19..82 "# comment x\n    héllo:\n      \"a b\": x\n      env: héllo wörld"
+    H 49..54
+    E error
+  [opus] rc=0
+    M 19..82 "# comment x\n    héllo:\n      \"a b\": x\n      env: héllo wörld"
+    H 49..54
+    E error
+--- case 1616 pat='x' scope=p1 sides=v
+---
+name:
+  - ~
+---
+app:
+  image:
+    "a b": 1  # trailing
+    # comment x
+    x: [x, 'q']
+    name:
+      spec: ~
+      x: |-
+        text here
+héllo: |
+  x line
+    deeper x
+    deeper x
+env:
+  - port:
+
+      labels:
+        image: nginx:1.2
+      héllo:
+        name: 0x1F  # trailing
+      "a b":
+        labels: *ref
+        image: 1
+  - héllo wörld
+  - name:
+    -
+      -
+        - ~
+        - 0x1F
+      -
+        - 0x1F
+    - 0x1F
+    - "dq \n x"
+    héllo:
+    - 1
+    - 1
+    - héllo wörld
+    items: 'quoted x'
+"a b": {}
+<<<
+  [sol] rc=0
+    M 59..90 "    # comment x\n    x: [x, 'q']"
+    M 95..144 "name:\n      spec: ~\n      x: |-\n        text here"
+    M 145..189 "héllo: |\n  x line\n    deeper x\n    deeper x"
+    M 212..244 "labels:\n        image: nginx:1.2"
+    M 251..277 "héllo:\n        name: 0x1F"
+    H 83..84
+    H 124..144
+    H 153..189
+    H 235..244
+    H 273..277
+    E error
+  [neon] rc=0
+    M 63..90 "# comment x\n    x: [x, 'q']"
+    M 95..144 "name:\n      spec: ~\n      x: |-\n        text here"
+    M 145..189 "héllo: |\n  x line\n    deeper x\n    deeper x"
+    M 212..244 "labels:\n        image: nginx:1.2"
+    M 251..277 "héllo:\n        name: 0x1F"
+    H 83..84
+    H 124..144
+    H 153..189
+    H 235..244
+    H 273..277
+    E error
+  [opus] rc=0
+    M 63..90 "# comment x\n    x: [x, 'q']"
+    M 95..144 "name:\n      spec: ~\n      x: |-\n        text here"
+    M 145..189 "héllo: |\n  x line\n    deeper x\n    deeper x"
+    M 212..244 "labels:\n        image: nginx:1.2"
+    M 251..277 "héllo:\n        name: 0x1F"
+    H 83..84
+    H 124..144
+    H 153..189
+    H 235..244
+    H 273..277
+    E error
+--- case 1788 pat='1' scope=p1 sides=kv
+app:
+  # comment x
+  app:
+  - 0x1F
+  - a b c
+  name:
+    x:
+      - x: x
+        env: true
+      -
+        - ~
+    name: >+
+        deeper x
+    spec:
+
+      héllo: 'quoted x'
+env:
+  - 'quoted x'
+# comment x
+port:
+  # comment x
+  héllo:
+  - labels: [x]
+    name: nginx:1.2
+  - x
+  - nginx:1.2
+  image: "dq \n x"
+  port: ~
+<<<
+  [sol] rc=0
+    M 5..44 "  # comment x\n  app:\n  - 0x1F\n  - a b c"
+    M 215..294 "  # comment x\n  héllo:\n  - labels: [x]\n    name: nginx:1.2\n  - x\n  - nginx:1.2"
+    H 30..34
+    H 265..274
+    H 285..294
+  [neon] rc=0
+    M 7..44 "# comment x\n  app:\n  - 0x1F\n  - a b c"
+    M 217..294 "# comment x\n  héllo:\n  - labels: [x]\n    name: nginx:1.2\n  - x\n  - nginx:1.2"
+    H 30..34
+    H 265..274
+    H 285..294
+  [opus] rc=0
+    M 7..44 "# comment x\n  app:\n  - 0x1F\n  - a b c"
+    M 217..294 "# comment x\n  héllo:\n  - labels: [x]\n    name: nginx:1.2\n  - x\n  - nginx:1.2"
+    H 30..34
+    H 265..274
+    H 285..294
+--- case 1889 pat='x' scope=own sides=kv
+---
+spec:
+- true
+- env: >+
+    first
+      deeper x
+  # comment x
+  port: nginx:1.2
+  # comment x
+  app:
+  - env: 'quoted x'
+    app: a b c
+  name: a b c
+items: >+
+  x line
+
+name: héllo wörld
+<<<
+  [sol] rc=0
+    M 19..51 "env: >+\n    first\n      deeper x"
+    M 52..83 "  # comment x\n  port: nginx:1.2"
+    M 109..124 "env: 'quoted x'"
+    M 154..172 "items: >+\n  x line"
+    H 24..51
+    H 74..83
+    H 114..124
+    H 161..172
+  [neon] rc=0
+    M 19..51 "env: >+\n    first\n      deeper x"
+    M 54..83 "# comment x\n  port: nginx:1.2"
+    M 109..124 "env: 'quoted x'"
+    M 154..172 "items: >+\n  x line"
+    H 24..51
+    H 74..83
+    H 114..124
+    H 161..172
+  [opus] rc=0
+    M 19..51 "env: >+\n    first\n      deeper x"
+    M 54..83 "# comment x\n  port: nginx:1.2"
+    M 109..124 "env: 'quoted x'"
+    M 154..172 "items: >+\n  x line"
+    H 24..51
+    H 74..83
+    H 114..124
+    H 161..172
+--- case 2068 pat='.' scope=own sides=k
+app: "dq \n x"
+env:
+  -
+    # comment x
+    labels: 1
+    "a b": {k: x, k: x}
+    # comment x
+    name:
+      héllo:
+        -
+          - héllo wörld
+          - *ref
+      image: x # not comment?
+      # comment x
+      labels:
+      -
+        - *ref
+        - true
+        - "dq \n x"
+      app:
+        - 0x1F
+  - "dq \n x"
+labels:
+  -
+    - héllo wörld
+  - *ref
+  - "a b": x # not comment?
+<<<
+  [sol] rc=0
+    M 0..14 "app: \"dq \\n x\""
+    M 24..53 "    # comment x\n    labels: 1"
+    M 58..77 "\"a b\": {k: x, k: x}"
+    H 0..3
+    H 44..50
+    H 58..63
+    H 66..67
+    H 72..73
+    E error
+  [neon] rc=0
+    M 0..14 "app: \"dq \\n x\""
+    M 28..53 "# comment x\n    labels: 1"
+    M 58..77 "\"a b\": {k: x, k: x}"
+    H 0..3
+    H 44..50
+    H 58..63
+    H 66..67
+    H 72..73
+    E error
+  [opus] rc=0
+    M 0..14 "app: \"dq \\n x\""
+    M 28..53 "# comment x\n    labels: 1"
+    M 58..77 "\"a b\": {k: x, k: x}"
+    H 0..3
+    H 44..50
+    H 58..63
+    H 66..67
+    H 72..73
+    E error
+--- case 2120 pat='1' scope=own sides=v
+---
+items:
+  "a b":
+    env: true
+    image: [{a: x}]
+  # comment x
+  app: x
+  name:
+    name:
+    - app: nginx:1.2
+      # comment x
+      items: 'quoted x'
+    -
+
+      port: 'quoted x'
+      items: ~
+      x: 0x1F
+    spec:
+      env:
+        # comment x
+        labels: true
+    labels:
+    - 0x1F
+    app:
+      port: x # not comment?
+# comment x
+app:
+  spec: x # not comment?
+  # comment x
+  x: nginx:1.2
+  items:
+    # comment x
+    "a b": |
+      text here
+
+        deeper x
+# comment x
+
+image: x
+# comment x
+"a b": |-
+  first
+---
+héllo:
+  env: x # not comment?
+  image: ['q', 'q', 'q']
+image: héllo wörld
+<<<
+  [sol] rc=0
+    M 101..115 "app: nginx:1.2"
+    M 209..216 "x: 0x1F"
+    M 295..301 "- 0x1F"
+    M 382..410 "  # comment x\n  x: nginx:1.2"
+    H 106..115
+    H 212..216
+    H 297..301
+    H 401..410
+  [neon] rc=0
+    M 101..115 "app: nginx:1.2"
+    M 209..216 "x: 0x1F"
+    M 295..301 "- 0x1F"
+    M 384..410 "# comment x\n  x: nginx:1.2"
+    H 106..115
+    H 212..216
+    H 297..301
+    H 401..410
+  [opus] rc=0
+    M 101..115 "app: nginx:1.2"
+    M 209..216 "x: 0x1F"
+    M 295..301 "- 0x1F"
+    M 384..410 "# comment x\n  x: nginx:1.2"
+    H 106..115
+    H 212..216
+    H 297..301
+    H 401..410
+--- case 2203 pat='a' scope=p9 sides=kv
+x:
+- x # not comment?
+- "dq \n x"
+-
+  - image:
+      # comment x
+<<<
+  [sol] rc=0
+    M 0..64 "x:\n- x # not comment?\n- \"dq \\n x\"\n-\n  - image:\n      # comment x"
+    H 40..45
+  [neon] rc=0
+    M 0..64 "x:\n- x # not comment?\n- \"dq \\n x\"\n-\n  - image:\n      # comment x"
+    H 40..45
+  [opus] rc=0
+    M 0..46 "x:\n- x # not comment?\n- \"dq \\n x\"\n-\n  - image:"
+    H 40..45
+--- case 2361 pat='a' scope=own sides=kv
+-
+  - spec: a b c
+    # comment x
+    image:
+      héllo: ['q', 'q', 1]
+      "a b": 'quoted x'
+  - spec: |-
+      first
+      text here
+      x line
+    # comment x
+
+    env: ~
+  - *ref<<<
+  [sol] rc=0
+    M 6..17 "spec: a b c"
+    M 18..96 "    # comment x\n    image:\n      héllo: ['q', 'q', 1]\n      \"a b\": 'quoted x'"
+    H 12..17
+    H 38..43
+    H 79..84
+    E error
+  [neon] rc=0
+    M 6..17 "spec: a b c"
+    M 22..96 "# comment x\n    image:\n      héllo: ['q', 'q', 1]\n      \"a b\": 'quoted x'"
+    H 12..17
+    H 38..43
+    H 79..84
+    E error
+  [opus] rc=0
+    M 6..17 "spec: a b c"
+    M 22..96 "# comment x\n    image:\n      héllo: ['q', 'q', 1]\n      \"a b\": 'quoted x'"
+    H 12..17
+    H 38..43
+    H 79..84
+    E error
+--- case 2446 pat='^x$' scope=own sides=kv
+# comment x
+image: nginx:1.2
+items:
+  - image:
+      - env: true
+      -
+        # comment x
+        items: x
+        image: 1
+        # comment x
+
+        name: *ref
+        héllo: héllo wörld
+    labels:
+      env: {k: 1, k: x}  # trailing
+      # comment x
+      name:
+        image: 1
+        env: nginx:1.2
+        labels: 'quoted x'
+      labels: >
+        first
+        text here
+      spec: {k: 1, a: 1}
+  -
+    # comment x
+    "a b":
+      héllo: *ref  # trailing
+      app:
+        - port: 'quoted x'
+          app: héllo wörld
+        - 'quoted x'
+    image:
+      # comment x
+      port: >+
+        x line
+          deeper x
+      "a b":
+      - héllo wörld
+      - "dq \n x"
+      name: [x]
+  -
+    # comment x
+    labels:
+      "a b":
+        port: ~
+      items:
+        -
+          - nginx:1.2
+          - true
+          - true
+      app: "dq \n x"
+      env: nginx:1.2
+    héllo: nginx:1.2
+    image: 1
+
+    "a b":
+      name: |-
+        text here
+          deeper x
+      items: [1, x]
+      app: |
+          deeper x
+
+      labels:
+
+        x: *ref
+        items: a b c
+        labels: true<<<
+  [sol] rc=0
+    M 79..116 "        # comment x\r\n        items: x"
+    H 115..116
+    E error
+  [neon] rc=0
+    M 87..116 "# comment x\r\n        items: x"
+    H 115..116
+    E error
+  [opus] rc=0
+    M 87..116 "# comment x\r\n        items: x"
+    H 115..116
+    E error
+--- case 2483 pat='nginx' scope=own sides=kv
+image:
+  -
+    -
+      # comment x
+      héllo: nginx:1.2
+  -
+
+    name: x
+    image:
+    -
+      - spec: "dq \n x"
+
+        name: ~
+    app: x
+env: 'quoted x'<<<
+  [sol] rc=0
+    M 17..58 "      # comment x\n      héllo: nginx:1.2"
+    H 49..58
+  [neon] rc=0
+    M 23..58 "# comment x\n      héllo: nginx:1.2"
+    H 49..58
+  [opus] rc=0
+    M 23..58 "# comment x\n      héllo: nginx:1.2"
+    H 49..58
+--- case 2600 pat='x' scope=p2 sides=kv
+---
+image:
+  - labels: [{a: x}]
+    items: {x: x, k: x}
+  -
+    # comment x
+    spec:
+      - port: true
+        spec: x # not comment?
+      - 1
+    port:
+      # comment x
+      spec:
+
+        port: true
+        "a b": 'quoted x'
+        héllo: nginx:1.2
+      env:
+        - 'quoted x'
+        - héllo wörld
+        -
+          - nginx:1.2
+    "a b":
+      # comment x
+      app:
+        héllo: 'quoted x'
+
+        "a b": *ref
+        app: ~
+      items: héllo wörld
+      x:
+        x: true
+        spec: 0x1F
+    items: héllo wörld
+  -
+    <<<
+  [sol] rc=0
+    M 13..55 "- labels: [{a: x}]\n    items: {x: x, k: x}"
+    M 60..145 "    # comment x\n    spec:\n      - port: true\n        spec: x # not comment?\n      - 1"
+    M 150..345 "port:\n      # comment x\n      spec:\n\n        port: true\n        \"a b\": 'quoted x'\n        héllo: nginx:1.2\n      env:\n        - 'quoted x'\n        - héllo wörld\n        -\n          - nginx:1.2"
+    H 28..29
+    H 44..45
+    H 47..48
+    H 53..54
+    H 119..120
+    H 221..231
+    H 248..257
+    H 279..289
+    H 336..345
+    E error
+  [neon] rc=0
+    M 13..55 "- labels: [{a: x}]\n    items: {x: x, k: x}"
+    M 64..145 "# comment x\n    spec:\n      - port: true\n        spec: x # not comment?\n      - 1"
+    M 150..345 "port:\n      # comment x\n      spec:\n\n        port: true\n        \"a b\": 'quoted x'\n        héllo: nginx:1.2\n      env:\n        - 'quoted x'\n        - héllo wörld\n        -\n          - nginx:1.2"
+    H 28..29
+    H 44..45
+    H 47..48
+    H 53..54
+    H 119..120
+    H 221..231
+    H 248..257
+    H 279..289
+    H 336..345
+    E error
+  [opus] rc=0
+    M 13..55 "- labels: [{a: x}]\n    items: {x: x, k: x}"
+    M 64..145 "# comment x\n    spec:\n      - port: true\n        spec: x # not comment?\n      - 1"
+    M 150..345 "port:\n      # comment x\n      spec:\n\n        port: true\n        \"a b\": 'quoted x'\n        héllo: nginx:1.2\n      env:\n        - 'quoted x'\n        - héllo wörld\n        -\n          - nginx:1.2"
+    H 28..29
+    H 44..45
+    H 47..48
+    H 53..54
+    H 119..120
+    H 221..231
+    H 248..257
+    H 279..289
+    H 336..345
+    E error
+--- case 2610 pat='1' scope=own sides=v
+# comment x
+items:
+  app:
+    name:
+    - "a b": x
+      app: nginx:1.2
+      spec: 1
+      # comment x
+      port: 0x1F
+    - x: nginx:1.2
+      app: x
+    "a b":
+      app: []
+  image:
+    héllo: {k: 1, x: 1}
+    labels:
+    - items: 0x1F
+      spec: nginx:1.2
+      image: *ref
+      # comment x
+      port: héllo wörld
+    - app: 1
+  name:
+    - héllo:
+        app: ~
+      items:
+        spec: *ref
+
+        name: ~
+      labels:
+        app: 0x1F
+        # comment x
+        name: a b c
+        x: héllo wörld
+    - labels:
+      - 1
+      - 1
+    - héllo: {x: 1, x: 1}
+  port: >+
+      deeper x
+
+
+x:
+  - port: héllo wörld
+    labels:
+      spec:
+        - true
+        - 0x1F
+      name: 'quoted x'
+      env: >+
+        text here
+          deeper x
+
+      "a b":
+        x: a b c
+        image: 0x1F
+    spec: *ref
+  -
+    # comment x
+    x: a b c
+  - 'quoted x'
+env: héllo wörld  # trailing
+<<<
+  [sol] rc=0
+    M 57..71 "app: nginx:1.2"
+    M 78..85 "spec: 1"
+    M 86..120 "      # comment x\n      port: 0x1F"
+    M 127..139 "x: nginx:1.2"
+    M 200..204 "k: 1"
+    M 206..210 "x: 1"
+    M 230..241 "items: 0x1F"
+    M 248..263 "spec: nginx:1.2"
+    H 62..71
+    H 84..85
+    H 116..120
+    H 130..139
+    H 203..204
+    H 209..210
+    H 237..241
+    H 254..263
+    E error
+  [neon] rc=0
+    M 57..71 "app: nginx:1.2"
+    M 78..85 "spec: 1"
+    M 92..120 "# comment x\n      port: 0x1F"
+    M 127..139 "x: nginx:1.2"
+    M 200..204 "k: 1"
+    M 206..210 "x: 1"
+    M 230..241 "items: 0x1F"
+    M 248..263 "spec: nginx:1.2"
+    H 62..71
+    H 84..85
+    H 116..120
+    H 130..139
+    H 203..204
+    H 209..210
+    H 237..241
+    H 254..263
+    E error
+  [opus] rc=0
+    M 57..71 "app: nginx:1.2"
+    M 78..85 "spec: 1"
+    M 92..120 "# comment x\n      port: 0x1F"
+    M 127..139 "x: nginx:1.2"
+    M 200..204 "k: 1"
+    M 206..210 "x: 1"
+    M 230..241 "items: 0x1F"
+    M 248..263 "spec: nginx:1.2"
+    H 62..71
+    H 84..85
+    H 116..120
+    H 130..139
+    H 203..204
+    H 209..210
+    H 237..241
+    H 254..263
+    E error
+--- case 2611 pat='^x$' scope=own sides=v
+# comment x
+spec:
+-
+  # comment x
+  items: a b c  # trailing
+  # comment x
+  "a b": 0x1F
+- x # not comment?
+-
+  # comment x
+  image: "dq \n x"
+  items: []
+env:
+  env: nginx:1.2
+
+  items:
+    x: x
+    env:
+      - x # not comment?
+    spec:
+      # comment x
+      name: |+
+        text here
+        x line
+
+      # comment x
+      app: x # not comment?
+      labels: héllo wörld
+  # comment x
+  spec:
+    # comment x
+    héllo: 0x1F  # trailing
+image:
+
+  "a b":
+    - true
+    - app:
+        labels: nginx:1.2
+
+        port: x # not comment?
+      spec: true
+      x: "dq \n x"
+  spec:
+  - items: héllo wörld
+    image:
+    - *ref
+  - 0x1F
+  - labels:
+      - nginx:1.2
+      - env: x
+        # comment x
+        "a b": a b c
+        héllo: 'quoted x'
+        # comment x
+        items: true
+    name:
+    - 'quoted x'
+    - héllo: nginx:1.2
+      labels: 0x1F
+      app: *ref
+    x: {}
+
+    env: a b c
+  x:
+    # comment x
+    "a b": x # not comment?
+    labels:
+      # comment x
+
+      x:
+        items: 'quoted x'
+    name:
+      labels: "dq \n x"
+  labels:
+    items:
+      image: x # not comment?
+      env: "dq \n x"
+    image:
+      # comment x
+      port:
+        x: a b c
+        spec: x # not comment?
+      labels: true
+<<<
+  [sol] rc=0
+    M 89..92 "- x"
+    M 191..195 "x: x"
+    M 211..214 "- x"
+    M 307..337 "      # comment x\n      app: x"
+    M 522..529 "port: x"
+    H 91..92
+    H 194..195
+    H 213..214
+    H 336..337
+    H 528..529
+    E error
+  [neon] rc=0
+    M 89..92 "- x"
+    M 191..195 "x: x"
+    M 211..214 "- x"
+    M 313..337 "# comment x\n      app: x"
+    M 522..529 "port: x"
+    H 91..92
+    H 194..195
+    H 213..214
+    H 336..337
+    H 528..529
+    E error
+  [opus] rc=0
+    M 89..92 "- x"
+    M 191..195 "x: x"
+    M 211..214 "- x"
+    M 313..337 "# comment x\n      app: x"
+    M 522..529 "port: x"
+    H 91..92
+    H 194..195
+    H 213..214
+    H 336..337
+    H 528..529
+    E error
+--- case 2616 pat='.' scope=own sides=v
+---
+spec: ['q']
+app: {k: x}
+---
+image: |+
+  text here
+héllo:
+  labels:
+  - nginx:1.2
+x:
+  "a b":
+  - héllo wörld
+  - 1
+  name: true
+  port: |
+    x line
+      deeper x
+
+port:
+  # comment x
+  items: x
+  env:
+    "a b":
+    - *ref
+    labels:
+      - *ref
+      - "a b": true<<<
+  [sol] rc=0
+    M 11..14 "'q'"
+    M 22..26 "k: x"
+    M 32..53 "image: |+\n  text here"
+    M 74..85 "- nginx:1.2"
+    M 100..115 "- héllo wörld"
+    M 118..121 "- 1"
+    M 124..134 "name: true"
+    M 137..170 "port: |\n    x line\n      deeper x"
+    M 178..202 "  # comment x\n  items: x"
+    H 11..14
+    H 25..26
+    H 39..53
+    H 76..85
+    H 102..115
+    H 120..121
+    H 130..134
+    H 143..170
+    H 201..202
+    E error
+  [neon] rc=0
+    M 11..14 "'q'"
+    M 22..26 "k: x"
+    M 32..53 "image: |+\n  text here"
+    M 74..85 "- nginx:1.2"
+    M 100..115 "- héllo wörld"
+    M 118..121 "- 1"
+    M 124..134 "name: true"
+    M 137..170 "port: |\n    x line\n      deeper x"
+    M 180..202 "# comment x\n  items: x"
+    H 11..14
+    H 25..26
+    H 39..53
+    H 76..85
+    H 102..115
+    H 120..121
+    H 130..134
+    H 143..170
+    H 201..202
+    E error
+  [opus] rc=0
+    M 11..14 "'q'"
+    M 22..26 "k: x"
+    M 32..53 "image: |+\n  text here"
+    M 74..85 "- nginx:1.2"
+    M 100..115 "- héllo wörld"
+    M 118..121 "- 1"
+    M 124..134 "name: true"
+    M 137..170 "port: |\n    x line\n      deeper x"
+    M 180..202 "# comment x\n  items: x"
+    H 11..14
+    H 25..26
+    H 39..53
+    H 76..85
+    H 102..115
+    H 120..121
+    H 130..134
+    H 143..170
+    H 201..202
+    E error
+disagreements: {'sol': 62, 'opus': 4, 'neon': 1} classes: {'with error': 41, 'valid': 26} of 4000

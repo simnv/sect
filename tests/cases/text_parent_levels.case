@@ -1,0 +1,164 @@
+Parent levels: -pp, -pN, --parent=N (spec 3 and 4.3).
+=== two p select the grandparent
+--- args
+-pp
+^   d
+--- input
+a
+ b
+  c
+   d
+   e
+  f
+ g
+h
+--- expected
+ b
+  c
+   d
+   e
+  f
+=== level as attached digits
+--- args
+-p2
+^   d
+--- input
+a
+ b
+  c
+   d
+ g
+--- expected
+ b
+  c
+   d
+=== level as long option value
+--- args
+--parent=3
+^   d
+--- input
+a
+ b
+  c
+   d
+ g
+h
+--- expected
+a
+ b
+  c
+   d
+ g
+=== fewer ancestors than the level select the top
+--- args
+-p9
+^  c
+--- input
+x
+a
+ b
+  c
+ d
+e
+--- expected
+a
+ b
+  c
+ d
+=== no parent with a level selects the own section
+--- args
+-pp
+^a
+--- input
+a
+ b
+c
+--- expected
+a
+ b
+=== a separate word is the pattern, not the level
+--- args
+-p
+2
+--- input
+a
+ b 2
+c
+--- expected
+a
+ b 2
+=== level with combined short options and line numbers
+--- args
+-np2
+d
+--- input
+a
+ b
+  c
+   d
+--- expected
+2- b
+3-  c
+4:   d
+=== level with count
+--- args
+-c
+--parent=2
+x
+--- input
+a
+ b
+  x
+ c
+  x
+d
+ e
+  x
+--- expected
+2
+=== level with invert
+--- args
+-v
+-pp
+x
+--- input
+a
+ b
+  x
+ c
+d
+--- expected
+d
+=== top wins over a parent level
+--- args
+-p2
+-t
+z
+--- input
+a
+ b
+  c
+   z
+--- expected
+a
+ b
+  c
+   z
+=== level zero is a usage error
+--- args
+-p0
+x
+--- input
+x
+--- expected
+--- status
+2
+=== level above 255 is a usage error
+--- args
+--parent=256
+x
+--- input
+x
+--- expected
+--- status
+2

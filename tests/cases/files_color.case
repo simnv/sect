@@ -1,0 +1,150 @@
+Files-with-matches (-l) and color option contracts (spec 3 and 5).
+=== files-with-matches prints stdin label on match
+--- args
+-l
+^b
+--- input
+a
+b
+ c
+--- expected
+(standard input)
+=== files-with-matches exits 1 with no match
+--- args
+-l
+zzz
+--- input
+a
+b
+--- expected
+--- status
+1
+=== files-with-matches respects exclude removing all selected lines
+--- args
+-l
+-e
+a
+--exclude
+.
+--- input
+a
+ b
+--- expected
+--- status
+1
+=== files-with-matches respects include keeping a later line
+--- args
+-l
+-e
+^a
+--include
+keep
+--- input
+a 1
+ drop
+a 2
+ keep
+--- expected
+(standard input)
+=== files-with-matches works with invert
+--- args
+-l
+-v
+^a
+--- input
+a
+ b
+c
+--- expected
+(standard input)
+=== files-with-matches with invert exits 1 when everything is excluded
+--- args
+-l
+-v
+^a
+--- input
+a
+ b
+--- expected
+--- status
+1
+=== files-with-matches works with parent and top
+--- args
+--files-with-matches
+-p
+leaf
+--- input
+root
+ mid
+  leaf
+--- expected
+(standard input)
+=== files-with-matches wins over count and line-number
+--- args
+-l
+-c
+-n
+^a
+--- input
+a
+ b
+--- expected
+(standard input)
+=== files-with-matches with range filters
+--- args
+-l
+--begin
+START
+--until
+END
+-e
+needle
+--- input
+needle
+START
+other
+END
+needle
+--- expected
+--- status
+1
+=== color auto never emits color into a pipe
+--- args
+--color=auto
+a
+--- input
+a
+ b
+--- expected
+a
+ b
+=== color never emits no escapes
+--- args
+--color
+never
+a
+--- input
+a
+ b
+--- expected
+a
+ b
+=== invalid color mode is a usage error
+--- args
+--color=maybe
+a
+--- input
+a
+--- expected
+--- status
+2
+=== invalid glob syntax is a usage error
+--- args
+-g
+[abc
+a
+--- input
+a
+--- expected
+--- status
+2

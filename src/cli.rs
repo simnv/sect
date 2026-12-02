@@ -2,7 +2,13 @@
 
 use std::ffi::OsString;
 
+use encoding_rs::Encoding;
+
+use crate::color::ColorChoice;
+use crate::encoding;
 use crate::text::Select;
+
+pub use crate::encoding::OutputEncoding;
 
 /// Input format (`-f`). Only text mode exists in this milestone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -19,6 +25,7 @@ pub struct Config {
     pub patterns: Vec<String>,
     pub ignore_case: bool,
     pub fixed_strings: bool,
+    pub cisco: bool,
     pub select: Select,
     pub invert: bool,
     pub count: bool,
@@ -28,9 +35,17 @@ pub struct Config {
     pub exclude: Vec<String>,
     pub line_number: bool,
     pub tab_width: usize,
+    /// Flush the output after each line (`--line-buffered`).
+    pub line_buffered: bool,
     pub format: Format,
+    pub recursive: bool,
+    pub globs: Vec<String>,
+    pub files_with_matches: bool,
+    pub encoding: Option<&'static Encoding>,
+    pub output_encoding: Option<OutputEncoding>,
     pub no_filename: bool,
-    /// Input operands. Empty: stdin. `-` is stdin.
+    pub color: ColorChoice,
+    /// Input operands. Empty: stdin (or current directory with `-r`). `-` is stdin.
     pub files: Vec<OsString>,
 }
 
@@ -40,6 +55,7 @@ impl Default for Config {
             patterns: Vec::new(),
             ignore_case: false,
             fixed_strings: false,
+            cisco: false,
             select: Select::Own,
             invert: false,
             count: false,
@@ -48,9 +64,16 @@ impl Default for Config {
             include: Vec::new(),
             exclude: Vec::new(),
             line_number: false,
-            tab_width: 8,
+            tab_width: 4,
+            line_buffered: false,
             format: Format::Auto,
+            recursive: false,
+            globs: Vec::new(),
+            files_with_matches: false,
+            encoding: None,
+            output_encoding: None,
             no_filename: false,
+            color: ColorChoice::Auto,
             files: Vec::new(),
         }
     }
@@ -59,9 +82,10 @@ impl Default for Config {
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
-    Run(Config),
+    Run(Box<Config>),
     Help,
     Version,
+    EncodingList,
 }
 
 pub const USAGE: &str = "\
@@ -76,7 +100,9 @@ Options:
   -e, --regexp RE        Section pattern (repeatable; a line matches if one matches)
   -i, --ignore-case      Match without case
   -F, --fixed-strings    Patterns are literal strings
-  -p, --parent           Select the section of the parent of each match
+      --cisco            Use Cisco regex boundaries (_)
+  -p, --parent[=N]       Select the section of the ancestor N levels up of each
+                         match (default 1; -pp is 2, -p3 is 3)
   -t, --top              Select the top-level section of each match
   -v, --invert           Print all lines except the selected sections
   -c, --count            Print only the number of selected sections
@@ -85,9 +111,18 @@ Options:
       --include RE       After selection, keep only the lines that match RE
       --exclude RE       After selection, drop the lines that match RE
   -n, --line-number      Prefix each line with its line number
-      --tab-width N      Width of a tab for indentation (default 8)
+      --tab-width N      Width of a tab for indentation, 1 to 255 (default 4)
+      --line-buffered    Flush the output after each line
   -f, --format FMT       Input format: auto (default) or text
+  -r, --recursive        Walk directory operands (obeys .gitignore, skips hidden and binary)
+  -g, --glob GLOB        With -r: include or exclude (!GLOB) paths (repeatable)
+  -l, --files-with-matches
+                         Print only the names of files with a selection
+      --encoding ENC     Input encoding (default auto; 'list' prints names)
+      --output-encoding ENC
+                         Output encoding, or 'same' to use the input encoding
       --no-filename      Do not print file headers
+      --color WHEN       When to use color: auto (default), always or never
   -h, --help             Print this help
       --version          Print the version
 
@@ -105,14 +140,28 @@ where
 
     let mut cfg = Config::default();
     let mut positional: Vec<OsString> = Vec::new();
-    let (mut parent, mut top) = (false, false);
+    // Sum of the parent levels (spec 3: each -p adds one, -pN and
+    // --parent=N add N).
+    let mut parent: u32 = 0;
+    let mut top = false;
+    let args = split_parent_levels(args.into_iter().map(Into::into).collect());
     let mut parser = lexopt::Parser::from_args(args);
     while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
         match arg {
             Short('e') | Long("regexp") => cfg.patterns.push(text(parser.value())?),
             Short('i') | Long("ignore-case") => cfg.ignore_case = true,
             Short('F') | Long("fixed-strings") => cfg.fixed_strings = true,
-            Short('p') | Long("parent") => parent = true,
+            Long("cisco") => {
+                no_value(&mut parser, "--cisco")?;
+                cfg.cisco = true;
+            }
+            Short('p') => parent += 1,
+            Long("parent") => {
+                parent += match parser.optional_value() {
+                    None => 1,
+                    Some(value) => level(&text(Ok(value))?)?,
+                };
+            }
             Short('t') | Long("top") => top = true,
             Short('v') | Long("invert") => cfg.invert = true,
             Short('c') | Long("count") => cfg.count = true,
@@ -123,11 +172,11 @@ where
             Short('n') | Long("line-number") => cfg.line_number = true,
             Long("tab-width") => {
                 let value = text(parser.value())?;
-                cfg.tab_width = match value.parse::<usize>() {
-                    Ok(n) if n > 0 => n,
+                cfg.tab_width = match value.parse::<u8>() {
+                    Ok(n) if n > 0 => usize::from(n),
                     _ => {
                         return Err(format!(
-                            "invalid tab width '{value}': use a number of 1 or more"
+                            "invalid tab width '{value}': use a number from 1 to 255"
                         ));
                     }
                 };
@@ -147,14 +196,38 @@ where
                     }
                 };
             }
+            Short('r') | Long("recursive") => cfg.recursive = true,
+            Short('g') | Long("glob") => cfg.globs.push(text(parser.value())?),
+            Short('l') | Long("files-with-matches") => cfg.files_with_matches = true,
+            Long("color" | "colour") => cfg.color = ColorChoice::parse(&text(parser.value())?)?,
+            Long("encoding") => {
+                let name = text(parser.value())?;
+                cfg.encoding = match name.as_str() {
+                    "auto" => None,
+                    "list" => return Ok(Action::EncodingList),
+                    _ => Some(encoding::named("--encoding", &name)?),
+                };
+            }
+            Long("output-encoding") => {
+                let name = text(parser.value())?;
+                cfg.output_encoding = Some(if name == "same" {
+                    OutputEncoding::Same
+                } else {
+                    OutputEncoding::Named(encoding::named("--output-encoding", &name)?)
+                });
+            }
             Long("no-filename") => cfg.no_filename = true,
-            Short('h') | Long("help") => return Ok(Action::Help),
-            Long("version") => return Ok(Action::Version),
-            Short('r' | 'g' | 'l' | 'o' | 'k' | 'V')
-            | Long(
-                "recursive" | "glob" | "files-with-matches" | "color" | "colour" | "encoding"
-                | "cisco" | "output" | "key" | "value",
-            ) => {
+            Long("line-buffered") => cfg.line_buffered = true,
+            Short('h') => return Ok(Action::Help),
+            Long("help") => {
+                no_value(&mut parser, "--help")?;
+                return Ok(Action::Help);
+            }
+            Long("version") => {
+                no_value(&mut parser, "--version")?;
+                return Ok(Action::Version);
+            }
+            Short('o' | 'k' | 'V') | Long("output" | "key" | "value") => {
                 let name = match arg {
                     Short(c) => format!("-{c}"),
                     Long(l) => format!("--{l}"),
@@ -166,10 +239,16 @@ where
             _ => return Err(arg.unexpected().to_string()),
         }
     }
+    if cfg.cisco && cfg.fixed_strings {
+        return Err("--cisco cannot be used with --fixed-strings (-F)".into());
+    }
+    if parent > 255 {
+        return Err(format!("parent level {parent} is too large: use 1 to 255"));
+    }
     cfg.select = if top {
         Select::Top
-    } else if parent {
-        Select::Parent
+    } else if parent > 0 {
+        Select::Parent(parent as u8)
     } else {
         Select::Own
     };
@@ -184,7 +263,112 @@ where
         cfg.patterns.push(text(Ok(pattern))?);
     }
     cfg.files = operands.collect();
-    Ok(Action::Run(cfg))
+    Ok(Action::Run(Box::new(cfg)))
+}
+
+/// A parent level: a number from 1 to 255.
+fn level(value: &str) -> Result<u32, String> {
+    match value.parse::<u8>() {
+        Ok(n) if n > 0 => Ok(u32::from(n)),
+        _ => Err(format!(
+            "invalid parent level '{value}': use a number from 1 to 255"
+        )),
+    }
+}
+
+/// Short options that take a value: the rest of their word, or the next
+/// argument, is the value.
+const SHORT_WITH_VALUE: &[char] = &['e', 'f', 'g', 'o'];
+
+/// Long options that take a value (as the next argument if there is no `=`).
+const LONG_WITH_VALUE: &[&str] = &[
+    "--regexp",
+    "--begin",
+    "--until",
+    "--include",
+    "--exclude",
+    "--tab-width",
+    "--format",
+    "--glob",
+    "--color",
+    "--colour",
+    "--encoding",
+    "--output",
+    "--output-encoding",
+];
+
+/// Rewrites a short `p` with attached digits (`-p2`, `-vp3n`) as
+/// `--parent=N`, because `lexopt` does not split digits from a short option.
+/// Values of options (`-ep2`, `-e -p2`) and the arguments after `--` stay
+/// unchanged.
+fn split_parent_levels(args: Vec<OsString>) -> Vec<OsString> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let Some(word) = arg.to_str() else {
+            out.push(arg);
+            continue;
+        };
+        if word == "--" {
+            out.push(arg);
+            out.extend(args.by_ref());
+            break;
+        }
+        if word.starts_with("--") {
+            let takes_value = !word.contains('=') && LONG_WITH_VALUE.contains(&word);
+            out.push(arg);
+            if takes_value {
+                out.extend(args.next());
+            }
+            continue;
+        }
+        if !word.starts_with('-') || word.len() < 2 {
+            out.push(arg);
+            continue;
+        }
+        let chars: Vec<char> = word[1..].chars().collect();
+        let mut cluster = String::from("-");
+        let mut i = 0;
+        let mut value_follows = false;
+        while i < chars.len() {
+            let c = chars[i];
+            if SHORT_WITH_VALUE.contains(&c) {
+                cluster.extend(&chars[i..]);
+                value_follows = i + 1 == chars.len();
+                break;
+            }
+            let digits = chars[i + 1..]
+                .iter()
+                .take_while(|d| d.is_ascii_digit())
+                .count();
+            if c == 'p' && digits > 0 {
+                if cluster.len() > 1 {
+                    out.push(OsString::from(std::mem::replace(&mut cluster, "-".into())));
+                }
+                let level: String = chars[i + 1..i + 1 + digits].iter().collect();
+                out.push(OsString::from(format!("--parent={level}")));
+                i += 1 + digits;
+                continue;
+            }
+            cluster.push(c);
+            i += 1;
+        }
+        if cluster.len() > 1 {
+            out.push(OsString::from(cluster));
+        }
+        if value_follows {
+            out.extend(args.next());
+        }
+    }
+    out
+}
+
+/// `--help=x` and `--version=x` are usage errors (spec 3).
+fn no_value(parser: &mut lexopt::Parser, name: &str) -> Result<(), String> {
+    match parser.optional_value() {
+        Some(_) => Err(format!("option '{name}' takes no value")),
+        None => Ok(()),
+    }
 }
 
 /// An option value or pattern as UTF-8 text.
@@ -201,7 +385,7 @@ mod tests {
 
     fn run(args: &[&str]) -> Config {
         match parse(args) {
-            Ok(Action::Run(c)) => c,
+            Ok(Action::Run(c)) => *c,
             other => panic!("{other:?}"),
         }
     }
@@ -239,7 +423,7 @@ mod tests {
             "-z",
         ]);
         assert!(c.invert && c.line_number);
-        assert_eq!(c.select, Select::Parent);
+        assert_eq!(c.select, Select::Parent(1));
         assert_eq!(c.patterns, ["x", "y"]);
         assert_eq!(c.tab_width, 4);
         assert_eq!(c.format, Format::Text);
@@ -247,6 +431,68 @@ mod tests {
         assert_eq!(run(&["-p", "-t", "x"]).select, Select::Top);
         assert_eq!(run(&["-e", "-x"]).patterns, ["-x"]);
         assert_eq!(run(&["--", "-x"]).patterns, ["-x"]);
+    }
+
+    #[test]
+    fn parent_levels() {
+        let level = |args: &[&str]| run(args).select;
+        assert_eq!(level(&["-p", "x"]), Select::Parent(1));
+        assert_eq!(level(&["-pp", "x"]), Select::Parent(2));
+        assert_eq!(level(&["-ppp", "x"]), Select::Parent(3));
+        assert_eq!(level(&["-p", "-p", "x"]), Select::Parent(2));
+        assert_eq!(level(&["-p2", "x"]), Select::Parent(2));
+        assert_eq!(level(&["-p17", "x"]), Select::Parent(17));
+        assert_eq!(level(&["-vp3n", "x"]), Select::Parent(3));
+        assert_eq!(level(&["--parent", "x"]), Select::Parent(1));
+        assert_eq!(level(&["--parent=2", "x"]), Select::Parent(2));
+        assert_eq!(level(&["--parent=255", "x"]), Select::Parent(255));
+        assert_eq!(level(&["-p255", "x"]), Select::Parent(255));
+        assert_eq!(level(&["-t", "-pp", "x"]), Select::Top);
+        let c = run(&["-vp3n", "x"]);
+        assert!(c.invert && c.line_number);
+        // A separate word is never the level.
+        let c = run(&["-p", "2", "file"]);
+        assert_eq!(c.select, Select::Parent(1));
+        assert_eq!(c.patterns, ["2"]);
+        assert_eq!(c.files, ["file"]);
+        let c = run(&["--parent", "2"]);
+        assert_eq!(c.patterns, ["2"]);
+        // Digits after a value option are its value.
+        assert_eq!(run(&["-ep2"]).patterns, ["p2"]);
+        assert_eq!(run(&["-e", "-p2"]).patterns, ["-p2"]);
+        assert_eq!(run(&["--regexp", "-p2"]).patterns, ["-p2"]);
+        assert_eq!(run(&["--", "-p2"]).patterns, ["-p2"]);
+        let e = parse(["-fp2", "-e", "x"]).unwrap_err();
+        assert!(e.contains("format 'p2'"), "-f takes the value p2: {e}");
+    }
+
+    #[test]
+    fn parent_level_errors() {
+        for args in [
+            &["-p0", "x"][..],
+            &["-p256", "x"],
+            &["--parent=0", "x"],
+            &["--parent=256", "x"],
+            &["--parent=x", "x"],
+            &["--parent=", "x"],
+            &["-p200", "-p100", "x"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn default_tab_width_is_four() {
+        assert_eq!(run(&["x"]).tab_width, 4);
+    }
+
+    #[test]
+    fn last_begin_and_until_are_used() {
+        let c = run(&["--begin", "a", "--begin=b", "--until", "c", "--until", "d"]);
+        assert_eq!(c.begin.as_deref(), Some("b"));
+        assert_eq!(c.until.as_deref(), Some("d"));
+        assert!(run(&["--line-buffered", "x"]).line_buffered);
+        assert_eq!(run(&["--tab-width", "255", "x"]).tab_width, 255);
     }
 
     #[test]
@@ -264,15 +510,43 @@ mod tests {
             &["-x", "p"],
             &["--tab-width", "0", "p"],
             &["--tab-width", "z", "p"],
+            &["--tab-width", "256", "p"],
+            &["--help=x"],
+            &["--version=1"],
             &["-f", "json", "p"],
             &["-f", "csv", "p"],
-            &["-r", "p"],
-            &["--cisco", "p"],
-            &["--color=never", "p"],
+            &["--cisco", "-F", "p"],
+            &["--color=yes", "p"],
+            &["--color"],
+            &["-g"],
             &["-c=1", "p"],
             &["-e"],
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn recursion_globs_files_and_color_options() {
+        let c = run(&[
+            "-rl",
+            "-g",
+            "*.cfg",
+            "--glob=!*.bak",
+            "--color=always",
+            "pat",
+            "dir",
+        ]);
+        assert!(c.recursive);
+        assert!(c.files_with_matches);
+        assert_eq!(c.globs, ["*.cfg", "!*.bak"]);
+        assert_eq!(c.color, ColorChoice::Always);
+        assert_eq!(c.patterns, ["pat"]);
+        assert_eq!(c.files, ["dir"]);
+
+        assert_eq!(run(&["--colour", "never", "pat"]).color, ColorChoice::Never);
+        assert_eq!(run(&["--color", "auto", "pat"]).color, ColorChoice::Auto);
+        assert_eq!(run(&["pat"]).color, ColorChoice::Auto);
+        assert_eq!(run(&["-gp2", "-e", "x"]).globs, ["p2"]);
     }
 }

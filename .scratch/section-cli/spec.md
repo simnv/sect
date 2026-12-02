@@ -40,7 +40,7 @@ sect [OPTIONS] (-e PATTERN | --begin RE | --until RE | --include RE | --exclude 
 | `--include RE` | After section selection, keep only lines that match RE. Repeatable (any). |
 | `--exclude RE` | After section selection, drop lines that match RE. Repeatable (any). |
 | `-n, --line-number` | Prefix each line with its input line number (see 4.6). |
-| `--tab-width N` | Width of a tab for indentation, 1 to 255. Default 8. |
+| `--tab-width N` | Width of a tab for indentation, 1 to 255. Default 4. |
 | `--line-buffered` | Flush the output after each line (for `tail -f \| sect ... \| other`). |
 | `-f, --format FMT` | `auto` (default), `text`, `json`, `jsonl`, `yaml`, `toml`, `xml`. |
 | `-k, --key` / `-V, --value` | Structured formats: test only keys / only scalar values. |
@@ -131,6 +131,17 @@ Default mode and `-v` in default mode use constant memory (plus pending blank li
 - `--encoding NAME` overrides the detection. The names are those of the WHATWG Encoding Standard as the `encoding_rs` crate implements them (about 40 encodings with their usual aliases, for example `cp1251`, `windows-1251`, `koi8-r`, `cp866`/`ibm866`, `latin1`, `shift_jis`, `euc-jp`, `gbk`, `gb18030`, `big5`, `euc-kr`). The system `iconv` library is not used: the binary stays static and equal on all platforms. An unknown name is a usage error that lists the supported names. `--encoding list` prints the names.
 - With a named encoding other than UTF-8, the input is decoded, patterns match the decoded text (so a Cyrillic pattern finds text in a `cp1251` file), and the output is UTF-8. A byte sequence that is not valid in the encoding becomes U+FFFD.
 - `--output-encoding NAME` encodes the output in NAME. `same` means the encoding of the input (the detected or named one), so a `cp1251` or UTF-16 file comes out in its own encoding. Default without the option: decoded input gives UTF-8, byte-path input is copied unchanged. `--output-encoding` on byte-path input treats the input as UTF-8. A character that the output encoding cannot hold becomes `?`. UTF-16 output starts with a byte-order mark. File headers and counts are written in the output encoding too.
+- Rulings after the issue 03 review:
+  - `--output-encoding same` on byte-path input (no decoding) copies the bytes unchanged: no validation and no encoder.
+  - With `same`, the output has a byte-order mark if and only if the input had one (UTF-16 and UTF-8), so a round trip is byte-equal. With a named UTF-16 output encoding, the output starts with a mark.
+  - The round trip with `same` is byte-equal for input that is valid and canonical in the WHATWG encoding. Other input (for example non-canonical Shift_JIS or Big5 extension bytes) can differ.
+  - The output of one run has one encoding. With `same` and more than one input, it is the encoding of the first input that is read; later inputs are converted to it. At most one byte-order mark, at the start of the output.
+  - `--encoding` wins over a byte-order mark, with two exceptions: a UTF-16 mark of the other byte order wins over a named UTF-16 encoding, and a leading UTF-8 mark is skipped when a legacy encoding is named.
+  - Only an incomplete UTF-16 unit at the end is an error. Other incomplete sequences are invalid data and become U+FFFD.
+  - With `--output-encoding`, file names in headers and counts are encoded too (a name that is not valid UTF-8 gets U+FFFD or `?`).
+  - `latin1` and `iso-8859-1` mean windows-1252, as in the WHATWG standard; bytes 0x80 to 0x9F differ from `iconv -f ISO-8859-1`. The label `utf-16` means little-endian.
+  - The name `replacement` is not accepted. `--encoding list` prints one canonical name on each line, followed by its aliases separated by spaces (the format of `iconv -l`).
+  - Windows console: output that is not UTF-8 cannot go to a console; this is a write error that names redirection. Handled in the Windows task.
 - Without `--encoding`, there is no guess of legacy encodings: input without a byte-order mark stays on the byte path. ASCII patterns then still work on all ASCII-compatible encodings.
 
 ## 6. Format detection
@@ -148,6 +159,26 @@ A format that is not implemented yet in the current milestone is processed as `t
 - `-v` is the input without the selected members (byte ranges removed; the result is not always a valid document).
 - `-c` counts the selected members that are not inside another selected member.
 - `--include` / `--exclude` filter the output lines.
+- A structured member that starts in the middle of a line and has more than one line (for example `a` in `- a:` followed by deeper lines) is printed with spaces up to the column of its start before its first line, so the indentation of the block stays correct.
+- JSON acceptance: the RFC 8259 grammar. No limit on the length of a number. A lone surrogate escape (`\\uD800`) is accepted and is U+FFFD in the text given to the pattern. A UTF-8 byte-order mark at the start is skipped. Duplicate keys are each tested. Bytes that are not valid UTF-8 inside a string are an error.
+- The document root is not a container: `-p` and `-t` stop at the children of the root (for XML: the child elements of the root element). Only a match on the root itself selects the root. `-p` with a level that is larger than the depth gives the same result as `-t`.
+- TOML table member: the header, its own lines, and all its sub-table sections (`[a.b]`, `[[a.c]]`) wherever they are in the file. This one definition applies to a match on a header, to each `-p` level and to `-t`; `-p` on a key in a table selects that table member. A dotted pair `a.b.c = 1` is one member. Comment lines directly above a key or header belong to it; a comment run with no blank line between two sections belongs to the next header; comment lines above an array item do not belong to the item.
+- XML acceptance: a well-formed document of XML 1.0 or 1.1. The DOCTYPE is skipped: its content is not checked and no declaration in it is read. The five predefined entities and character references are decoded. A reference to another entity is not an error when the document has a DOCTYPE: the text given to the pattern holds the reference as written (`&name;`); with no DOCTYPE it is an error. The content of the XML declaration and of processing instructions is not checked.
+- XML text: a text run is trimmed of space, tab, CR and LF on the raw bytes (so `&#32;` stays), and the hit is the trimmed raw span. CDATA, a comment or a processing instruction ends a run: `<a>foo<![CDATA[bar]]>baz</a>` has three scalars. CDATA content is tested as written.
+- Encoding of structured input: the engines read UTF-8. The integration layer looks at the byte-order mark, at `--encoding`, and for XML at the `encoding` of the XML declaration, and converts other encodings before the engine runs (the output is then UTF-8 unless `--output-encoding` says otherwise).
+- YAML rules (after the issue 06 competition; the Opus engine was selected):
+  - Leading comments: comment lines directly above a key or a block `-` at the same column, with no blank line between, belong to that member or item, in block context only. The member then starts at the `#` of the first comment line. The first key in `- key: v` cannot own comment lines.
+  - Trailing comments: comment lines inside a block member that are indented deeper than its key belong to the member, also at its end.
+  - Empty values (`key:`) are tested as the empty string, with a zero-width hit after the `:`. `~` and `null` are tested as written.
+  - Complex keys (`? [a, b]`, `{a: 1}: v`) have no special rule: their scalars are tested as items and members of their own collection, and the outer pair is their container.
+  - A pair in a flow sequence (`[a: 1]`) is a member inside the item.
+  - Block scalar: the member goes from the key to the last byte of the last content line (a line with content beyond the block indentation, a tab included); no trailing blank lines, also with `|+`. An empty block scalar ends after its header.
+  - Root scalar: the range is the scalar token only.
+  - An anchor or tag before a key or value is in the member range and never in a hit. Anchors belong to one document: an alias to an anchor of an earlier document is an error. An alias is tested as `*name`.
+  - Text for the pattern: line breaks inside a scalar are LF also for CRLF input; folding as YAML defines it.
+  - The implicit key limit is 1024 characters (not bytes), in block context and for a pair in a flow sequence only.
+  - Characters that YAML prohibits (for example unescaped C1 controls) are an error at their byte.
+  - On a syntax error, members that are complete before the error are kept (`[yes, @]` keeps `yes`).
 - JSON Lines: each line is one document. Memory is constant for input of any size.
 - A parse error: print what was selected before the error, write `sect: FILE:LINE:COL: message` to stderr, exit code 2. The message names `-f text`.
 - Recommended parsers (see `research/03-rust-tech.md`): `jiter` for JSON, `saphyr-parser` with a character-to-byte mapping for YAML, `toml_parser` for TOML, `quick-xml` for XML. No full DOM where the parser permits it.

@@ -32,15 +32,30 @@
 //!   (`1` is the direct container). With fewer than `n` containers, the
 //!   outermost one; with no container, the matched member itself. [`Scope::Top`]: the member or
 //!   item at the top level of the document that contains the match.
+//!   Invariant for all formats: `Parent(n)` with `n` not less than the
+//!   number of containers gives the same ranges as `Top`. The document root
+//!   (the root object or array of JSON, the root element of XML, the root
+//!   table of TOML) is not a container: `Parent` and `Top` stop at its
+//!   children. Only a match on the root itself selects the root.
+//! - **Input.** The input is UTF-8. A UTF-8 byte-order mark at the start is
+//!   skipped, and it stays in the offsets (the first token starts at 3).
+//!   Other encodings are converted by the integration layer before the
+//!   engine runs.
 //! - **Result order.** `members` is sorted by start, and no member overlaps
 //!   or is inside another one: a member inside a selected member is dropped.
 //!   `hits` holds the source span of each key or scalar token that matched
 //!   (for color), sorted by start; a hit inside a nested selected member
 //!   stays in the list.
+//! - **Error text.** `FormatError::message` is the engine's own short text.
+//!   A message of a parser library is mapped or cleaned: no position, no
+//!   file name.
 //! - **Errors.** On a syntax error, return the members that END before the
 //!   error offset, and set `error`. Never panic on any input, and never
 //!   overflow the stack on deep nesting (10 000 levels must work or give a
 //!   clean error).
+//! - **Time.** Time is linear in the input size, for every input. The match
+//!   test is called one time at most for each key or scalar token of a valid
+//!   input, in source order.
 //! - **No DOM.** Do not build a tree of the document. Memory in addition to
 //!   the input is proportional to the nesting depth and to the result.
 //!

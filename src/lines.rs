@@ -24,10 +24,12 @@ pub fn content(line: &[u8]) -> &[u8] {
 }
 
 /// Display width of the leading spaces and tabs, or `None` for a blank line.
-/// A tab advances to the next multiple of `tab`.
+/// A tab advances to the next multiple of `tab`. The width is exact: it is
+/// at most 255 times the line length, far below `u64::MAX` for any input.
 #[inline]
-pub fn indent(content: &[u8], tab: usize) -> Option<usize> {
-    let mut col = 0usize;
+pub fn indent(content: &[u8], tab: usize) -> Option<u64> {
+    let tab = tab as u64;
+    let mut col = 0u64;
     for &b in content {
         match b {
             b' ' => col = col.saturating_add(1),
@@ -78,6 +80,39 @@ mod tests {
         assert_eq!(indent(b"   \t x", 4), Some(5));
         assert_eq!(indent(b" \t ", 8), None);
         assert_eq!(indent(b"", 8), None);
+    }
+
+    /// Exact tab stops for all accepted tab widths (1 to 255).
+    #[test]
+    fn indent_is_exact_for_all_tab_widths() {
+        let samples: [&[u8]; 6] = [
+            b"\tx",
+            b" \tx",
+            b"\t\t \tx",
+            b"       \t x",
+            b"\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\tx",
+            b"  \t   \t\t    \t x",
+        ];
+        for tab in 1..=255 {
+            let mut widths = Vec::new();
+            for s in samples {
+                let mut col = 0;
+                for &b in s.iter().take_while(|&&b| b == b' ' || b == b'\t') {
+                    col += if b == b' ' { 1 } else { tab - col % tab };
+                }
+                assert_eq!(indent(s, tab), Some(col as u64), "tab {tab}, {s:?}");
+                widths.push(col);
+            }
+            // The order of two indentations is the order of their columns.
+            for (i, a) in samples.iter().enumerate() {
+                for (j, b) in samples.iter().enumerate() {
+                    assert_eq!(
+                        indent(a, tab).cmp(&indent(b, tab)),
+                        widths[i].cmp(&widths[j])
+                    );
+                }
+            }
+        }
     }
 
     #[test]
