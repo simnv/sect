@@ -193,6 +193,9 @@ impl<'c> Structured<'c> {
             return self.text(prefix, source);
         };
         if let Err(msg) = self.prepare() {
+            if let Err(e) = sink.flush() {
+                return Route::Done(Err(text::Error::Output(e)));
+            }
             crate::report(&[msg.as_bytes()]);
             self.failed = true;
             return Route::Done(Ok(()));
@@ -1039,12 +1042,14 @@ fn xml_declared(doc: &[u8]) -> Result<Option<&'static Encoding>, String> {
         if name != b"encoding" {
             continue;
         }
-        return match Encoding::for_label(value) {
+        // A replacement encoding (iso-2022-kr and others) is unknown, as
+        // for --encoding (spec 9.1).
+        return match Encoding::for_label_no_replacement(value) {
             Some(e) if e == UTF_8 || is_utf16(e) => Ok(None),
             Some(e) => Ok(Some(e)),
             None => Err(format!(
                 "unknown encoding '{}' in the XML declaration (use --encoding)",
-                String::from_utf8_lossy(value)
+                String::from_utf8_lossy(&crate::escape_controls(value, false))
             )),
         };
     }

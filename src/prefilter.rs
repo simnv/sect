@@ -250,7 +250,7 @@ impl Prefilter {
                 if self.find_literal(out, 0).is_some() {
                     return true;
                 }
-                out.drain(..out.len() - keep);
+                out.drain(..out.len().saturating_sub(keep));
             }
         }
     }

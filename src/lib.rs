@@ -74,14 +74,51 @@ fn print(text: &str) -> u8 {
 }
 
 /// Writes `sect: PARTS...` and LF to stderr. A failed write is ignored.
+/// Control characters show as escapes, except LF (spec 9.1).
 pub(crate) fn report(parts: &[&[u8]]) {
     let mut err = io::stderr().lock();
     let mut line = b"sect: ".to_vec();
     for part in parts {
-        line.extend_from_slice(part);
+        line.extend_from_slice(&escape_controls(part, true));
     }
     line.push(b'\n');
     let _ = err.write_all(&line);
+}
+
+/// `text` for a terminal (spec 9.1): C0 controls and DEL show as `\x1b`,
+/// C1 controls as `\u{9b}`, and a byte 0x80 to 0x9F that is not part of a
+/// UTF-8 character as `\x9b`. With `keep_lf`, LF stays. Other bytes do not
+/// change.
+pub(crate) fn escape_controls(text: &[u8], keep_lf: bool) -> Cow<'_, [u8]> {
+    let plain = |b: &u8| (0x20..0x7f).contains(b) || (*b == b'\n' && keep_lf);
+    if text.iter().all(plain) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = Vec::with_capacity(text.len() + 8);
+    for chunk in text.utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            if !ch.is_control() || (ch == '\n' && keep_lf) {
+                let mut buf = [0; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            } else if ch.is_ascii() {
+                out.extend_from_slice(format!("\\x{:02x}", ch as u32).as_bytes());
+            } else {
+                out.extend_from_slice(format!("\\u{{{:x}}}", ch as u32).as_bytes());
+            }
+        }
+        for &b in chunk.invalid() {
+            if (0x80..0xa0).contains(&b) {
+                out.extend_from_slice(format!("\\x{b:02x}").as_bytes());
+            } else {
+                out.push(b);
+            }
+        }
+    }
+    if out == text {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(out)
+    }
 }
 
 /// Runs the filter. Returns the exit code.
@@ -272,6 +309,15 @@ fn execute_inputs<W: Write>(
             sink.start_file(label);
         }
     };
+    // The output so far comes before a message (spec 5).
+    macro_rules! flush_report {
+        ($($part:expr),+) => {{
+            if let Err(e) = sink.flush() {
+                return output_error(&e);
+            }
+            report(&[$($part),+]);
+        }};
+    }
     let mut stdin_prefix = Vec::new();
     let mut file_prefix = Vec::new();
     for &input in inputs {
@@ -302,7 +348,7 @@ fn execute_inputs<W: Write>(
             match result {
                 Ok(()) => {}
                 Err(text::Error::Input(e)) => {
-                    report(&[&lbl, b": ", message(&e).as_bytes()]);
+                    flush_report!(&lbl, b": ", message(&e).as_bytes());
                     any_error = true;
                     continue;
                 }
@@ -318,7 +364,7 @@ fn execute_inputs<W: Write>(
             let lbl = label(input);
             match std::fs::metadata(input) {
                 Err(e) => {
-                    report(&[&lbl, b": ", message(&e).as_bytes()]);
+                    flush_report!(&lbl, b": ", message(&e).as_bytes());
                     any_error = true;
                     continue;
                 }
@@ -326,7 +372,7 @@ fn execute_inputs<W: Write>(
                     let walk = match walk::walk_dir(Path::new(input), &cfg.globs, implicit_cwd) {
                         Ok(w) => w,
                         Err(msg) => {
-                            report(&[msg.as_bytes()]);
+                            flush_report!(msg.as_bytes());
                             return 2;
                         }
                     };
@@ -335,29 +381,30 @@ fn execute_inputs<W: Write>(
                             Ok(p) => p,
                             Err(err) => {
                                 match err.path {
-                                    Some(p) => report(&[
+                                    Some(p) => flush_report!(
                                         &label(p.as_os_str()),
                                         b": ",
-                                        err.message.as_bytes(),
-                                    ]),
-                                    None => report(&[err.message.as_bytes()]),
+                                        err.message.as_bytes()
+                                    ),
+                                    None => flush_report!(err.message.as_bytes()),
                                 }
                                 any_error = true;
                                 continue;
                             }
                         };
                         let flbl = label(path.as_os_str());
-                        let mut file = match File::open(&path) {
-                            Ok(f) => f,
+                        let mut file = match walk::open_regular(&path) {
+                            Ok(Some(f)) => f,
+                            Ok(None) => continue,
                             Err(e) => {
-                                report(&[&flbl, b": ", message(&e).as_bytes()]);
+                                flush_report!(&flbl, b": ", message(&e).as_bytes());
                                 any_error = true;
                                 continue;
                             }
                         };
                         if let Err(e) = walk::read_prefix(&mut file, &mut file_rest) {
                             file_rest.clear();
-                            report(&[&flbl, b": ", message(&e).as_bytes()]);
+                            flush_report!(&flbl, b": ", message(&e).as_bytes());
                             any_error = true;
                             continue;
                         }
@@ -390,7 +437,7 @@ fn execute_inputs<W: Write>(
                         match result {
                             Ok(()) => {}
                             Err(text::Error::Input(e)) => {
-                                report(&[&flbl, b": ", message(&e).as_bytes()]);
+                                flush_report!(&flbl, b": ", message(&e).as_bytes());
                                 any_error = true;
                                 continue;
                             }
@@ -440,11 +487,7 @@ fn execute_inputs<W: Write>(
             Ok(()) => {}
             Err(text::Error::Input(e)) => {
                 // No count line for an input with a read error (spec 4.5).
-                // The output so far comes before the message (spec 5).
-                if let Err(e) = sink.flush() {
-                    return output_error(&e);
-                }
-                report(&[&lbl, b": ", message(&e).as_bytes()]);
+                flush_report!(&lbl, b": ", message(&e).as_bytes());
                 any_error = true;
                 continue;
             }
@@ -468,7 +511,8 @@ fn execute_inputs<W: Write>(
 }
 
 /// The label of an input in headers, counts and errors: the file name as
-/// its original bytes on Unix (spec 5).
+/// its original bytes on Unix (spec 5), with control characters shown as
+/// escapes (spec 9.1).
 fn label(input: &OsStr) -> Cow<'_, [u8]> {
     if input == "-" {
         return Cow::Borrowed(b"(standard input)");
@@ -476,12 +520,12 @@ fn label(input: &OsStr) -> Cow<'_, [u8]> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        Cow::Borrowed(input.as_bytes())
+        escape_controls(input.as_bytes(), false)
     }
     #[cfg(not(unix))]
     match input.to_string_lossy() {
-        Cow::Borrowed(s) => Cow::Borrowed(s.as_bytes()),
-        Cow::Owned(s) => Cow::Owned(s.into_bytes()),
+        Cow::Borrowed(s) => escape_controls(s.as_bytes(), false),
+        Cow::Owned(s) => Cow::Owned(escape_controls(s.as_bytes(), false).into_owned()),
     }
 }
 
