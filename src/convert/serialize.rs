@@ -20,16 +20,78 @@ pub(super) fn write(
     out: &mut dyn io::Write,
 ) -> io::Result<()> {
     match format {
-        OutputFormat::Json => {
+        OutputFormat::Json => write_control_escaped(out, |out| {
             if pretty && !stream {
                 serde_json::to_writer_pretty(&mut *out, value)?;
             } else {
                 serde_json::to_writer(&mut *out, value)?;
             }
             out.write_all(b"\n")
-        }
+        }),
         OutputFormat::Yaml => yaml::write(value, stream, out),
-        OutputFormat::Toml => toml(value, out),
+        OutputFormat::Toml => write_control_escaped(out, |out| toml(value, out)),
+    }
+}
+
+pub(super) fn write_control_escaped(
+    out: &mut dyn io::Write,
+    emit: impl FnOnce(&mut dyn io::Write) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut writer = ControlEscaper { out, lead: false };
+    emit(&mut writer)?;
+    if writer.lead {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "incomplete UTF-8 scalar",
+        ));
+    }
+    Ok(())
+}
+
+// DEL and the C1 range occur only in quoted strings in valid JSON and TOML.
+// Keep a possible C1 UTF-8 lead byte across calls without buffering strings.
+struct ControlEscaper<'a> {
+    out: &'a mut dyn io::Write,
+    lead: bool,
+}
+
+impl io::Write for ControlEscaper<'_> {
+    fn write(&mut self, mut bytes: &[u8]) -> io::Result<usize> {
+        let len = bytes.len();
+        while let Some(&first) = bytes.first() {
+            if std::mem::take(&mut self.lead) {
+                if matches!(first, 0x80..=0x9f) {
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    self.out.write_all(&[
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX[(first >> 4) as usize],
+                        HEX[(first & 15) as usize],
+                    ])?;
+                    bytes = &bytes[1..];
+                    continue;
+                }
+                self.out.write_all(&[0xc2])?;
+            }
+            let Some(at) = memchr::memchr2(0x7f, 0xc2, bytes) else {
+                self.out.write_all(bytes)?;
+                break;
+            };
+            self.out.write_all(&bytes[..at])?;
+            if bytes[at] == 0x7f {
+                self.out.write_all(b"\\u007f")?;
+            } else {
+                self.lead = true;
+            }
+            bytes = &bytes[at + 1..];
+        }
+        Ok(len)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
     }
 }
 

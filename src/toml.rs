@@ -728,28 +728,50 @@ struct ArrayEntry {
 
 #[derive(Default)]
 struct ArrayIndex<'i> {
-    paths: HashMap<Vec<Cow<'i, str>>, ArrayEntry>,
+    edges: HashMap<(usize, Cow<'i, str>), usize>,
+    entries: HashMap<usize, ArrayEntry>,
     path_bytes: usize,
-    max_depth: usize,
+    #[cfg(test)]
+    inspected_segments: std::cell::Cell<usize>,
 }
 
 impl<'i> ArrayIndex<'i> {
-    fn epoch(&self, path: &[Cow<'i, str>]) -> Option<usize> {
+    fn child(&self, node: usize, segment: &str) -> Option<usize> {
+        #[cfg(test)]
+        self.inspected_segments
+            .set(self.inspected_segments.get() + 1);
+        self.edges.get(&(node, Cow::Borrowed(segment))).copied()
+    }
+
+    fn walk(&self, path: &[Cow<'i, str>]) -> (usize, usize, Option<usize>) {
+        let mut node = 0;
         let mut epoch = None;
-        for depth in 1..=path.len().min(self.max_depth) {
-            if let Some(entry) = self.paths.get(&path[..depth])
+        for (depth, segment) in path.iter().enumerate() {
+            let Some(child) = self.child(node, segment) else {
+                return (node, depth, epoch);
+            };
+            node = child;
+            if let Some(entry) = self.entries.get(&node)
                 && entry.parent == epoch
             {
                 epoch = Some(entry.start);
             }
         }
-        epoch
+        (node, path.len(), epoch)
+    }
+
+    fn epoch(&self, path: &[Cow<'i, str>]) -> Option<usize> {
+        self.walk(path).2
     }
 
     fn open(&mut self, path: &[Cow<'i, str>], start: usize) -> bool {
-        let parent = self.epoch(&path[..path.len() - 1]);
+        let (last, prefix) = path.split_last().expect("array table path is nonempty");
+        let (mut node, depth, parent) = self.walk(prefix);
         let entry = ArrayEntry { parent, start };
-        if let Some(previous) = self.paths.get_mut(path) {
+        if depth == prefix.len()
+            && let Some(child) = self.child(node, last)
+            && let Some(previous) = self.entries.get_mut(&child)
+        {
             *previous = entry;
             return true;
         }
@@ -759,8 +781,17 @@ impl<'i> ArrayIndex<'i> {
             return false;
         }
         self.path_bytes += cost;
-        self.max_depth = self.max_depth.max(path.len());
-        self.paths.insert(path.to_vec(), entry);
+        for segment in &path[depth..] {
+            node = match self.child(node, segment) {
+                Some(child) => child,
+                None => {
+                    let child = self.edges.len() + 1;
+                    self.edges.insert((node, segment.clone()), child);
+                    child
+                }
+            };
+        }
+        self.entries.insert(node, entry);
         true
     }
 }
@@ -904,6 +935,24 @@ fn error_at(offset: usize, message: impl Into<String>) -> FormatError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn array_epoch_inspects_linear_work_as_path_depth_doubles() {
+        fn work(depth: usize) -> usize {
+            let path = vec![Cow::Borrowed("a"); depth];
+            let mut arrays = ArrayIndex::default();
+            assert!(arrays.open(&path, 1));
+            arrays.inspected_segments.set(0);
+            assert_eq!(arrays.epoch(&path), Some(1));
+            assert!(arrays.open(&path, 2));
+            assert_eq!(arrays.epoch(&path), Some(2));
+            arrays.inspected_segments.get()
+        }
+
+        let short = work(1250);
+        let long = work(2500);
+        assert!(short > 0 && long <= 2 * short + 2, "{short} -> {long}");
+    }
 
     #[test]
     fn inline_key_owns_adjacent_comment_but_not_its_indentation() {

@@ -14,6 +14,18 @@ How to make the first public release, and what happens for each release after it
 
 `packaging/make-manifests.py VERSION SHA256 DATE OUTDIR` writes the Scoop manifest and the winget manifests for a release. `SHA256` is the hash of `sect-cli-x86_64-pc-windows-msvc.zip`. Do not use `komac update` for this package: Komac 2.17 drops `PortableCommandAlias`, and without it winget installs no `sect` and `section` commands.
 
+## Release controls
+
+Create a GitHub Environment named `release` before enabling the Homebrew and winget publishing jobs. Restrict its deployments to release tags and configure required reviewers if available. Store `HOMEBREW_TAP_TOKEN` and `WINGET_TOKEN` as secrets in that environment, not as repository secrets. The tap token is used only for the final push, after checkout, `brew update`, and `brew style`. The winget token is used only to submit the generated manifest.
+
+Before publishing to GitHub Releases, the workflow attests the build archives, shell and PowerShell installers, Homebrew formula, and `sha256.sum`. To verify a downloaded asset, run `gh attestation verify PATH --repo simnv/sect`.
+
+## Updating the workflow pins
+
+The workflows install the pinned dist version from upstream release archives. When updating it, verify the upstream archive digests and update all five runner SHA-256 pins in `release.yml`, the Linux x64 pin in `ci.yml`, and `cargo-dist-version` in `dist-workspace.toml` together. The release host verifies its own download before executing it. GitHub Actions references are pinned by commit SHA with the source ref in a comment. Dependabot opens a small number of update PRs for those pins.
+
+The checked-in release workflow is maintained by hand. To use a fresh generated workflow as a reference, work in a disposable checkout, remove `allow-dirty = ["ci"]` only there, and run `dist generate --mode ci`. Port the needed changes back without overwriting the validated tag handling, pinned downloads and actions, permissions, attestation step, concurrency limits, or publishing environment. Run `dist generate --check`, `dist plan`, `actionlint`, and `uvx --from zizmor zizmor --persona=pedantic .github/workflows` after updating it.
+
 ## First public release
 
 Do the steps in this order. Steps 3 and 6 need tokens: create them yourself and give them to `gh secret set`, which reads the value without showing it.
@@ -37,7 +49,7 @@ Do the steps in this order. Steps 3 and 6 need tokens: create them yourself and 
    Create a fine-grained personal access token with access to `simnv/homebrew-tap` only, and the permission "Contents: Read and write". Then:
 
    ```sh
-   gh secret set HOMEBREW_TAP_TOKEN --repo simnv/sect
+   gh secret set HOMEBREW_TAP_TOKEN --repo simnv/sect --env release
    ```
 
 4. Make the repository public:
@@ -76,7 +88,7 @@ Do the steps in this order. Steps 3 and 6 need tokens: create them yourself and 
 7. Send the first winget version. Create a classic personal access token with the scope `public_repo` (Komac needs a classic token). Give it to the release job and to the local Komac (both read the value without showing it):
 
    ```sh
-   gh secret set WINGET_TOKEN --repo simnv/sect
+   gh secret set WINGET_TOKEN --repo simnv/sect --env release
    komac token update
    komac submit --yes /tmp/sect-manifests/winget/manifests/s/simnv/sect/0.1.0
    ```

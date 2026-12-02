@@ -33,9 +33,14 @@ on:
     tags:
       - '**[0-9]+.[0-9]+.[0-9]+*'
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   # Plan the build, without creating or updating a release.
   plan:
+    name: Plan release
     runs-on: "ubuntu-22.04"
     outputs:
       val: ${{ steps.plan.outputs.manifest }}
@@ -58,20 +63,60 @@ jobs:
             exit 1
           fi
           printf 'tag=%s\n' "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
           submodules: recursive
-      - name: Install dist
-        # we specify bash to get pipefail; it guards against the `curl` command
-        # failing. otherwise `sh` won't catch that `curl` returned non-0
+      - &install_dist
+        name: Install checksum-pinned dist
         shell: bash
-        run: "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-installer.sh | sh"
-      - name: Cache dist
-        uses: actions/upload-artifact@v7
-        with:
-          name: cargo-dist-cache
-          path: ~/.cargo/bin/dist
+        env:
+          DIST_VERSION: "0.34.0"
+        run: |
+          suffix=tar.xz
+          case "$RUNNER_OS/$RUNNER_ARCH" in
+            Linux/X64)
+              triple=x86_64-unknown-linux-gnu
+              checksum=7fee44ff3ff71ed0064b32d4ec62fee6b58bd37c5887b12a86aedddc5af0c7b5 ;;
+            Linux/ARM64)
+              triple=aarch64-unknown-linux-gnu
+              checksum=58efb33edf01342875bfd0c3ce2befa9d73075579ca1b3e5dd75b98c88f92e83 ;;
+            macOS/X64)
+              triple=x86_64-apple-darwin
+              checksum=6aa89bb1e7c18f51ae8b148ce2fc6ab00ac46ed8173d4f2ed9afa12101218773 ;;
+            macOS/ARM64)
+              triple=aarch64-apple-darwin
+              checksum=d1eec30e63eed23e5a5bd48fe96eae314799811bffca254ec1d2264638ba1890 ;;
+            Windows/X64)
+              triple=x86_64-pc-windows-msvc
+              checksum=7bb53fbc998321f77a3bbb044084a52747c8ed041cf6d6a604802aa57b9c80c6
+              suffix=zip ;;
+            *) echo '::error::Unsupported dist runner platform'; exit 1 ;;
+          esac
+          temp_dir=$RUNNER_TEMP
+          path_file=$GITHUB_PATH
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            temp_dir=$(cygpath -u "$temp_dir")
+            path_file=$(cygpath -u "$path_file")
+          fi
+          stem="cargo-dist-$triple"
+          archive="$temp_dir/$stem.$suffix"
+          bin_dir="$temp_dir/sect-dist-bin"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$archive" "https://github.com/axodotdev/cargo-dist/releases/download/v${DIST_VERSION}/${stem}.${suffix}"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            printf '%s  %s\n' "$checksum" "$archive" | shasum -a 256 --check
+          else
+            printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check --strict
+          fi
+          mkdir -p "$bin_dir"
+          if [[ "$suffix" == zip ]]; then
+            unzip -p "$archive" dist.exe > "$bin_dir/dist.exe"
+            bin_dir=$(cygpath -w "$bin_dir")
+          else
+            tar -xJf "$archive" -O "$stem/dist" > "$bin_dir/dist"
+            chmod +x "$bin_dir/dist"
+          fi
+          printf '%s\n' "$bin_dir" >> "$path_file"
       - id: plan
         shell: bash
         env:
@@ -86,7 +131,7 @@ jobs:
           cat plan-dist-manifest.json
           echo "manifest=$(jq -c "." plan-dist-manifest.json)" >> "$GITHUB_OUTPUT"
       - name: "Upload dist-manifest.json"
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: artifacts-plan-dist-manifest
           path: plan-dist-manifest.json
@@ -100,19 +145,9 @@ jobs:
     if: ${{ fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix.include != null && (needs.plan.outputs.publishing == 'true' || fromJson(needs.plan.outputs.val).ci.github.pr_run_mode == 'upload') }}
     strategy:
       fail-fast: false
-      # Target platforms/runners are computed by dist in create-release.
-      # Each member of the matrix has the following arguments:
-      #
-      # - runner: the github runner
-      # - dist-args: cli flags to pass to dist
-      # - install-dist: expression to run to install dist on the runner
-      #
-      # Typically there will be:
-      # - 1 "global" task that builds universal installers
-      # - N "local" tasks that build each platform's binaries and platform-specific installers
+      # dist provides the native runner and target, not shell code.
       matrix: ${{ fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix }}
     runs-on: ${{ matrix.runner }}
-    container: ${{ matrix.container && matrix.container.image || null }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       BUILD_MANIFEST_NAME: target/distrib/${{ join(matrix.targets, '-') }}-dist-manifest.json
@@ -120,36 +155,33 @@ jobs:
       - name: enable windows longpaths
         run: |
           git config --global core.longpaths true
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
           submodules: recursive
-      - name: Install Rust non-interactively if not already installed
-        if: ${{ matrix.container }}
-        run: |
-          if ! command -v cargo > /dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          fi
-      - name: Install dist
-        run: ${{ matrix.install_dist.run }}
+      # Standard hosted runners provide Rust. No remote bootstrap or container.
+      - *install_dist
       # Get the dist-manifest
       - name: Fetch local artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: artifacts-*
           path: target/distrib/
           merge-multiple: true
-      - name: Install dependencies
-        run: |
-          ${{ matrix.packages_install }}
       - name: Build artifacts
         shell: bash
         env:
           RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          BUILD_TARGET: ${{ matrix.targets[0] }}
         run: |
-          # Actually do builds and make zips and whatnot
-          dist build --tag "$RELEASE_TAG" --print=linkage --output-format=json ${{ matrix.dist_args }} > dist-manifest.json
+          case "$BUILD_TARGET" in
+            aarch64-apple-darwin|x86_64-apple-darwin|x86_64-pc-windows-msvc) ;;
+            aarch64-unknown-linux-musl|x86_64-unknown-linux-musl)
+              sudo apt-get update
+              sudo apt-get install -y musl-tools ;;
+            *) echo '::error::Unsupported dist build target'; exit 1 ;;
+          esac
+          dist build --tag "$RELEASE_TAG" --print=linkage --output-format=json --artifacts=local --target "$BUILD_TARGET" > dist-manifest.json
           echo "dist ran successfully"
       - id: cargo-dist
         name: Post-build
@@ -167,7 +199,7 @@ jobs:
 
           cp dist-manifest.json "$BUILD_MANIFEST_NAME"
       - name: "Upload artifacts"
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: artifacts-build-local-${{ join(matrix.targets, '_') }}
           path: |
@@ -176,6 +208,7 @@ jobs:
 
   # Build and package all the platform-agnostic(ish) things
   build-global-artifacts:
+    name: Build installers and checksums
     needs:
       - plan
       - build-local-artifacts
@@ -184,19 +217,14 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       BUILD_MANIFEST_NAME: target/distrib/global-dist-manifest.json
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
           submodules: recursive
-      - name: Install cached dist
-        uses: actions/download-artifact@v8
-        with:
-          name: cargo-dist-cache
-          path: ~/.cargo/bin/
-      - run: chmod +x ~/.cargo/bin/dist
+      - *install_dist
       # Get all the local artifacts for the global tasks to use (for e.g. checksums)
       - name: Fetch local artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: artifacts-*
           path: target/distrib/
@@ -218,41 +246,65 @@ jobs:
 
           cp dist-manifest.json "$BUILD_MANIFEST_NAME"
       - name: "Upload artifacts"
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: artifacts-build-global
           path: |
             ${{ steps.cargo-dist.outputs.paths }}
             ${{ env.BUILD_MANIFEST_NAME }}
-  # Determines if we should publish/announce
-  host:
+  attest:
+    name: Attest release artifacts
+    needs:
+      - build-local-artifacts
+      - build-global-artifacts
+    runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
+      id-token: write # Obtain a short-lived signing identity via OIDC.
+      attestations: write # Store build attestations for the release assets.
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: artifacts-build-*
+          path: attest/
+          merge-multiple: true
+      - name: Attest the release artifacts
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: |
+            attest/*.zip
+            attest/*.tar.xz
+            attest/*.tar.gz
+            attest/*-installer.sh
+            attest/*-installer.ps1
+            attest/*.rb
+            attest/sha256.sum
+
+  # Publish only after provenance is attached to the build outputs.
+  host:
+    name: Publish GitHub release
+    permissions:
+      contents: write # Create the GitHub release and upload its assets.
     needs:
       - plan
       - build-local-artifacts
       - build-global-artifacts
-    # Only run if we're "publishing", and only if plan, local and global didn't fail (skipped is fine)
-    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') }}
+      - attest
+    if: needs.plan.outputs.publishing == 'true'
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     runs-on: "ubuntu-22.04"
     outputs:
       val: ${{ steps.host.outputs.manifest }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
           submodules: recursive
-      - name: Install cached dist
-        uses: actions/download-artifact@v8
-        with:
-          name: cargo-dist-cache
-          path: ~/.cargo/bin/
-      - run: chmod +x ~/.cargo/bin/dist
+      - *install_dist
       # Fetch artifacts from scratch-storage
       - name: Fetch artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: artifacts-*
           path: target/distrib/
@@ -267,14 +319,14 @@ jobs:
           cat dist-manifest.json
           echo "manifest=$(jq -c "." dist-manifest.json)" >> "$GITHUB_OUTPUT"
       - name: "Upload dist-manifest.json"
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           # Overwrite the previous copy
           name: artifacts-dist-manifest
           path: dist-manifest.json
       # Create a GitHub Release while uploading all files to it
       - name: "Download GitHub Artifacts"
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: artifacts-*
           path: artifacts
@@ -302,81 +354,64 @@ jobs:
           gh release create "$RELEASE_TAG" --target "$RELEASE_COMMIT" "${args[@]}" --title "$ANNOUNCEMENT_TITLE" --notes-file "$RUNNER_TEMP/notes.txt" artifacts/*
 
   publish-homebrew-formula:
+    name: Publish Homebrew formula
     needs:
       - plan
       - host
     runs-on: "ubuntu-22.04"
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      PLAN: ${{ needs.plan.outputs.val }}
-      GITHUB_USER: "axo bot"
-      GITHUB_EMAIL: "admin+bot@axo.dev"
+    environment: release
     if: ${{ !fromJson(needs.plan.outputs.val).announcement_is_prerelease || fromJson(needs.plan.outputs.val).publish_prereleases }}
     steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: true
-          repository: "simnv/homebrew-tap"
-          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-      # So we have access to the formula
-      - name: Fetch homebrew formulae
-        uses: actions/download-artifact@v8
-        with:
-          pattern: artifacts-*
-          path: Formula/
-          merge-multiple: true
-      # This is extra complex because you can make your Formula name not match your app name
-      # so we need to find releases with a *.rb file, and publish with that filename.
-      - name: Commit formula files
-        run: |
-          git config --global user.name "${GITHUB_USER}"
-          git config --global user.email "${GITHUB_EMAIL}"
-
-          for release in $(echo "$PLAN" | jq --compact-output '.releases[] | select([.artifacts[] | endswith(".rb")] | any)'); do
-            filename=$(echo "$release" | jq '.artifacts[] | select(endswith(".rb"))' --raw-output)
-            name=${filename%.rb}
-            version=$(echo "$release" | jq .app_version --raw-output)
-
-            export PATH="/home/linuxbrew/.linuxbrew/bin:$PATH"
-            brew update
-            # We avoid reformatting user-provided data such as the app description and homepage.
-            brew style --except-cops FormulaAudit/Homepage,FormulaAudit/Desc,FormulaAuditStrict --fix "Formula/${filename}" || true
-
-            git add "Formula/${filename}"
-            git commit -m "${name} ${version}"
-          done
-          git push
-
-  announce:
-    permissions:
-      contents: write
-    needs:
-      - plan
-      - host
-      - publish-homebrew-formula
-    # use "always() && ..." to allow us to wait for all publish jobs while
-    # still allowing individual publish jobs to skip themselves (for prereleases).
-    # "host" however must run to completion, no skipping allowed!
-    if: ${{ always() && needs.host.result == 'success' && (needs.publish-homebrew-formula.result == 'skipped' || needs.publish-homebrew-formula.result == 'success') }}
-    runs-on: "ubuntu-22.04"
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-          submodules: recursive
+          repository: "simnv/homebrew-tap"
+      - name: Fetch Homebrew formula
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: artifacts-build-global
+          path: ${{ runner.temp }}/sect-formula
+      - name: Commit formula
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          mkdir -p Formula
+          cp "$RUNNER_TEMP/sect-formula/sect.rb" Formula/sect.rb
+          export PATH="/home/linuxbrew/.linuxbrew/bin:$PATH"
+          brew update
+          brew style --except-cops FormulaAudit/Homepage,FormulaAudit/Desc,FormulaAuditStrict --fix Formula/sect.rb || true
+          git config user.name "axo bot"
+          git config user.email "admin+bot@axo.dev"
+          git add -- Formula/sect.rb
+          if ! git diff --cached --quiet -- Formula/sect.rb; then
+            git commit -m "sect ${RELEASE_TAG#v}" -- Formula/sect.rb
+          fi
+      - name: Push formula
+        shell: bash
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          auth=$(printf 'x-access-token:%s' "$HOMEBREW_TAP_TOKEN" | base64 | tr -d '\n')
+          printf '::add-mask::%s\n' "$auth"
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0=http.https://github.com/simnv/homebrew-tap.git.extraheader \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            git -c core.hooksPath=/dev/null push https://github.com/simnv/homebrew-tap.git HEAD
 
   # Hand-added (not generated by dist): send the new version to winget.
   # The first version of simnv.sect must be in microsoft/winget-pkgs before
   # this job can work; set the repository variable WINGET_ENABLED to true
   # after that. The token is WINGET_TOKEN (classic, scope public_repo).
   publish-winget:
+    name: Submit winget manifests
     needs:
       - plan
-      - announce
-    if: ${{ always() && needs.announce.result == 'success' && !fromJson(needs.plan.outputs.val).announcement_is_prerelease && vars.WINGET_ENABLED == 'true' }}
+      - host
+    if: ${{ !fromJson(needs.plan.outputs.val).announcement_is_prerelease && vars.WINGET_ENABLED == 'true' }}
     runs-on: "ubuntu-22.04"
+    environment: release
     permissions:
       contents: read
     env:
@@ -385,7 +420,7 @@ jobs:
       KOMAC_VERSION: "2.17.2"
       KOMAC_SHA256: "b03b020eec98acfb0b53e284a6e21815b884be33de6785b97e7a120f0e748966"
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Install Komac
