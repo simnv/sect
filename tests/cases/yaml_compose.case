@@ -218,7 +218,12 @@ services:
 volumes:
   db-data: {}
 --- expected
-services = { web = { image = "nginx:1.25", ports = ["8080:80"], depends_on = ["db"], environment = ["TZ=Europe/Moscow"] } }
+[services]
+[services.web]
+image = "nginx:1.25"
+ports = ["8080:80"]
+depends_on = ["db"]
+environment = ["TZ=Europe/Moscow"]
 === --include filters the selected lines
 --- args
 -f
