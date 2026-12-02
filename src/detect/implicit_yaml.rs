@@ -98,18 +98,11 @@ impl<'a> Events<'a> for Shape<'a> {
             .iter()
             .take_while(|&&b| matches!(b, b' ' | b'\t'))
             .count();
-        if let Some(after) = after[pos..].strip_prefix(b":") {
-            let gap = after
-                .iter()
-                .take_while(|&&b| matches!(b, b' ' | b'\t'))
-                .count();
-            if (gap >= 2 || after.first() == Some(&b'\t'))
-                && after
-                    .get(gap)
-                    .is_some_and(|&b| !matches!(b, b'\r' | b'\n' | b'#'))
-            {
-                self.aligned += 1;
-            }
+        if after[pos..]
+            .strip_prefix(b":")
+            .is_some_and(super::aligned_mapping_value)
+        {
+            self.aligned += 1;
         }
     }
 }

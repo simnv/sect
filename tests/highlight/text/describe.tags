@@ -1,0 +1,8 @@
+Conditions:
+  Type              Status
+  Ready             [state-down]False[/]
+  ContainersReady   [state-down]False[/]
+Events:
+  Type     Reason     Age                From     Message
+  ----     ------     ----               ----     -------
+  [log-warn]Warning[/]  BackOff    [number]2m[/] (x12 over [number]10m[/])  kubelet  Back-off restarting [state-down]failed[/] container web
