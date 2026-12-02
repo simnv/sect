@@ -1,0 +1,31 @@
+FGT (global) # show system interface
+config system interface
+    edit "port1"
+        set ip 192.0.2.1 255.255.255.0
+        set alias "Example uplink"
+        set description "First line
+            # Next line with \"quotes\""
+        set status up
+        set macaddr 02:00:5e:10:00:01
+        config ipv6
+            set ip6-address 2001:db8::1/64
+        end
+        unset alias
+    next
+    edit "wan1"
+        set status down
+    next
+    edit "internal"
+        set status up
+    next
+end
+config system admin
+    edit "example"
+        set password ENC EXAMPLE-CIPHERTEXT==
+        set psksecret "ENC EXAMPLE-QUOTED-CIPHERTEXT"
+        set opaque-field ENC EXAMPLE-OPAQUE
+        set opaque-field "ENC EXAMPLE-OPAQUE-QUOTED"
+        set description "ENC is a label here"
+    next
+end
+FGT #

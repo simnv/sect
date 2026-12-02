@@ -1,0 +1,31 @@
+[prompt]FGT (global) #[/] [keyword]show[/] system interface
+[section]config[/] system interface
+    [section]edit[/] [interface]"port1"[/]
+        [keyword]set[/] ip [address]192.0.2.1[/] [address]255.255.255.0[/]
+        [keyword]set[/] alias [string]"Example uplink"[/]
+        [keyword]set[/] description [string]"First line[/]
+[string]            # Next line with \"quotes\""[/]
+        [keyword]set[/] status [state-up]up[/]
+        [keyword]set[/] macaddr [mac]02:00:5e:10:00:01[/]
+        [section]config[/] ipv6
+            [keyword]set[/] ip6-address [address]2001:db8::1/64[/]
+        [keyword]end[/]
+        [negation]unset[/] alias
+    [keyword]next[/]
+    [section]edit[/] [interface]"wan1"[/]
+        [keyword]set[/] status [state-down]down[/]
+    [keyword]next[/]
+    [section]edit[/] [interface]"internal"[/]
+        [keyword]set[/] status [state-up]up[/]
+    [keyword]next[/]
+[keyword]end[/]
+[section]config[/] system admin
+    [section]edit[/] [string]"example"[/]
+        [keyword]set[/] password [secret]ENC[/] [secret]EXAMPLE-CIPHERTEXT==[/]
+        [keyword]set[/] psksecret [secret]"ENC EXAMPLE-QUOTED-CIPHERTEXT"[/]
+        [keyword]set[/] opaque-field [secret]ENC[/] [secret]EXAMPLE-OPAQUE[/]
+        [keyword]set[/] opaque-field [secret]"ENC EXAMPLE-OPAQUE-QUOTED"[/]
+        [keyword]set[/] description [string]"ENC is a label here"[/]
+    [keyword]next[/]
+[keyword]end[/]
+[prompt]FGT #[/]
