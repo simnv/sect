@@ -350,7 +350,11 @@ sect -k http -o toml service.json
 ```
 
 ```toml
-http = { port = 8080, tls = { enabled = true, cert = "/etc/ssl/app.pem" } }
+[http]
+port = 8080
+[http.tls]
+enabled = true
+cert = "/etc/ssl/app.pem"
 ```
 
 ## Usage and options
