@@ -11,30 +11,6 @@ Type "export PS1='$ ' PATH=$PWD/target/release:$PATH TIMEFORMAT='%Rs' && cd docs
 Enter
 Sleep 500ms
 Show
-Type "# Which interfaces are shut down?"
-Enter
-Sleep 300ms
-Type "sect -p '^ shutdown' router.cfg"
-Sleep 400ms
-Enter
-Sleep 3s
-Hide
-Type "clear"
-Enter
-Sleep 300ms
-Show
-Type "# The whole BGP block for one neighbor:"
-Enter
-Sleep 300ms
-Type "sect -t 192.0.2.2 router.cfg"
-Sleep 400ms
-Enter
-Sleep 3.5s
-Hide
-Type "clear"
-Enter
-Sleep 300ms
-Show
 Type "# The container that runs nginx, with all its settings:"
 Enter
 Sleep 300ms
@@ -54,6 +30,30 @@ Type "sect -o json -k '^(replicas|image)$' k8s.yaml"
 Sleep 400ms
 Enter
 Sleep 4s
+Hide
+Type "clear"
+Enter
+Sleep 300ms
+Show
+Type "# Which interfaces are shut down?"
+Enter
+Sleep 300ms
+Type "sect -p '^ shutdown' router.cfg"
+Sleep 400ms
+Enter
+Sleep 3s
+Hide
+Type "clear"
+Enter
+Sleep 300ms
+Show
+Type "# The whole BGP block for one neighbor:"
+Enter
+Sleep 300ms
+Type "sect -t 192.0.2.2 router.cfg"
+Sleep 400ms
+Enter
+Sleep 3.5s
 Hide
 Type "clear"
 Enter
