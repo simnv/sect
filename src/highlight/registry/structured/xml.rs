@@ -1,6 +1,7 @@
 use memchr::{memchr, memmem};
 
 use super::{Class, Lexer, Span, space, span};
+use crate::{highlight::registry::skip_lines, lines::content};
 
 #[derive(Clone, Copy, Default)]
 enum Mode {
@@ -190,6 +191,19 @@ impl Lexer for Xml {
             };
             span::<EMIT>(spans, start, at, class);
         }
+    }
+
+    fn skip(&mut self, bytes: &[u8]) {
+        if matches!(self.mode, Mode::Text) && memchr(b'<', bytes).is_none() {
+            return;
+        }
+        let mut unused = Vec::new();
+        skip_lines(bytes, |line| {
+            if matches!(self.mode, Mode::Text) && memchr(b'<', line).is_none() {
+                return;
+            }
+            self.scan::<false>(content(line), &mut unused);
+        });
     }
 }
 

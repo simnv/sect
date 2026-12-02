@@ -1,9 +1,9 @@
-use super::{Class, Lexer, Span, quote_end, span};
+use super::{Class, Lexer, Nesting, Span, quote_end, span};
 
 #[derive(Default)]
 pub(super) struct Json<const RECORD: bool> {
     // Each entry says whether the container is an object.
-    stack: Vec<bool>,
+    stack: Nesting<bool>,
     key: bool,
 }
 
@@ -13,6 +13,7 @@ impl<const RECORD: bool> Json<RECORD> {
 
         let mut at = 0;
         while let Some(&b) = line.get(at) {
+            let deep = self.stack.overflow();
             let start = at;
             at += 1;
             let class = match b {
@@ -70,7 +71,9 @@ impl<const RECORD: bool> Json<RECORD> {
                     continue;
                 }
             };
-            span::<EMIT>(spans, start, at, class);
+            if !deep && !self.stack.overflow() {
+                span::<EMIT>(spans, start, at, class);
+            }
         }
     }
 }
@@ -165,4 +168,33 @@ const LOW: u64 = u64::from_le_bytes([0x7f; 8]);
 fn eq(word: u64, needle: u8) -> u64 {
     let diff = word ^ u64::from_le_bytes([needle; 8]);
     !((diff & LOW).wrapping_add(LOW) | diff) & HIGH
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_and_jsonl_nesting_have_bounded_capacity() {
+        let mut json = Json::<false>::default();
+        for _ in 0..4_096 {
+            json.skip(b"[\n");
+        }
+        assert!(json.stack.capacity() <= 1_024);
+        let mut spans = Vec::new();
+        json.scan::<true>(b"{\"deep\": 0}", &mut spans);
+        assert!(spans.is_empty());
+        for _ in 0..4_096 {
+            json.skip(b"]\n");
+        }
+        json.scan::<true>(b"{\"key\": 0}", &mut spans);
+        assert!(spans.contains(&Span::new(1, 6, Class::Key)));
+
+        let mut jsonl = Json::<true>::default();
+        jsonl.scan::<false>(&vec![b'['; 4_096], &mut spans);
+        assert!(jsonl.stack.capacity() <= 1_024);
+        spans.clear();
+        jsonl.scan::<true>(b"{\"key\": 0}", &mut spans);
+        assert!(spans.contains(&Span::new(1, 6, Class::Key)));
+    }
 }

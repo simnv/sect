@@ -22,8 +22,31 @@ pub(super) fn emit(
 pub(super) struct Quote(Option<(u8, Class)>);
 
 impl Quote {
-    pub(super) fn can_skip(&self, bytes: &[u8]) -> bool {
-        self.0.is_none() && memchr::memchr2(b'"', b'\'', bytes).is_none()
+    pub(super) fn can_skip(&self, bytes: &[u8], starts_token: impl Fn(u8) -> bool) -> bool {
+        match self.0 {
+            Some((quote, _)) => memchr::memchr(quote, bytes).is_none(),
+            None => balanced_quotes(bytes, starts_token, true),
+        }
+    }
+
+    /// A single pair on one line cannot change the quote state.
+    /// The caller checks that the first quote can start a token.
+    pub(super) fn can_skip_line(&self, line: &[u8], starts_token: impl FnOnce(u8) -> bool) -> bool {
+        use memchr::{memchr2, memchr3};
+        if let Some((quote, _)) = self.0 {
+            return memchr::memchr(quote, line).is_none();
+        }
+        let Some(open) = memchr2(b'"', b'\'', line) else {
+            return true;
+        };
+        if open != 0 && !starts_token(line[open - 1]) {
+            return false;
+        }
+        let tail = &line[open + 1..];
+        let Some(close) = memchr3(b'"', b'\'', b'\\', tail) else {
+            return false;
+        };
+        tail[close] == line[open] && memchr2(b'"', b'\'', &tail[close + 1..]).is_none()
     }
 
     pub(super) fn resume(&mut self, line: &[u8], out: &mut Option<&mut Vec<Span>>) -> usize {
@@ -64,6 +87,37 @@ impl Quote {
         emit(out, start, end, class);
         end
     }
+}
+
+/// Accept only pairs of double quotes on one line. The caller checks that
+/// an opening quote can start a token. A comment can hide a complete pair.
+pub(super) fn balanced_quotes(
+    bytes: &[u8],
+    starts_token: impl Fn(u8) -> bool,
+    apostrophe_is_quote: bool,
+) -> bool {
+    use memchr::{memchr, memchr_iter, memchr2};
+    let complex = if apostrophe_is_quote {
+        memchr2(b'\'', b'\\', bytes)
+    } else {
+        memchr(b'\\', bytes)
+    };
+    if complex.is_some() {
+        return false;
+    }
+    let mut quotes = memchr_iter(b'"', bytes);
+    while let Some(open) = quotes.next() {
+        if open != 0 && !starts_token(bytes[open - 1]) {
+            return false;
+        }
+        let Some(close) = quotes.next() else {
+            return false;
+        };
+        if memchr(b'\n', &bytes[open + 1..close]).is_some() {
+            return false;
+        }
+    }
+    true
 }
 
 pub(super) fn host_byte(b: u8) -> bool {

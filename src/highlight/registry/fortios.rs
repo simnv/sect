@@ -1,4 +1,4 @@
-use super::{Family, Highlighter, Marker, Span, Variant, appliance as lex};
+use super::{Family, Highlighter, Marker, Span, Variant, appliance as lex, skip_lines};
 use crate::{highlight::Class, lines::content};
 
 pub(super) const FAMILY: Family = Family {
@@ -88,10 +88,12 @@ impl Highlighter for FortiOs {
     }
 
     fn skip(&mut self, bytes: &[u8]) {
-        if !self.quote.can_skip(bytes) {
-            for line in bytes.split_inclusive(|&b| b == b'\n') {
-                self.scan(line, None);
-            }
+        if !self.quote.can_skip(bytes, |b| b.is_ascii_whitespace()) {
+            skip_lines(bytes, |line| {
+                if !self.quote.can_skip_line(line, |b| b.is_ascii_whitespace()) {
+                    self.scan(line, None);
+                }
+            });
         }
     }
 }

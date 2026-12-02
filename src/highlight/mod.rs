@@ -17,6 +17,7 @@
 //! `SECT_REGENERATE_TAGS=1 cargo test --test highlighting goldens` to
 //! regenerate tags. Check the tags before you add them.
 
+mod input_escape;
 mod registry;
 mod render;
 mod state;
@@ -26,6 +27,7 @@ mod tokens;
 
 use std::ops::Range;
 
+pub(crate) use input_escape::InputEscape;
 pub use registry::{Syntax, detect, list_syntaxes};
 pub use render::{write_escapes, write_tags};
 pub(crate) use render::{write_line, write_style};

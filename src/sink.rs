@@ -80,6 +80,7 @@ struct Output<W: Write> {
     files_with_matches: bool,
     color: bool,
     themed: bool,
+    input_escape: highlight::InputEscape,
     theme: &'static Theme,
     label: Vec<u8>,
     /// No output for the current file yet.
@@ -124,6 +125,7 @@ impl<W: Write> Sink<W> {
                 files_with_matches: opts.files_with_matches,
                 color,
                 themed: syntax.is_some(),
+                input_escape: highlight::InputEscape::default(),
                 theme: opts.theme.unwrap_or(&Theme::DARK),
                 label: Vec::new(),
                 fresh: true,
@@ -692,7 +694,7 @@ impl<W: Write> Output<W> {
             }
             if self.headers {
                 if self.wrote_any {
-                    if self.themed {
+                    if self.themed && !self.input_escape.active() {
                         self.styled_writer().style(RESET)?;
                     }
                     self.w.write_all(b"\n")?;
@@ -701,7 +703,7 @@ impl<W: Write> Output<W> {
                     inner: &mut self.w,
                     escape: self.escape,
                 };
-                if self.themed {
+                if self.themed && !self.input_escape.active() {
                     highlight::write_style(
                         &mut writer,
                         self.theme.file_header(),
@@ -709,7 +711,11 @@ impl<W: Write> Output<W> {
                     )?;
                     self.w.write_all(b"\n")?;
                 } else {
-                    color::write_styled_header(&mut writer, &self.label, self.color)?;
+                    color::write_styled_header(
+                        &mut writer,
+                        &self.label,
+                        self.color && !self.input_escape.active(),
+                    )?;
                 }
             }
             self.wrote_any = true;
@@ -762,14 +768,29 @@ impl<W: Write> Output<W> {
     ) -> io::Result<()> {
         self.begin()?;
         let theme = self.theme;
-        let mut writer = self.styled_writer();
+        let mut writer = Styled {
+            inner: &mut self.w,
+            escape: self.escape,
+        };
         if let Some((n, matched)) = number {
             let mut buf = [0u8; 21];
             let digits = number_digits(&mut buf[..20], n);
             buf[20] = if matched { b':' } else { b'-' };
-            highlight::write_style(&mut writer, theme.line_number(), &[&buf[20 - digits..]])?;
+            if self.input_escape.active() {
+                writer.write_all(&buf[20 - digits..])?;
+            } else {
+                highlight::write_style(&mut writer, theme.line_number(), &[&buf[20 - digits..]])?;
+            }
         }
-        highlight::write_line(&mut writer, line, spans, hits, theme, true)?;
+        highlight::write_line(
+            &mut writer,
+            line,
+            spans,
+            hits,
+            theme,
+            true,
+            &mut self.input_escape,
+        )?;
         self.ends_lf = line.last() == Some(&b'\n');
         self.n += 1;
         if self.line_buffered {

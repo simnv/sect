@@ -3,10 +3,10 @@ mod toml;
 mod xml;
 mod yaml;
 
-use super::{Family, Syntax, Variant};
+use super::{Family, MAX_NESTING, Syntax, Variant};
 use crate::{
     highlight::{Class, Highlighter, Span},
-    lines::{content, line_end},
+    lines::content,
 };
 
 pub(super) const FAMILY: Family = Family {
@@ -37,16 +37,7 @@ fn make(syntax: Syntax) -> Box<dyn Highlighter> {
 // The lexer also works when an explicit syntax is used in text mode.
 trait Lexer {
     fn scan<const EMIT: bool>(&mut self, line: &[u8], spans: &mut Vec<Span>);
-
-    fn skip(&mut self, bytes: &[u8]) {
-        let mut unused = Vec::new();
-        let mut at = 0;
-        while at < bytes.len() {
-            let end = line_end(bytes, at);
-            self.scan::<false>(content(&bytes[at..end]), &mut unused);
-            at = end;
-        }
-    }
+    fn skip(&mut self, bytes: &[u8]);
 }
 
 struct Scanner<T>(T);
@@ -58,6 +49,63 @@ impl<T: Lexer> Highlighter for Scanner<T> {
 
     fn skip(&mut self, bytes: &[u8]) {
         self.0.skip(bytes);
+    }
+}
+
+/// Store frame data only up to the depth limit. Count deeper frames so
+/// that a close can return the scanner to the last stored frame.
+struct Nesting<T> {
+    frames: Vec<T>,
+    extra: usize,
+}
+
+impl<T> Default for Nesting<T> {
+    fn default() -> Self {
+        Self { frames: Vec::new(), extra: 0 }
+    }
+}
+
+impl<T> Nesting<T> {
+    fn push(&mut self, frame: T) {
+        if self.frames.len() < MAX_NESTING {
+            self.frames.push(frame);
+        } else {
+            self.extra = self.extra.saturating_add(1);
+        }
+    }
+
+    fn pop(&mut self) {
+        if self.extra == 0 {
+            self.frames.pop();
+        } else {
+            self.extra -= 1;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.frames.clear();
+        self.extra = 0;
+    }
+
+    fn overflow(&self) -> bool {
+        self.extra != 0
+    }
+
+    fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    fn last(&self) -> Option<&T> {
+        (!self.overflow()).then(|| self.frames.last()).flatten()
+    }
+
+    fn last_mut(&mut self) -> Option<&mut T> {
+        (!self.overflow()).then(|| self.frames.last_mut()).flatten()
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.frames.capacity()
     }
 }
 

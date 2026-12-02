@@ -12,7 +12,7 @@
 //! banner (until its delimiter) and a `public-key-code begin` block (until
 //! `public-key-code end`).
 
-use super::{Family, Highlighter, Marker, Span, Syntax, Variant};
+use super::{Family, Highlighter, Marker, Span, Syntax, Variant, skip_lines};
 use crate::{
     highlight::{Class, tokens},
     lines::content,
@@ -303,7 +303,10 @@ impl Highlighter for Vrp {
     }
 
     fn skip(&mut self, bytes: &[u8]) {
-        for line in bytes.split_inclusive(|&b| b == b'\n') {
+        if !self.may_change(bytes) {
+            return;
+        }
+        skip_lines(bytes, |line| {
             let line = content(line);
             match self.context {
                 Context::Banner(delimiter) => {
@@ -317,16 +320,26 @@ impl Highlighter for Vrp {
                     }
                 }
                 Context::Config => {
-                    if let Some(at) = command_start(line) {
+                    if self.may_change(line) && let Some(at) = command_start(line) {
                         self.open(line, at);
                     }
                 }
             }
-        }
+        });
     }
 }
 
 impl Vrp {
+    fn may_change(&self, bytes: &[u8]) -> bool {
+        use memchr::memmem::find;
+        match self.context {
+            // These fragments are necessary parts of the two command words.
+            Context::Config => find(bytes, b"ead").is_some() || find(bytes, b"y-co").is_some(),
+            Context::KeyBlock => find(bytes, b"public-key-code").is_some(),
+            Context::Banner(delimiter) => banner_end(bytes, delimiter).is_some(),
+        }
+    }
+
     /// Find a context that the command at `at` opens. Return the start of a
     /// banner text, if there is one. `line` and `skip` use this function.
     fn open(&mut self, line: &[u8], at: usize) -> Option<usize> {
@@ -378,8 +391,10 @@ impl Vrp {
                 push(spans, at, end, Class::String);
                 break;
             }
-            let (word, end) = word(line, at);
+            let mut field = None;
             if pending != Pending::None {
+                let (word, end) = word(line, at);
+                field = Some((word, end));
                 let mode = self.secret_mode(word, previous);
                 let last = end + indent(&line[end..]) == line.len();
                 if !mode && (pending == Pending::Mode || last) {
@@ -404,6 +419,7 @@ impl Vrp {
                 // Do not search this line again for a closing quote.
                 no_close = true;
             }
+            let (word, end) = field.unwrap_or_else(|| word(line, at));
             if first {
                 first = false;
                 if !self.interface(word)
@@ -446,7 +462,10 @@ impl Vrp {
     fn tokens(&self, line: &[u8], start: usize, end: usize, spans: &mut Vec<Span>) -> usize {
         if line.get(end) == Some(&b' ') && self.interface_type(&line[start..end]) {
             let (number, number_end) = word(line, end + 1);
-            if number_end == end + 1 + number.len() && interface_number(number) == number.len() {
+            if !number.is_empty()
+                && number_end == end + 1 + number.len()
+                && interface_number(number) == number.len()
+            {
                 spans.push(Span::new(start, number_end, Class::Interface));
                 return number_end;
             }
@@ -625,7 +644,14 @@ fn word(line: &[u8], at: usize) -> (&[u8], usize) {
         .iter()
         .take_while(|&&b| !matches!(b, b' ' | b'\t'))
         .count();
+    #[cfg(test)]
+    WORD_VISITS.with(|visits| visits.set(visits.get() + len));
     (&line[start..start + len], start + len)
+}
+
+#[cfg(test)]
+thread_local! {
+    static WORD_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn indent(bytes: &[u8]) -> usize {
@@ -655,7 +681,37 @@ fn eq(word: &[u8], name: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::FAMILY;
+    use super::{Class, FAMILY, Syntax, WORD_VISITS};
+
+    #[test]
+    fn interface_type_does_not_include_a_trailing_space() {
+        let line = b"foo GigabitEthernet 1/0/1 ";
+        let mut scanner = Syntax::parse("vrp").unwrap().highlighter();
+        let mut spans = Vec::new();
+        scanner.line(line, &mut spans);
+        assert!(spans.iter().any(|span| span.class == Class::Interface
+            && &line[span.range.clone()] == b"GigabitEthernet 1/0/1"));
+
+        let line = b"foo GigabitEthernet ";
+        spans.clear();
+        scanner.line(line, &mut spans);
+        assert!(spans.iter().all(|span| span.range.end < line.len()), "{spans:?}");
+    }
+
+    #[test]
+    fn adjacent_quotes_have_linear_word_visits() {
+        for syntax in ["vrp", "comware"] {
+            let mut scanner = Syntax::parse(syntax).unwrap().highlighter();
+            let mut line = b"foo ".to_vec();
+            line.extend(b"\"a\"".repeat(4_096));
+            let mut spans = Vec::new();
+            WORD_VISITS.with(|visits| visits.set(0));
+            scanner.line(&line, &mut spans);
+            assert_eq!(spans.iter().filter(|s| s.class == Class::String).count(), 4_096);
+            let visits = WORD_VISITS.with(std::cell::Cell::get);
+            assert!(visits <= 2 * line.len(), "{syntax}: {visits} word bytes");
+        }
+    }
 
     /// The score of this family alone, with the rules of `registry::score`.
     fn total(sample: &str) -> u16 {

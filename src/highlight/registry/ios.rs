@@ -1,8 +1,8 @@
 //! Highlight the config and terminal output of the IOS-like family.
 
-use memchr::{memchr, memchr_iter, memmem};
+use memchr::{memchr, memchr2, memmem};
 
-use super::{Family, Highlighter, Marker, Span, Syntax, Variant};
+use super::{Family, Highlighter, Marker, Span, Syntax, Variant, skip_lines};
 use crate::{
     highlight::{Class, tokens},
     lines::content,
@@ -149,19 +149,33 @@ impl Highlighter for Ios {
     }
 
     fn skip(&mut self, bytes: &[u8]) {
-        let mut start = 0;
-        for lf in memchr_iter(b'\n', bytes) {
-            self.scan(content(&bytes[start..=lf]), None);
-            start = lf + 1;
-        }
-        if start < bytes.len() {
-            self.scan(&bytes[start..], None);
+        if self.may_change(bytes) {
+            skip_lines(bytes, |line| {
+                if self.may_change(line) {
+                    self.scan(content(line), None);
+                }
+            });
         }
     }
 }
 
 impl Ios {
+    fn may_change(&self, bytes: &[u8]) -> bool {
+        match self.context {
+            Context::Command => {
+                memchr2(b'"', b'\'', bytes).is_some()
+                    || memmem::find(bytes, b"banner").is_some()
+                    || memmem::find(bytes, b"certificate").is_some()
+            }
+            Context::Banner(delimiter) => delimiter.end(bytes).is_some(),
+            Context::Certificate => memmem::find(bytes, b"quit").is_some(),
+            Context::Quote(quote, _) => memchr(quote, bytes).is_some(),
+        }
+    }
+
     fn scan(&mut self, line: &[u8], mut spans: Spans<'_>) {
+        #[cfg(test)]
+        SCANS.with(|count| count.set(count.get() + 1));
         match self.context {
             Context::Command => {}
             Context::Banner(delimiter) => {
@@ -342,6 +356,21 @@ impl Ios {
             }
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[test]
+fn skip_does_not_scan_lines_without_context_markers() {
+    let mut ios = Syntax::parse("ios").unwrap().highlighter();
+    let lines = b"interface GigabitEthernet1/0\n description backbone\n no shutdown\n!\n".repeat(4_096);
+    SCANS.with(|count| count.set(0));
+    ios.skip(&lines);
+    assert_eq!(SCANS.with(std::cell::Cell::get), 0);
 }
 
 // Use the section words from network_tech's IOS top-level command list.

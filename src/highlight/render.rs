@@ -3,7 +3,7 @@ use std::{
     ops::Range,
 };
 
-use super::{Span, Theme};
+use super::{InputEscape, Span, Theme};
 use crate::color::{RESET, StyleWrite, Styled, align_hit};
 use crate::lines::content;
 
@@ -33,7 +33,15 @@ pub fn write_escapes(
         inner: w,
         escape: None,
     };
-    write_line(&mut w, line, spans, hits.iter().cloned(), theme, false)
+    write_line(
+        &mut w,
+        line,
+        spans,
+        hits.iter().cloned(),
+        theme,
+        false,
+        &mut InputEscape::default(),
+    )
 }
 
 pub(crate) fn write_line(
@@ -43,17 +51,23 @@ pub(crate) fn write_line(
     hits: impl Iterator<Item = Range<usize>>,
     theme: &Theme,
     align: bool,
+    escapes: &mut InputEscape,
 ) -> io::Result<()> {
     let end = content(line).len();
     let c = &line[..end];
-    let align = align && !c.is_ascii();
+    let ascii = c.is_ascii();
+    let align = align && !ascii;
     let range = |r: Range<usize>| if align { align_hit(c, r) } else { r };
     let mut hits = hits.filter(|hit| !hit.is_empty()).map(range).peekable();
     let mut runs = Runs {
         w,
-        line,
+        line: c,
         start: 0,
         style: None,
+        active: None,
+        ascii,
+        blocked: escapes.next(c, 0, ascii),
+        escapes,
     };
     if hits.peek().is_none() {
         let mut at = 0;
@@ -74,7 +88,7 @@ pub(crate) fn write_line(
         if at < end {
             runs.switch(None, at)?;
         }
-        return runs.finish(end);
+        return runs.finish(&line[end..]);
     }
 
     let mut at = 0;
@@ -108,7 +122,7 @@ pub(crate) fn write_line(
         runs.switch(style, at)?;
         at = stop;
     }
-    runs.finish(end)
+    runs.finish(&line[end..])
 }
 
 struct Runs<'a, W: ?Sized> {
@@ -116,6 +130,10 @@ struct Runs<'a, W: ?Sized> {
     line: &'a [u8],
     start: usize,
     style: Option<&'a [u8]>,
+    active: Option<&'a [u8]>,
+    ascii: bool,
+    blocked: Option<Range<usize>>,
+    escapes: &'a mut InputEscape,
 }
 
 impl<'a, W: StyleWrite + ?Sized> Runs<'a, W> {
@@ -124,26 +142,50 @@ impl<'a, W: StyleWrite + ?Sized> Runs<'a, W> {
         if style == self.style {
             return Ok(());
         }
-        if self.start < at {
-            self.w.write_all(&self.line[self.start..at])?;
-        }
-        if self.style.is_some() {
-            self.w.style(RESET)?;
-        }
-        if let Some(style) = style {
-            self.w.style(style)?;
-        }
+        self.write_to(at)?;
         self.style = style;
-        self.start = at;
         Ok(())
     }
 
-    fn finish(self, end: usize) -> io::Result<()> {
-        if self.start < end {
-            self.w.write_all(&self.line[self.start..end])?;
+    fn write_to(&mut self, end: usize) -> io::Result<()> {
+        while self.start < end {
+            let Some(blocked) = &self.blocked else {
+                return self.write(end, self.style);
+            };
+            if self.start < blocked.start {
+                self.write(end.min(blocked.start), self.style)?;
+            } else {
+                let stop = blocked.end;
+                self.write(end.min(stop), None)?;
+                if self.start == stop {
+                    self.blocked = self.escapes.next(self.line, stop, self.ascii);
+                }
+            }
         }
-        self.w.style(RESET)?;
-        self.w.write_all(&self.line[end..])
+        Ok(())
+    }
+
+    fn write(&mut self, end: usize, style: Option<&'a [u8]>) -> io::Result<()> {
+        if style != self.active {
+            if self.active.is_some() {
+                self.w.style(RESET)?;
+            }
+            if let Some(style) = style {
+                self.w.style(style)?;
+            }
+            self.active = style;
+        }
+        self.w.write_all(&self.line[self.start..end])?;
+        self.start = end;
+        Ok(())
+    }
+
+    fn finish(mut self, ending: &[u8]) -> io::Result<()> {
+        self.write_to(self.line.len())?;
+        if !self.escapes.active() {
+            self.w.style(RESET)?;
+        }
+        self.w.write_all(ending)
     }
 }
 
@@ -166,15 +208,40 @@ pub(super) fn check_spans(line: &[u8], spans: &[Span]) {
 /// Write the same class spans as readable tags. Do not tag line endings.
 pub fn write_tags(w: &mut impl Write, line: &[u8], spans: &[Span]) -> io::Result<()> {
     check_spans(line, spans);
+    let c = content(line);
+    let ascii = c.is_ascii();
+    let mut escapes = InputEscape::default();
+    let mut blocked = escapes.next(c, 0, ascii);
     let mut at = 0;
     for span in spans {
-        let start = span.range.start;
+        let mut start = span.range.start;
         let stop = span.range.end;
-        w.write_all(&line[at..start])?;
-        write!(w, "[{}]", span.class.name())?;
-        w.write_all(&line[start..stop])?;
-        w.write_all(b"[/]")?;
-        at = stop;
+        while let Some(range) = &blocked {
+            if range.start >= stop {
+                break;
+            }
+            if start < range.start {
+                w.write_all(&line[at..start])?;
+                write_tag(w, &line[start..range.start], span)?;
+                at = range.start;
+            }
+            start = start.max(range.end);
+            if start >= stop {
+                break;
+            }
+            blocked = escapes.next(c, range.end, ascii);
+        }
+        if start < stop {
+            w.write_all(&line[at..start])?;
+            write_tag(w, &line[start..stop], span)?;
+            at = stop;
+        }
     }
     w.write_all(&line[at..])
+}
+
+fn write_tag(w: &mut impl Write, bytes: &[u8], span: &Span) -> io::Result<()> {
+    write!(w, "[{}]", span.class.name())?;
+    w.write_all(bytes)?;
+    w.write_all(b"[/]")
 }

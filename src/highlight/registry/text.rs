@@ -36,7 +36,6 @@ impl Highlighter for Text {
                 }
                 b'%' => cisco_event(rest).map_or((1, None), |(len, class)| (len, Some(class))),
                 b'*' => syslog(&rest[1..]).map_or((1, None), |len| (len + 1, Some(Class::Time))),
-                b'\x1b' => (csi_len(rest).unwrap_or(1), None),
                 b':' if rest.starts_with(b"::") => {
                     let (len, class) = classify_network(rest, 0, true);
                     (len, class.filter(|_| previous.is_none_or(|b| !word_byte(b))))
@@ -225,13 +224,6 @@ fn cisco_event(bytes: &[u8]) -> Option<(usize, Class)> {
         return None;
     }
     Some((facility + mnemonic + 4, class))
-}
-
-/// Keep source CSI bytes together. They do not set a token class.
-fn csi_len(bytes: &[u8]) -> Option<usize> {
-    let tail = bytes.strip_prefix(b"\x1b[")?;
-    let n = tail.iter().take_while(|b| (0x20..=0x3f).contains(*b)).count();
-    matches!(tail.get(n), Some(0x40..=0x7e)).then_some(n + 3)
 }
 
 fn numeric_time(bytes: &[u8]) -> Option<usize> {

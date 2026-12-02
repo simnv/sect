@@ -1,6 +1,7 @@
 //! Check the syntax registry and the two renderers against the same spans.
 
 use std::{
+    collections::HashSet,
     fs,
     io::Write,
     path::Path,
@@ -76,6 +77,55 @@ fn assert_strip(syntax: Syntax, bytes: &[u8]) {
     }
 }
 
+fn assert_only_sgr_insertions(syntax: Syntax, bytes: &[u8]) {
+    let mut scanner = syntax.highlighter();
+    let mut spans = Vec::new();
+    let mut styled = Vec::new();
+    for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+        spans.clear();
+        styled.clear();
+        scanner.line(line, &mut spans);
+        highlight::write_escapes(&mut styled, line, &spans, &[], &Theme::DARK).unwrap();
+        assert!(
+            only_sgr_insertions(line, &styled),
+            "{}: {line:?} => {styled:?}",
+            syntax.name()
+        );
+    }
+}
+
+fn only_sgr_insertions(source: &[u8], styled: &[u8]) -> bool {
+    let mut pending = vec![(0, 0)];
+    let mut seen = HashSet::new();
+    while let Some((mut plain, mut rendered)) = pending.pop() {
+        while let Some(&b) = styled.get(rendered) {
+            if b == 0x1b
+                && let Some(sgr) = styled[rendered..].strip_prefix(b"\x1b[")
+            {
+                let end = sgr
+                    .iter()
+                    .take_while(|b| b.is_ascii_digit() || **b == b';')
+                    .count();
+                if sgr.get(end) == Some(&b'm') {
+                    let next = (plain, rendered + 3 + end);
+                    if seen.insert(next) {
+                        pending.push(next);
+                    }
+                }
+            }
+            if source.get(plain) != Some(&b) {
+                break;
+            }
+            plain += 1;
+            rendered += 1;
+        }
+        if plain == source.len() && rendered == styled.len() {
+            return true;
+        }
+    }
+    false
+}
+
 fn syntax_names() -> Vec<Syntax> {
     let mut names = Vec::new();
     highlight::list_syntaxes(&mut names).unwrap();
@@ -84,6 +134,150 @@ fn syntax_names() -> Vec<Syntax> {
         .lines()
         .map(|line| Syntax::parse(line.split('\t').next().unwrap()).unwrap())
         .collect()
+}
+
+fn check_skip_splits(syntax: Syntax, sample: &[u8]) {
+    let lines: Vec<_> = sample.split_inclusive(|&byte| byte == b'\n').collect();
+    let mut reference = syntax.highlighter();
+    let full: Vec<_> = lines
+        .iter()
+        .map(|line| {
+            let mut spans = Vec::new();
+            reference.line(line, &mut spans);
+            spans
+        })
+        .collect();
+    let mut offset = 0;
+    for (split, skipped) in lines.iter().enumerate() {
+        let mut test = syntax.highlighter();
+        test.skip(&sample[..offset]);
+        let mut spans = Vec::new();
+        for (relative, (line, expected)) in lines[split..].iter().zip(&full[split..]).enumerate() {
+            spans.clear();
+            test.line(line, &mut spans);
+            assert_eq!(
+                spans,
+                *expected,
+                "{} split {split}, line {}",
+                syntax.name(),
+                split + relative
+            );
+        }
+        offset += skipped.len();
+    }
+}
+
+#[test]
+fn skip_matches_line_at_every_context_split() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/highlight");
+    let ios = b"r# banner motd ^Copen\r\ninside\nend^C ignored\n  certificate self-signed 42\nABCD\n quit \nkey \"open\nsecret body\nclose\" 'next\nend'\nno banner motd +\ndescription ignored quote \"\ninterface Ethernet1";
+    for syntax in syntax_names() {
+        let mut count = 0;
+        for entry in root.join(syntax.name()).read_dir().unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "in") {
+                check_skip_splits(syntax, &fs::read(path).unwrap());
+                count += 1;
+            }
+        }
+        assert!(count > 0, "{}", syntax.name());
+        match syntax.name() {
+            "ios" | "iosxe" | "nxos" | "iosxr" | "eos" => check_skip_splits(syntax, ios),
+            "fortios" => check_skip_splits(syntax, b"set x foo\"literal \"\ninside\nend\"\n"),
+            "yaml" => check_skip_splits(
+                syntax,
+                b"key: value\naddress:\n  city: a\n  map: |\n    block\nnew: 2",
+            ),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn input_escapes_have_no_style_in_any_syntax() {
+    let repro = include_bytes!("../.scratch/highlighting/reports/11-repro-neon/l3-escape-bytes.in");
+    let items: &[(&[u8], bool)] = &[
+        (&repro[..5], false),
+        (b"ERROR", true),
+        (&repro[10..14], false),
+        (b" ", true),
+        (&repro[15..21], false),
+        (b" ", true),
+        (b"\x1bPq42\x1b\\", false),
+        (b" ", true),
+        (b"\x1b(0", false),
+        (b" ", true),
+        (b"\xc2\x9b31m", false),
+        (b" ", true),
+        (b"\x9dtitle\x9c", false),
+        (b" ", true),
+        (b"\x84", false),
+        (b" ERROR \xe2\x80\x9b", true),
+    ];
+    let mut line = Vec::new();
+    let mut expected = Vec::new();
+    for (bytes, styled) in items {
+        line.extend_from_slice(bytes);
+        if *styled {
+            expected.extend_from_slice(Theme::DARK.hit());
+        }
+        expected.extend_from_slice(bytes);
+        if *styled {
+            expected.extend_from_slice(b"\x1b[0m");
+        }
+    }
+    line.extend_from_slice(b"\r\n");
+    expected.extend_from_slice(b"\r\n");
+    for syntax in syntax_names() {
+        let mut spans = Vec::new();
+        syntax.highlighter().line(&line, &mut spans);
+        let mut out = Vec::new();
+        let hit = 0..line.len() - 2;
+        highlight::write_escapes(
+            &mut out,
+            &line,
+            &spans,
+            std::slice::from_ref(&hit),
+            &Theme::DARK,
+        )
+        .unwrap();
+        assert_eq!(out, expected, "{}", syntax.name());
+
+        let mut out = Vec::new();
+        highlight::write_escapes(&mut out, &line, &spans, &[], &Theme::DARK).unwrap();
+        for (control, styled) in items {
+            if !styled {
+                assert!(
+                    out.windows(control.len()).any(|bytes| bytes == *control),
+                    "{} splits {control:?}",
+                    syntax.name()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn input_control_string_across_output_lines_has_no_style() {
+    let input = b"ERROR \x1b]title\r\nINFO 42\x07 ERROR\n";
+    let out = ok(
+        &[
+            "-f",
+            "text",
+            "--syntax",
+            "text",
+            "--highlight",
+            "always",
+            "--theme",
+            "sect-dark",
+            "--exclude",
+            "absent",
+        ],
+        input,
+    );
+    let control = b"\x1b]title\r\nINFO 42\x07";
+    assert!(out.windows(control.len()).any(|bytes| bytes == control));
+    assert!(out.ends_with(&[Theme::DARK.style(Class::LogError), b"ERROR\x1b[0m\n"].concat()));
 }
 
 #[test]
@@ -141,7 +335,7 @@ fn strip_random_inputs_for_all_syntaxes() {
             bytes.splice(size / 2..size / 2, b"\x1b[0m".iter().copied());
         }
         for &syntax in &syntaxes {
-            assert_strip(syntax, &bytes);
+            assert_only_sgr_insertions(syntax, &bytes);
         }
     }
 }
@@ -412,7 +606,7 @@ fn theme_header_separator_has_a_reset() {
 #[test]
 fn strip_accepts_literal_sgr_in_source() {
     for syntax in syntax_names() {
-        assert_strip(syntax, b"INFO x\x1b[0m\x1b[31m\n");
+        assert_only_sgr_insertions(syntax, b"INFO x\x1b[0m\x1b[31m\n");
     }
 }
 
