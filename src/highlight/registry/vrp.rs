@@ -12,7 +12,7 @@
 //! banner (until its delimiter) and a `public-key-code begin` block (until
 //! `public-key-code end`).
 
-use super::{Family, Highlighter, Marker, Span, Syntax, Variant};
+use super::{Family, Highlighter, Marker, Span, Syntax, Variant, skip_lines};
 use crate::{
     highlight::{Class, tokens},
     lines::content,
@@ -303,7 +303,10 @@ impl Highlighter for Vrp {
     }
 
     fn skip(&mut self, bytes: &[u8]) {
-        for line in bytes.split_inclusive(|&b| b == b'\n') {
+        if !self.may_change(bytes) {
+            return;
+        }
+        skip_lines(bytes, |line| {
             let line = content(line);
             match self.context {
                 Context::Banner(delimiter) => {
@@ -317,16 +320,26 @@ impl Highlighter for Vrp {
                     }
                 }
                 Context::Config => {
-                    if let Some(at) = command_start(line) {
+                    if self.may_change(line) && let Some(at) = command_start(line) {
                         self.open(line, at);
                     }
                 }
             }
-        }
+        });
     }
 }
 
 impl Vrp {
+    fn may_change(&self, bytes: &[u8]) -> bool {
+        use memchr::memmem::find;
+        match self.context {
+            // These fragments are necessary parts of the two command words.
+            Context::Config => find(bytes, b"ead").is_some() || find(bytes, b"y-co").is_some(),
+            Context::KeyBlock => find(bytes, b"public-key-code").is_some(),
+            Context::Banner(delimiter) => banner_end(bytes, delimiter).is_some(),
+        }
+    }
+
     /// Find a context that the command at `at` opens. Return the start of a
     /// banner text, if there is one. `line` and `skip` use this function.
     fn open(&mut self, line: &[u8], at: usize) -> Option<usize> {

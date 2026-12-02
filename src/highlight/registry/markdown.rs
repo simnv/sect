@@ -11,7 +11,7 @@
 
 mod inline;
 
-use super::{Family, Highlighter, MAX_NESTING, Marker, Span, Syntax, Variant};
+use super::{Family, Highlighter, MAX_NESTING, Marker, Span, Syntax, Variant, skip_lines};
 use crate::{highlight::Class, lines::content};
 
 pub(super) const FAMILY: Family = Family {
@@ -109,10 +109,44 @@ impl Highlighter for Markdown {
 
     fn skip(&mut self, bytes: &[u8]) {
         self.emit = false;
-        for line in bytes.split_inclusive(|&b| b == b'\n') {
-            self.advance(line);
+        if !self.comment && self.fence.is_none() && self.lists.is_empty()
+            && self.quotes == 0 && !self.table
+            && let Some(last) = last_simple_line(bytes)
+        {
+            self.paragraph = false;
+            self.pipes = false;
+            self.advance(last);
+            return;
+        }
+        skip_lines(bytes, |line| {
+            if line.first().is_some_and(u8::is_ascii_alphabetic)
+                && !self.comment && self.fence.is_none()
+                && self.lists.is_empty() && self.quotes == 0
+            {
+                self.paragraph = true;
+                self.pipes = memchr::memchr(b'|', line).is_some();
+            } else {
+                self.advance(line);
+            }
+        });
+    }
+}
+
+/// A heading, a blank line or unindented prose changes only the paragraph.
+fn last_simple_line(bytes: &[u8]) -> Option<&[u8]> {
+    let simple = |b: u8| b.is_ascii_alphabetic() || matches!(b, b'#' | b'\n' | b'\r');
+    let &first = bytes.first()?;
+    if !simple(first) {
+        return None;
+    }
+    let mut start = 0;
+    for lf in memchr::memchr_iter(b'\n', &bytes[..bytes.len() - 1]) {
+        start = lf + 1;
+        if !simple(bytes[start]) {
+            return None;
         }
     }
+    Some(&bytes[start..])
 }
 
 /// Skip spaces and tabs. A tab goes to the next multiple of 4 columns.

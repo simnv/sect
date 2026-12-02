@@ -1,4 +1,4 @@
-use super::{Family, Highlighter, Marker, Span, Variant, appliance as lex};
+use super::{Family, Highlighter, Marker, Span, Variant, appliance as lex, skip_lines};
 use crate::{highlight::Class, lines::content};
 
 pub(super) const FAMILY: Family = Family {
@@ -89,12 +89,16 @@ impl Highlighter for RouterOs {
         if bytes.is_empty() {
             return;
         }
-        if self.quote.can_skip(bytes) && memchr::memchr(b'\\', bytes).is_none() {
+        if self.quote.can_skip(bytes, |_| true) {
             self.next = Position::Command;
         } else {
-            for line in bytes.split_inclusive(|&b| b == b'\n') {
-                self.scan(line, None);
-            }
+            skip_lines(bytes, |line| {
+                if self.quote.can_skip_line(line, |_| true) && memchr::memchr(b'\\', line).is_none() {
+                    self.next = Position::Command;
+                } else {
+                    self.scan(line, None);
+                }
+            });
         }
     }
 }

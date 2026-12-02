@@ -6,7 +6,7 @@ mod yaml;
 use super::{Family, MAX_NESTING, Syntax, Variant};
 use crate::{
     highlight::{Class, Highlighter, Span},
-    lines::{content, line_end},
+    lines::content,
 };
 
 pub(super) const FAMILY: Family = Family {
@@ -37,16 +37,7 @@ fn make(syntax: Syntax) -> Box<dyn Highlighter> {
 // The lexer also works when an explicit syntax is used in text mode.
 trait Lexer {
     fn scan<const EMIT: bool>(&mut self, line: &[u8], spans: &mut Vec<Span>);
-
-    fn skip(&mut self, bytes: &[u8]) {
-        let mut unused = Vec::new();
-        let mut at = 0;
-        while at < bytes.len() {
-            let end = line_end(bytes, at);
-            self.scan::<false>(content(&bytes[at..end]), &mut unused);
-            at = end;
-        }
-    }
+    fn skip(&mut self, bytes: &[u8]);
 }
 
 struct Scanner<T>(T);

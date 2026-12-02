@@ -1,4 +1,5 @@
 use super::{Class, Lexer, Nesting, Span, quote_end, space, span};
+use crate::{highlight::registry::skip_lines, lines::content};
 
 #[derive(Clone, Copy)]
 enum Frame {
@@ -128,6 +129,28 @@ impl Lexer for Toml {
                 span::<EMIT>(spans, start, at, class);
             }
         }
+    }
+
+    fn skip(&mut self, bytes: &[u8]) {
+        if self.may_change(bytes) {
+            let mut unused = Vec::new();
+            skip_lines(bytes, |line| {
+                if self.may_change(line) {
+                    self.scan::<false>(content(line), &mut unused);
+                }
+            });
+        }
+    }
+}
+
+impl Toml {
+    fn may_change(&self, bytes: &[u8]) -> bool {
+        use memchr::{memchr2, memmem::find};
+        self.quote.is_some()
+            || !self.frames.is_empty()
+            || memchr2(b'[', b'{', bytes).is_some()
+            || find(bytes, b"\"\"\"").is_some()
+            || find(bytes, b"'''").is_some()
     }
 }
 

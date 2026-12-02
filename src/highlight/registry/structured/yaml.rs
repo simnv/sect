@@ -1,6 +1,7 @@
-use memchr::memchr;
+use memchr::{memchr, memchr2_iter};
 
 use super::{Class, Lexer, Nesting, Span, quote_end, space, span};
+use crate::{highlight::registry::skip_lines, lines::content};
 
 struct Block {
     minimum: usize,
@@ -270,9 +271,54 @@ impl Lexer for Yaml {
             }
         }
     }
+
+    fn skip(&mut self, bytes: &[u8]) {
+        let mut unused = Vec::new();
+        skip_lines(bytes, |line| {
+            let line = content(line);
+            if (!line.is_empty() || self.quote.is_some() || self.block.is_some())
+                && !self.skip_plain_field(line)
+            {
+                self.scan::<false>(line, &mut unused);
+            }
+        });
+    }
 }
 
 impl Yaml {
+    /// Skip a simple block key with a plain scalar value or no value.
+    fn skip_plain_field(&mut self, line: &[u8]) -> bool {
+        if !self.flow.is_empty() || self.quote.is_some() || self.block.is_some() || self.explicit.is_some() {
+            return false;
+        }
+        let Some(colon) = memchr(b':', line) else { return false };
+        let key = line[..colon].trim_ascii_start();
+        let column = colon - key.len();
+        if key.is_empty() || !line[..column].iter().all(|&b| b == b' ')
+            || !key[0].is_ascii_alphanumeric()
+            || !key.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || !separator(line, colon + 1, false)
+        {
+            return false;
+        }
+        let value = space(line, colon + 1);
+        if value < line.len() && (!line[value].is_ascii_alphanumeric()
+            || memchr::memchr2(b':', b'#', &line[value..]).is_some())
+        {
+            return false;
+        }
+        let base = if self.plain.is_some() && column >= self.plain_minimum { colon } else { column };
+        if value == line.len() {
+            self.pending = Some(base);
+            self.plain = None;
+        } else {
+            self.pending = None;
+            self.plain = Some(Class::String);
+            self.plain_minimum = base + 1;
+        }
+        true
+    }
+
     fn expects_key(&self) -> bool {
         self.flow.last().map_or_else(
             || self.explicit.is_some(),
@@ -295,6 +341,17 @@ fn separator(line: &[u8], at: usize, flow: bool) -> bool {
 }
 
 fn plain_end(line: &[u8], mut at: usize, flow: bool) -> usize {
+    if !flow {
+        for i in memchr2_iter(b':', b'#', &line[at..]) {
+            let at = at + i;
+            if line[at] == b':' && separator(line, at + 1, false)
+                || line[at] == b'#' && (at == 0 || line[at - 1].is_ascii_whitespace())
+            {
+                return at;
+            }
+        }
+        return line.len();
+    }
     while let Some(&b) = line.get(at) {
         if (b == b':' && separator(line, at + 1, flow))
             || (b == b'#' && (at == 0 || line[at - 1].is_ascii_whitespace()))

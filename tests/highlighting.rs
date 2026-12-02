@@ -136,6 +136,63 @@ fn syntax_names() -> Vec<Syntax> {
         .collect()
 }
 
+fn check_skip_splits(syntax: Syntax, sample: &[u8]) {
+    let lines: Vec<_> = sample.split_inclusive(|&byte| byte == b'\n').collect();
+    let mut reference = syntax.highlighter();
+    let full: Vec<_> = lines
+        .iter()
+        .map(|line| {
+            let mut spans = Vec::new();
+            reference.line(line, &mut spans);
+            spans
+        })
+        .collect();
+    let mut offset = 0;
+    for (split, skipped) in lines.iter().enumerate() {
+        let mut test = syntax.highlighter();
+        test.skip(&sample[..offset]);
+        let mut spans = Vec::new();
+        for (relative, (line, expected)) in lines[split..].iter().zip(&full[split..]).enumerate() {
+            spans.clear();
+            test.line(line, &mut spans);
+            assert_eq!(
+                spans,
+                *expected,
+                "{} split {split}, line {}",
+                syntax.name(),
+                split + relative
+            );
+        }
+        offset += skipped.len();
+    }
+}
+
+#[test]
+fn skip_matches_line_at_every_context_split() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/highlight");
+    let ios = b"r# banner motd ^Copen\r\ninside\nend^C ignored\n  certificate self-signed 42\nABCD\n quit \nkey \"open\nsecret body\nclose\" 'next\nend'\nno banner motd +\ndescription ignored quote \"\ninterface Ethernet1";
+    for syntax in syntax_names() {
+        let mut count = 0;
+        for entry in root.join(syntax.name()).read_dir().unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "in") {
+                check_skip_splits(syntax, &fs::read(path).unwrap());
+                count += 1;
+            }
+        }
+        assert!(count > 0, "{}", syntax.name());
+        match syntax.name() {
+            "ios" | "iosxe" | "nxos" | "iosxr" | "eos" => check_skip_splits(syntax, ios),
+            "fortios" => check_skip_splits(syntax, b"set x foo\"literal \"\ninside\nend\"\n"),
+            "yaml" => check_skip_splits(
+                syntax,
+                b"key: value\naddress:\n  city: a\n  map: |\n    block\nnew: 2",
+            ),
+            _ => {}
+        }
+    }
+}
+
 #[test]
 fn input_escapes_have_no_style_in_any_syntax() {
     let repro = include_bytes!("../.scratch/highlighting/reports/11-repro-neon/l3-escape-bytes.in");

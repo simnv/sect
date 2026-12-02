@@ -10,6 +10,17 @@ use super::{Highlighter, Span};
 pub(super) const SAMPLE_LEN: usize = 64 * 1024;
 const MAX_NESTING: usize = 1_024;
 
+fn skip_lines(bytes: &[u8], mut advance: impl FnMut(&[u8])) {
+    let mut at = 0;
+    for lf in memchr::memchr_iter(b'\n', bytes) {
+        advance(&bytes[at..=lf]);
+        at = lf + 1;
+    }
+    if at < bytes.len() {
+        advance(&bytes[at..]);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Syntax(&'static str);
 
