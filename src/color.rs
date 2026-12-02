@@ -129,28 +129,62 @@ pub fn write_highlighted_line(
     }
 }
 
-/// Writes `line` with the byte ranges `spans` (sorted, not overlapping,
-/// relative to the line) in bold red. Color stops at the line ending.
-pub fn write_spans_line(
+/// Writes one line that is the concatenation of `parts`, with the byte
+/// ranges `spans` (sorted, not overlapping, relative to the concatenation)
+/// in bold red. Color stops at the line ending.
+pub fn write_spans_parts(
     w: &mut impl Write,
-    line: &[u8],
+    parts: &[&[u8]],
     spans: &[std::ops::Range<usize>],
 ) -> io::Result<()> {
-    let c = content(line);
+    if spans.is_empty() {
+        for part in parts {
+            w.write_all(part)?;
+        }
+        return Ok(());
+    }
+    let total: usize = parts.iter().map(|p| p.len()).sum();
+    let byte_at = |mut i: usize| {
+        for part in parts {
+            if i < part.len() {
+                return part[i];
+            }
+            i -= part.len();
+        }
+        0
+    };
+    let ending = match total {
+        n if n >= 2 && byte_at(n - 1) == b'\n' && byte_at(n - 2) == b'\r' => 2,
+        n if n >= 1 && byte_at(n - 1) == b'\n' => 1,
+        _ => 0,
+    };
+    let content = total - ending;
+    // Writes bytes [from, to) of the concatenation.
+    let write_range = |w: &mut dyn Write, from: usize, to: usize| -> io::Result<()> {
+        let mut offset = 0;
+        for part in parts {
+            let (a, b) = (from.max(offset), to.min(offset + part.len()));
+            if a < b {
+                w.write_all(&part[a - offset..b - offset])?;
+            }
+            offset += part.len();
+        }
+        Ok(())
+    };
     let mut pos = 0;
     for span in spans {
         let start = span.start.max(pos);
-        let end = span.end.min(c.len());
+        let end = span.end.min(content);
         if start >= end {
             continue;
         }
-        w.write_all(&c[pos..start])?;
+        write_range(w, pos, start)?;
         w.write_all(BOLD_RED)?;
-        w.write_all(&c[start..end])?;
+        write_range(w, start, end)?;
         w.write_all(RESET)?;
         pos = end;
     }
-    w.write_all(&line[pos..])
+    write_range(w, pos, total)
 }
 
 #[cfg(test)]
@@ -232,11 +266,16 @@ mod tests {
     #[test]
     fn spans_stop_at_the_line_ending() {
         let mut out = Vec::new();
-        write_spans_line(&mut out, b"ab cd\r\n", &[0..1, 3..7]).unwrap();
+        write_spans_parts(&mut out, &[b"ab cd\r\n"], &[0..1, 3..7]).unwrap();
         assert_eq!(out, b"\x1b[1;31ma\x1b[0mb \x1b[1;31mcd\x1b[0m\r\n");
         out.clear();
-        write_spans_line(&mut out, b"ab", &[]).unwrap();
+        write_spans_parts(&mut out, &[b"ab"], &[]).unwrap();
         assert_eq!(out, b"ab");
+        // A span across parts, and the line ending in the last part.
+        out.clear();
+        let span = std::slice::from_ref(&(1..5));
+        write_spans_parts(&mut out, &[b"  ", b"ab", b"c", b"\n"], span).unwrap();
+        assert_eq!(out, b" \x1b[1;31m abc\x1b[0m\n");
     }
 
     #[test]

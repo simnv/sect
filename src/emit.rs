@@ -5,21 +5,30 @@
 //!
 //! - **Line expansion.** If only spaces or tabs are before a member on its
 //!   first line, and after its last byte the line holds only spaces, tabs,
-//!   an optional `,` and (YAML, TOML) an optional `#` comment, the member
+//!   a separator `,` (JSON, TOML) and a `#` comment (TOML), the member
 //!   prints as its complete source lines. If not, it prints as its bytes
-//!   and LF.
+//!   and LF; a member with more than one line gets blanks up to the column
+//!   of its start before its first line (spec 7).
 //! - **`-v`.** The input without the members. A member that fills complete
-//!   lines goes with its lines. A member inside a line goes with one
-//!   adjacent `,` (the one after it, else the one before it), so that
-//!   pretty JSON stays valid where possible.
+//!   lines goes with its lines; in JSON, if it was the last member of its
+//!   container, the `,` that is then left before it goes too. A member
+//!   inside a line goes with one adjacent `,` (JSON, TOML: the one after
+//!   it, else the one before it), so that the document stays valid where
+//!   possible. In XML no character data goes with a member.
 //! - **`-n`.** The input line number of each output line, `N:` for a line
 //!   that holds a hit, `N-` for the others (and for all lines of `-v`).
+//!
+//! The output borrows the input: padding and an added LF are separate parts
+//! of a line ([`Sink::line_parts`], [`Sink::bulk_parts`]). Line starts and
+//! columns are cached across the members, which come in input order, so the
+//! time is linear also for many members on one long line.
 
 use std::io::{self, Write};
 use std::ops::Range;
 
 use memchr::{memchr, memrchr};
 
+use crate::detect::Kind;
 use crate::lines::line_end;
 use crate::sink::Sink;
 
@@ -28,10 +37,53 @@ fn is_blank(b: u8) -> bool {
     b == b' ' || b == b'\t'
 }
 
-/// The complete source lines of `member` if the expansion rule allows it.
-/// `comments`: a `#` comment after the member is allowed (YAML, TOML).
-pub fn expand(doc: &[u8], member: &Range<usize>, comments: bool) -> Option<Range<usize>> {
-    let start = memrchr(b'\n', &doc[..member.start]).map_or(0, |i| i + 1);
+/// The punctuation rules of a format.
+#[derive(Clone, Copy, Debug)]
+pub struct Syntax {
+    /// `,` separates members (JSON, TOML arrays and inline tables).
+    pub comma: bool,
+    /// A `#` comment can follow a member on its line (TOML, YAML).
+    pub comments: bool,
+    /// Remove the `,` that the removal of a last member leaves (JSON).
+    pub trailing_comma: bool,
+}
+
+impl Syntax {
+    pub fn of(kind: Kind) -> Syntax {
+        match kind {
+            Kind::Json | Kind::Jsonl => Syntax {
+                comma: true,
+                comments: false,
+                trailing_comma: true,
+            },
+            Kind::Toml => Syntax {
+                comma: true,
+                comments: true,
+                trailing_comma: false,
+            },
+            Kind::Yaml => Syntax {
+                comma: true,
+                comments: true,
+                trailing_comma: false,
+            },
+            Kind::Xml => Syntax {
+                comma: false,
+                comments: false,
+                trailing_comma: false,
+            },
+        }
+    }
+}
+
+/// The complete source lines of `member` if the expansion rule allows it,
+/// and whether a `,` follows it on its last line. `start` is the start of
+/// the line that holds `member.start`.
+pub fn expand(
+    doc: &[u8],
+    member: &Range<usize>,
+    start: usize,
+    syntax: Syntax,
+) -> Option<(Range<usize>, bool)> {
     if !doc[start..member.start].iter().all(|&b| is_blank(b)) {
         return None;
     }
@@ -42,29 +94,19 @@ pub fn expand(doc: &[u8], member: &Range<usize>, comments: bool) -> Option<Range
         }
     };
     skip(&mut i);
-    if doc.get(i) == Some(&b',') {
+    let comma = syntax.comma && doc.get(i) == Some(&b',');
+    if comma {
         i += 1;
         skip(&mut i);
     }
-    match doc.get(i) {
-        None => Some(start..doc.len()),
-        Some(b'\n') => Some(start..i + 1),
-        Some(b'\r') if doc.get(i + 1) == Some(&b'\n') => Some(start..i + 2),
-        Some(b'#') if comments => Some(start..line_end(doc, i)),
-        Some(_) => None,
-    }
-}
-
-/// Writes blanks for the column after `prefix` (the bytes before a member
-/// on its line): a space for each character, a tab for a tab.
-fn column(prefix: &[u8], out: &mut Vec<u8>) {
-    for &b in prefix {
-        match b {
-            b'\t' => out.push(b'\t'),
-            0x80..=0xbf => {}
-            _ => out.push(b' '),
-        }
-    }
+    let range = match doc.get(i) {
+        None => start..doc.len(),
+        Some(b'\n') => start..i + 1,
+        Some(b'\r') if doc.get(i + 1) == Some(&b'\n') => start..i + 2,
+        Some(b'#') if syntax.comments => start..line_end(doc, i),
+        Some(_) => return None,
+    };
+    Some((range, comma))
 }
 
 /// Counts LF bytes. The plain loop compiles to vector code.
@@ -96,13 +138,62 @@ impl LineCursor {
     }
 }
 
+/// The start of the line of a position, and the blanks for its column,
+/// moved forward only: each byte of the input is scanned one time.
+struct Columns {
+    /// Scanned up to here.
+    pos: usize,
+    /// The start of the line that holds `pos`.
+    start: usize,
+    /// The blanks for the column of `pos` (filled only on request).
+    pad: Vec<u8>,
+    /// `pad` holds the blanks for `start..pad_pos`.
+    pad_pos: usize,
+}
+
+impl Columns {
+    fn new() -> Columns {
+        Columns {
+            pos: 0,
+            start: 0,
+            pad: Vec::new(),
+            pad_pos: 0,
+        }
+    }
+
+    /// The start of the line that holds `doc[at]`.
+    fn start(&mut self, doc: &[u8], at: usize) -> usize {
+        debug_assert!(at >= self.pos);
+        if let Some(i) = memrchr(b'\n', &doc[self.pos..at]) {
+            self.start = self.pos + i + 1;
+        }
+        self.pos = at;
+        self.start
+    }
+
+    /// Blanks up to the column of `doc[at]`: a space for each character
+    /// before it on its line, a tab for a tab. Call [`Columns::start`] for
+    /// `at` first.
+    fn pad(&mut self, doc: &[u8], at: usize) -> &[u8] {
+        if self.pad_pos < self.start || self.pad_pos > at {
+            self.pad.clear();
+            self.pad_pos = self.start;
+        }
+        for &b in &doc[self.pad_pos..at] {
+            match b {
+                b'\t' => self.pad.push(b'\t'),
+                0x80..=0xbf => {}
+                _ => self.pad.push(b' '),
+            }
+        }
+        self.pad_pos = at;
+        &self.pad
+    }
+}
+
 /// Reusable buffers of the emitter.
 #[derive(Default)]
 pub struct Emitter {
-    /// A member and its added LF.
-    scratch: Vec<u8>,
-    /// An output line of `-v` made of more than one piece.
-    pending: Vec<u8>,
     /// Hits of one output line, relative to the line.
     spans: Vec<Range<usize>>,
     /// Ranges that `-v` removes.
@@ -112,19 +203,22 @@ pub struct Emitter {
 impl Emitter {
     /// Outputs the members of `doc` (default mode). `first_line` is the line
     /// number of `doc[0]`.
+    #[allow(clippy::too_many_arguments)]
     pub fn selected<W: Write>(
         &mut self,
         doc: &[u8],
         members: &[Range<usize>],
         hits: &[Range<usize>],
-        comments: bool,
+        syntax: Syntax,
         first_line: u64,
         sink: &mut Sink<W>,
     ) -> io::Result<()> {
         let numbers = sink.line_numbers();
         let color = sink.colors();
+        let plain = sink.plain();
         let lines = sink.wants_lines();
         let mut cursor = LineCursor::new(first_line);
+        let mut columns = Columns::new();
         let mut next_hit = 0;
         for member in members {
             sink.section();
@@ -134,64 +228,58 @@ impl Emitter {
             if sink.should_stop() {
                 break;
             }
-            // `pad`: bytes in front of the member's first line (spec 7: a
-            // member inside a line with more than one line keeps its column).
-            let (base, pad, out): (usize, usize, &[u8]) = match expand(doc, member, comments) {
-                Some(range) => (range.start, 0, &doc[range]),
-                None if memchr(b'\n', &doc[member.clone()]).is_some() => {
-                    let start = memrchr(b'\n', &doc[..member.start]).map_or(0, |i| i + 1);
-                    self.scratch.clear();
-                    column(&doc[start..member.start], &mut self.scratch);
-                    let pad = self.scratch.len();
-                    self.scratch.extend_from_slice(&doc[member.clone()]);
-                    self.scratch.push(b'\n');
-                    (member.start, pad, &self.scratch)
-                }
-                None if doc.get(member.end) == Some(&b'\n') => {
-                    (member.start, 0, &doc[member.start..member.end + 1])
-                }
-                None => {
-                    self.scratch.clear();
-                    self.scratch.extend_from_slice(&doc[member.clone()]);
-                    self.scratch.push(b'\n');
-                    (member.start, 0, &self.scratch)
-                }
-            };
-            if !numbers && !color {
-                sink.lines(out, 0, true)?;
+            let start = columns.start(doc, member.start);
+            let (body, pad, term): (Range<usize>, &[u8], &[u8]) =
+                match expand(doc, member, start, syntax) {
+                    Some((range, _)) => (range, b"", b""),
+                    None => {
+                        let pad: &[u8] = if memchr(b'\n', &doc[member.clone()]).is_some() {
+                            columns.pad(doc, member.start)
+                        } else {
+                            b""
+                        };
+                        if doc.get(member.end) == Some(&b'\n') {
+                            (member.start..member.end + 1, pad, b"")
+                        } else {
+                            (member.clone(), pad, b"\n")
+                        }
+                    }
+                };
+            if plain {
+                sink.bulk_parts(&[pad, &doc[body], term])?;
                 continue;
             }
             let mut number = if numbers {
-                cursor.line_at(doc, base)
+                cursor.line_at(doc, body.start)
             } else {
                 0
             };
-            let mut at = 0;
-            while at < out.len() {
-                let end = line_end(out, at);
-                // The input range of this output line, and the offset of
-                // input byte `base` in `out`.
-                let (from, to) = (base + at.max(pad) - pad, base + end - pad);
-                let shift = pad as isize - at as isize;
-                while next_hit < hits.len() && hits[next_hit].end <= from {
+            let mut at = body.start;
+            while at < body.end {
+                let end = line_end(&doc[..body.end], at);
+                let first = at == body.start;
+                let last = end == body.end;
+                let offset = if first { pad.len() } else { 0 };
+                while next_hit < hits.len() && hits[next_hit].end <= at {
                     next_hit += 1;
                 }
                 self.spans.clear();
                 let mut matched = false;
-                for hit in hits[next_hit..].iter().take_while(|h| h.start < to) {
+                for hit in hits[next_hit..].iter().take_while(|h| h.start < end) {
                     matched = true;
                     if color {
-                        let start = (hit.start.max(from) - base) as isize + shift;
-                        let end = (hit.end.min(to) - base) as isize + shift;
-                        self.spans.push(start as usize..end as usize);
+                        let a = hit.start.max(at) - at + offset;
+                        let b = hit.end.min(end) - at + offset;
+                        self.spans.push(a..b);
                     }
                 }
-                let line = &out[at..end];
-                if color {
-                    sink.line_hits(line, number, matched, &self.spans)?;
-                } else {
-                    sink.line(line, number, matched)?;
-                }
+                let line = &doc[at..end];
+                let parts: [&[u8]; 3] = [
+                    if first { pad } else { b"" },
+                    line,
+                    if last { term } else { b"" },
+                ];
+                sink.line_parts(&parts, number, matched, Some(&self.spans))?;
                 number += 1;
                 at = end;
             }
@@ -200,42 +288,63 @@ impl Emitter {
     }
 
     /// Outputs `doc[..upto]` without the members (`-v`). `first_line` is the
-    /// line number of `doc[0]`.
+    /// line number of `doc[0]`. `matched` is the `-n` mark of all lines.
+    #[allow(clippy::too_many_arguments)]
     pub fn inverted<W: Write>(
         &mut self,
         doc: &[u8],
         members: &[Range<usize>],
-        comments: bool,
+        syntax: Syntax,
         upto: usize,
         first_line: u64,
+        matched: bool,
         sink: &mut Sink<W>,
     ) -> io::Result<()> {
         self.removed.clear();
+        let mut columns = Columns::new();
+        let mut commas: Vec<usize> = Vec::new();
         for member in members {
-            let range =
-                expand(doc, member, comments).unwrap_or_else(|| inline(doc, member, &self.removed));
-            match self.removed.last_mut() {
-                Some(last) if last.end >= range.start => {
-                    last.start = last.start.min(range.start);
-                    last.end = last.end.max(range.end);
+            let start = columns.start(doc, member.start);
+            let range = match expand(doc, member, start, syntax) {
+                Some((range, comma)) => {
+                    if syntax.trailing_comma
+                        && !comma
+                        && closes_container(doc, range.end)
+                        && let Some(at) = comma_before(doc, range.start, &self.removed)
+                    {
+                        commas.push(at);
+                    }
+                    range
                 }
-                _ => self.removed.push(range),
+                None => inline(doc, member, &self.removed, syntax),
+            };
+            push_merged(&mut self.removed, range);
+        }
+        if !commas.is_empty() {
+            for at in commas {
+                self.removed.push(at..at + 1);
             }
+            self.removed.sort_by_key(|r| r.start);
+            let mut merged: Vec<Range<usize>> = Vec::with_capacity(self.removed.len());
+            for range in self.removed.drain(..) {
+                push_merged(&mut merged, range);
+            }
+            self.removed = merged;
         }
         let mut out = Kept {
             doc,
             sink,
             numbers: LineCursor::new(first_line),
-            pending: &mut self.pending,
+            matched,
+            pieces: Vec::new(),
             open: None,
         };
-        out.pending.clear();
         let mut pos = 0;
         for range in &self.removed {
             if range.start >= upto {
                 break;
             }
-            out.keep(pos..range.start)?;
+            out.keep(pos..range.start.min(upto))?;
             pos = range.end;
         }
         out.keep(pos..upto.max(pos))?;
@@ -243,10 +352,57 @@ impl Emitter {
     }
 }
 
+fn push_merged(removed: &mut Vec<Range<usize>>, range: Range<usize>) {
+    match removed.last_mut() {
+        Some(last) if last.end >= range.start => {
+            last.start = last.start.min(range.start);
+            last.end = last.end.max(range.end);
+        }
+        _ => removed.push(range),
+    }
+}
+
+/// True if the next non-blank byte at or after `at` closes a JSON container.
+fn closes_container(doc: &[u8], at: usize) -> bool {
+    let next = doc[at..].iter().find(|b| !b.is_ascii_whitespace());
+    matches!(next, Some(b'}' | b']'))
+}
+
+/// The offset of a `,` that is the last non-blank byte before `at`, outside
+/// the removed ranges (sorted, all before `at`).
+fn comma_before(doc: &[u8], at: usize, removed: &[Range<usize>]) -> Option<usize> {
+    let mut k = at;
+    let mut idx = removed.len();
+    loop {
+        while k > 0 && doc[k - 1].is_ascii_whitespace() {
+            k -= 1;
+        }
+        while idx > 0 && removed[idx - 1].start >= k {
+            idx -= 1;
+        }
+        match idx.checked_sub(1).map(|i| &removed[i]) {
+            Some(r) if r.end >= k => {
+                k = r.start;
+                idx -= 1;
+            }
+            _ => break,
+        }
+    }
+    (k > 0 && doc[k - 1] == b',').then(|| k - 1)
+}
+
 /// The removal range of a member inside a line: with the `,` after it (and
-/// the spaces after that), else with the `,` before it. A `,` before it can
-/// be before an adjacent removed range.
-fn inline(doc: &[u8], member: &Range<usize>, removed: &[Range<usize>]) -> Range<usize> {
+/// the spaces after that), else with the `,` before it, if the format has
+/// `,` separators. A `,` before it can be before an adjacent removed range.
+fn inline(
+    doc: &[u8],
+    member: &Range<usize>,
+    removed: &[Range<usize>],
+    syntax: Syntax,
+) -> Range<usize> {
+    if !syntax.comma {
+        return member.clone();
+    }
     let mut i = member.end;
     while doc.get(i).is_some_and(|&b| is_blank(b)) {
         i += 1;
@@ -275,13 +431,16 @@ fn inline(doc: &[u8], member: &Range<usize>, removed: &[Range<usize>]) -> Range<
     }
 }
 
-/// Writes the kept pieces of `-v` as complete output lines.
+/// Writes the kept pieces of `-v` as complete output lines. An output line
+/// made of more than one piece goes to the sink as borrowed parts.
 struct Kept<'a, 'b, W: Write> {
     doc: &'a [u8],
     sink: &'b mut Sink<W>,
     numbers: LineCursor,
-    pending: &'b mut Vec<u8>,
-    /// The line number of the open output line in `pending`.
+    matched: bool,
+    /// The pieces of the open output line.
+    pieces: Vec<&'a [u8]>,
+    /// The line number of the open output line.
     open: Option<u64>,
 }
 
@@ -294,6 +453,14 @@ impl<W: Write> Kept<'_, '_, W> {
         }
     }
 
+    fn flush_open(&mut self, number: u64) -> io::Result<()> {
+        self.open = None;
+        self.sink
+            .line_parts(&self.pieces, number, self.matched, None)?;
+        self.pieces.clear();
+        Ok(())
+    }
+
     fn keep(&mut self, range: Range<usize>) -> io::Result<()> {
         let doc = self.doc;
         let (mut a, b) = (range.start, range.end);
@@ -303,28 +470,26 @@ impl<W: Write> Kept<'_, '_, W> {
         if let Some(number) = self.open {
             match memchr(b'\n', &doc[a..b]) {
                 Some(i) => {
-                    self.pending.extend_from_slice(&doc[a..a + i + 1]);
-                    self.open = None;
-                    self.sink.line(self.pending, number, false)?;
-                    self.pending.clear();
+                    self.pieces.push(&doc[a..a + i + 1]);
+                    self.flush_open(number)?;
                     a += i + 1;
                 }
                 None => {
-                    self.pending.extend_from_slice(&doc[a..b]);
+                    self.pieces.push(&doc[a..b]);
                     return Ok(());
                 }
             }
-        }
-        if a < b && a > 0 && doc[a - 1] != b'\n' {
+        } else if a > 0 && doc[a - 1] != b'\n' {
             // The piece starts inside a line, after a removed range.
             let number = self.number(a);
             match memchr(b'\n', &doc[a..b]) {
                 Some(i) => {
-                    self.sink.line(&doc[a..a + i + 1], number, false)?;
+                    self.sink
+                        .line_parts(&[&doc[a..a + i + 1]], number, self.matched, None)?;
                     a += i + 1;
                 }
                 None => {
-                    self.pending.extend_from_slice(&doc[a..b]);
+                    self.pieces.push(&doc[a..b]);
                     self.open = Some(number);
                     return Ok(());
                 }
@@ -336,26 +501,25 @@ impl<W: Write> Kept<'_, '_, W> {
         let tail = match memrchr(b'\n', &doc[a..b]) {
             Some(i) => {
                 let number = self.number(a);
-                self.sink.lines(&doc[a..a + i + 1], number, false)?;
+                self.sink.lines(&doc[a..a + i + 1], number, self.matched)?;
                 a + i + 1
             }
             None => a,
         };
         if tail < b {
             let number = self.number(tail);
-            self.pending.extend_from_slice(&doc[tail..b]);
+            self.pieces.push(&doc[tail..b]);
             self.open = Some(number);
         }
         Ok(())
     }
 
     fn finish(&mut self) -> io::Result<()> {
-        if let Some(number) = self.open.take()
-            && !self.pending.is_empty()
+        if let Some(number) = self.open
+            && !self.pieces.is_empty()
         {
-            self.sink.line(self.pending, number, false)?;
+            self.flush_open(number)?;
         }
-        self.pending.clear();
         Ok(())
     }
 }
@@ -365,6 +529,27 @@ impl<W: Write> Kept<'_, '_, W> {
 mod tests {
     use super::*;
     use crate::sink::{Count, SinkOptions};
+
+    const JSON: Syntax = Syntax {
+        comma: true,
+        comments: false,
+        trailing_comma: true,
+    };
+    const TOML: Syntax = Syntax {
+        comma: true,
+        comments: true,
+        trailing_comma: false,
+    };
+    const XML: Syntax = Syntax {
+        comma: false,
+        comments: false,
+        trailing_comma: false,
+    };
+
+    fn exp(doc: &[u8], member: Range<usize>, syntax: Syntax) -> Option<Range<usize>> {
+        let start = memrchr(b'\n', &doc[..member.start]).map_or(0, |i| i + 1);
+        expand(doc, &member, start, syntax).map(|(r, _)| r)
+    }
 
     fn sink(numbers: bool) -> Sink<Vec<u8>> {
         Sink::new(
@@ -384,7 +569,7 @@ mod tests {
     fn sel(doc: &str, members: &[Range<usize>], numbers: bool) -> String {
         let mut s = sink(numbers);
         Emitter::default()
-            .selected(doc.as_bytes(), members, members, false, 1, &mut s)
+            .selected(doc.as_bytes(), members, members, JSON, 1, &mut s)
             .unwrap();
         out(s)
     }
@@ -392,7 +577,7 @@ mod tests {
     fn inv(doc: &str, members: &[Range<usize>]) -> String {
         let mut s = sink(false);
         Emitter::default()
-            .inverted(doc.as_bytes(), members, false, doc.len(), 1, &mut s)
+            .inverted(doc.as_bytes(), members, JSON, doc.len(), 1, false, &mut s)
             .unwrap();
         out(s)
     }
@@ -409,14 +594,17 @@ mod tests {
             let s = doc.windows(p.len()).position(|w| w == p).unwrap();
             s..s + p.len()
         };
-        assert_eq!(expand(doc, &at(b"\"a\": 1"), false), Some(2..12));
-        assert_eq!(expand(doc, &at(b"\"b\": [1,\n    2]"), false), Some(12..33));
-        assert_eq!(expand(doc, &at(b"\"c\": 3"), false), None);
-        assert_eq!(expand(doc, &at(b"\"c\": 3"), true), Some(33..46));
-        assert_eq!(expand(doc, &at(b"1"), false), None);
-        assert_eq!(expand(b"x\r\n", &(0..1), false), Some(0..3));
-        assert_eq!(expand(b" x", &(1..2), false), Some(0..2));
-        assert_eq!(expand(b"x\r", &(0..1), false), None);
+        assert_eq!(exp(doc, at(b"\"a\": 1"), JSON), Some(2..12));
+        assert_eq!(exp(doc, at(b"\"b\": [1,\n    2]"), JSON), Some(12..33));
+        assert_eq!(exp(doc, at(b"\"c\": 3"), JSON), None);
+        assert_eq!(exp(doc, at(b"\"c\": 3"), TOML), Some(33..46));
+        assert_eq!(exp(doc, at(b"1"), JSON), None);
+        assert_eq!(exp(b"x\r\n", 0..1, JSON), Some(0..3));
+        assert_eq!(exp(b" x", 1..2, JSON), Some(0..2));
+        assert_eq!(exp(b"x\r", 0..1, JSON), None);
+        // A comma is not a separator in XML (review).
+        assert_eq!(exp(b"<r>\n<a/>,\n</r>", 4..8, XML), None);
+        assert_eq!(exp(b"<r>\n<a/>,\n</r>", 4..8, JSON), Some(4..10));
     }
 
     #[test]
@@ -463,7 +651,7 @@ mod tests {
             },
         );
         Emitter::default()
-            .selected(doc.as_bytes(), &[member], &[hit], false, 1, &mut s)
+            .selected(doc.as_bytes(), &[member], &[hit], JSON, 1, &mut s)
             .unwrap();
         assert_eq!(out(s), "1-  a: {x: 1,\n2:    \x1b[1;31my\x1b[0m: 2}\n");
         let doc = "- a: {x: 1,\n    y: 2}\n";
@@ -477,7 +665,7 @@ mod tests {
             },
         );
         Emitter::default()
-            .selected(doc.as_bytes(), &[member], &[hit], false, 1, &mut s)
+            .selected(doc.as_bytes(), &[member], &[hit], JSON, 1, &mut s)
             .unwrap();
         assert_eq!(out(s), "  \x1b[1;31ma\x1b[0m: {x: 1,\n    y: 2}\n");
     }
@@ -489,7 +677,7 @@ mod tests {
         let member = span(doc, "\"a\": {\n    \"b\": 1\n  }");
         let hit = span(doc, "1");
         Emitter::default()
-            .selected(doc.as_bytes(), &[member], &[hit], false, 1, &mut s)
+            .selected(doc.as_bytes(), &[member], &[hit], JSON, 1, &mut s)
             .unwrap();
         assert_eq!(out(s), "2-  \"a\": {\n3:    \"b\": 1\n4-  }\n");
     }
@@ -505,7 +693,7 @@ mod tests {
         );
         s.start_file(b"x");
         Emitter::default()
-            .selected(b"[1,2]", &[1..2, 3..4], &[], false, 1, &mut s)
+            .selected(b"[1,2]", &[1..2, 3..4], &[], JSON, 1, &mut s)
             .unwrap();
         assert!(s.end_file().unwrap());
         assert_eq!(out(s), "2\n");
@@ -538,7 +726,7 @@ mod tests {
         let mut s = sink(true);
         let b = span(doc, "\"b\": 3");
         Emitter::default()
-            .inverted(doc.as_bytes(), &[b], false, doc.len(), 1, &mut s)
+            .inverted(doc.as_bytes(), &[b], JSON, doc.len(), 1, false, &mut s)
             .unwrap();
         assert_eq!(out(s), "1-{\"a\": [1,\n2-2]}\n3-next\n");
     }
@@ -548,7 +736,7 @@ mod tests {
         let doc = "[\n1,\n2,\nx\n";
         let mut s = sink(false);
         Emitter::default()
-            .inverted(doc.as_bytes(), &[2..4], false, 8, 1, &mut s)
+            .inverted(doc.as_bytes(), &[2..4], JSON, 8, 1, false, &mut s)
             .unwrap();
         assert_eq!(out(s), "[\n2,\n");
     }

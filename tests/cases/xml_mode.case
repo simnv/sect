@@ -142,3 +142,20 @@ name
 </r>
 --- expected
   <t>&#110;ame</t>
+=== a comma after an element is character data, not a separator
+--- args
+-v
+^a$
+--- input
+<r><a/>, text</r>
+--- expected
+<r>, text</r>
+=== a comma after an element stops the line expansion
+--- args
+^a$
+--- input
+<r>
+<a/>,
+</r>
+--- expected
+<a/>

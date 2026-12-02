@@ -475,3 +475,53 @@ a
 --- expected
 1:         "b": [1,
 2-               2]
+=== invert of the last member removes the comma it leaves
+--- args
+-v
+^b$
+--- input
+{
+  "a": 1,
+  "b": 2
+}
+--- expected
+{
+  "a": 1
+}
+=== invert of the last two members removes the comma before them
+--- args
+-v
+-p
+-e
+^b$
+-e
+^c$
+--- input
+[
+  {"a": 1},
+  {"b": 2},
+  {"c": 3}
+]
+--- expected
+[
+  {"a": 1}
+]
+=== invert of a nested last member keeps the outer comma
+--- args
+-v
+^y$
+--- input
+{
+  "o": {
+    "x": 1,
+    "y": 2
+  },
+  "z": 3
+}
+--- expected
+{
+  "o": {
+    "x": 1
+  },
+  "z": 3
+}

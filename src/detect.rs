@@ -1,14 +1,21 @@
 //! Format detection (spec section 6): the file extension, then a sniff of
 //! the first bytes of the input.
 //!
-//! The sniff selects a structured format only on strong evidence:
+//! The sniff selects a structured format only on complete evidence inside
+//! the window:
 //!
-//! - XML: the input starts with an XML declaration (`<?xml` and a space) or
-//!   with a root tag (`<name` followed by a space, `>` or `/`).
+//! - XML: the input starts with a complete XML declaration (`<?xml`, a
+//!   space, attributes, `?>`) or a complete start tag (`<name`, attributes
+//!   with quoted values, `>` or `/>`).
 //! - JSON Lines: the first two non-blank lines are each one complete JSON
-//!   value, and the first one is an object or an array.
-//! - JSON: the input starts with `{` or `[` and is one complete JSON value,
-//!   or the first 16 KiB are a valid start of one.
+//!   value, and the first one is an object or an array. (A file of scalar
+//!   lines, such as numbers, stays text.)
+//! - JSON: the whole input is one complete JSON value (an object, an array
+//!   or a scalar). An input longer than the window that is not JSON Lines
+//!   is text: a value that the window cuts is not evidence.
+//!
+//! A wrong guess loses nothing: a whole document that the sniff selected
+//! and that does not parse is read again as text (see `structured`).
 //!
 //! Everything else is text: YAML and TOML are never sniffed (TOML overlaps
 //! INI files; YAML has no engine yet). The sniff needs more input only while
@@ -86,35 +93,115 @@ pub fn sniff(window: &[u8], eof: bool, full: bool) -> Sniff {
         None => Sniff::More,
         Some(b'<') => xml(rest, done),
         Some(b'{' | b'[') => json(rest, eof, done),
+        Some(&b) if scalar_start(b) => json(rest, eof, done),
         Some(_) => Sniff::Text,
     }
 }
 
 fn xml(rest: &[u8], done: bool) -> Sniff {
     const DECL: &[u8] = b"<?xml";
+    let more = if done { Sniff::Text } else { Sniff::More };
     if rest.len() <= DECL.len() && DECL.starts_with(rest) {
-        return if done { Sniff::Text } else { Sniff::More };
+        return more;
     }
-    if let Some(after) = rest.strip_prefix(DECL) {
-        return match after[0] {
-            b' ' | b'\t' | b'\r' | b'\n' => Sniff::Format(Kind::Xml),
-            _ => Sniff::Text,
+    let tag = if let Some(after) = rest.strip_prefix(DECL) {
+        start_tag(after, true)
+    } else {
+        match rest[1..].first() {
+            Some(&b) if name_start(b) => start_tag(&rest[1..], false),
+            _ => Tag::No,
+        }
+    };
+    match tag {
+        Tag::Yes => Sniff::Format(Kind::Xml),
+        Tag::No => Sniff::Text,
+        Tag::Open => more,
+    }
+}
+
+fn name_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b':' || b >= 0x80
+}
+
+fn name_char(b: u8) -> bool {
+    name_start(b) || b.is_ascii_digit() || b == b'-' || b == b'.'
+}
+
+/// Whether `text` starts with a complete, plausible tag.
+enum Tag {
+    Yes,
+    No,
+    /// The window ends inside the tag.
+    Open,
+}
+
+/// Checks a start tag after its `<` (`decl`: after `<?xml`): the name (not
+/// for a declaration), then attributes `name="value"` or `name='value'`
+/// with blanks before each, then `>` or `/>` (`?>` for a declaration, which
+/// needs a blank after `xml` and one attribute at least).
+fn start_tag(text: &[u8], decl: bool) -> Tag {
+    let mut i = 0;
+    if !decl {
+        while text.get(i).is_some_and(|&b| name_char(b)) {
+            i += 1;
+        }
+    }
+    let mut attributes = 0;
+    loop {
+        let blank_start = i;
+        while text.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        let Some(&b) = text.get(i) else {
+            return Tag::Open;
         };
-    }
-    let name_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b == b':' || b >= 0x80;
-    let name_char = |b: u8| name_start(b) || b.is_ascii_digit() || b == b'-' || b == b'.';
-    if !rest.get(1).is_some_and(|&b| name_start(b)) {
-        return if rest.len() == 1 && !done {
-            Sniff::More
-        } else {
-            Sniff::Text
+        let end: &[u8] = if decl { b"?>" } else { b">" };
+        if !decl && b == b'/' {
+            return match text.get(i + 1) {
+                Some(b'>') => Tag::Yes,
+                Some(_) => Tag::No,
+                None => Tag::Open,
+            };
+        }
+        if b == end[0] {
+            if decl && attributes == 0 {
+                return Tag::No;
+            }
+            return match text.get(i..i + end.len()) {
+                Some(found) if found == end => Tag::Yes,
+                Some(_) => Tag::No,
+                None => Tag::Open,
+            };
+        }
+        // An attribute needs a blank before it.
+        if i == blank_start || !name_start(b) {
+            return Tag::No;
+        }
+        while text.get(i).is_some_and(|&b| name_char(b)) {
+            i += 1;
+        }
+        while text.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        match text.get(i) {
+            Some(b'=') => i += 1,
+            Some(_) => return Tag::No,
+            None => return Tag::Open,
+        }
+        while text.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        let quote = match text.get(i) {
+            Some(&q @ (b'"' | b'\'')) => q,
+            Some(_) => return Tag::No,
+            None => return Tag::Open,
         };
-    }
-    match rest[2..].iter().find(|&&b| !name_char(b)) {
-        Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/') => Sniff::Format(Kind::Xml),
-        Some(_) => Sniff::Text,
-        None if done => Sniff::Text,
-        None => Sniff::More,
+        match text[i + 1..].iter().position(|&b| b == quote || b == b'<') {
+            Some(k) if text[i + 1 + k] == quote => i += k + 2,
+            Some(_) => return Tag::No,
+            None => return Tag::Open,
+        }
+        attributes += 1;
     }
 }
 
@@ -155,43 +242,43 @@ fn next_line(text: &[u8]) -> Option<(&[u8], &[u8], bool)> {
 }
 
 fn json(rest: &[u8], eof: bool, done: bool) -> Sniff {
+    let more = if done { Sniff::Text } else { Sniff::More };
     // JSON Lines (or one JSON value on one line).
     if let Some((first, after, complete)) = next_line(rest)
+        && matches!(first.first(), Some(b'{' | b'['))
         && (complete || eof)
         && parse(first) == Parse::Complete
     {
         return match next_line(after) {
             None if eof => Sniff::Format(Kind::Json),
-            None if done => Sniff::Format(Kind::Jsonl),
-            None => Sniff::More,
+            None => more,
             Some((second, _, complete)) => match parse(second) {
                 Parse::Complete if complete || eof => Sniff::Format(Kind::Jsonl),
-                Parse::Complete | Parse::Prefix if !eof && !done => Sniff::More,
-                // The window ends inside the second record.
-                Parse::Complete | Parse::Prefix if !complete && !eof => Sniff::Format(Kind::Jsonl),
-                _ => Sniff::Text,
+                Parse::Invalid => Sniff::Text,
+                _ if eof => Sniff::Text,
+                _ => more,
             },
         };
     }
-    // One value over many lines. A cut inside a line can split a token, so
-    // check only complete lines unless the window has no line end at all.
-    let cut = if eof {
-        rest.len()
-    } else {
-        match memchr::memrchr(b'\n', rest) {
-            Some(i) => i + 1,
-            None if done => rest.len(),
-            None => return Sniff::More,
-        }
-    };
-    match parse(&rest[..cut]) {
-        Parse::Invalid => Sniff::Text,
-        Parse::Complete if eof => Sniff::Format(Kind::Json),
-        // A truncated value is not strong evidence.
-        Parse::Prefix if eof => Sniff::Text,
-        _ if done => Sniff::Format(Kind::Json),
-        _ => Sniff::More,
+    // One value, over many lines or a scalar: complete only at the end of
+    // the input. Before it, a start that is already invalid is text.
+    if eof {
+        return match parse(rest) {
+            Parse::Complete => Sniff::Format(Kind::Json),
+            _ => Sniff::Text,
+        };
     }
+    // A cut inside a line can split a token: check complete lines only.
+    let cut = memchr::memrchr(b'\n', rest).map_or(0, |i| i + 1);
+    if cut > 0 && parse(&rest[..cut]) == Parse::Invalid {
+        return Sniff::Text;
+    }
+    more
+}
+
+/// True if `b` can start a JSON scalar.
+fn scalar_start(b: u8) -> bool {
+    matches!(b, b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n')
 }
 
 #[cfg(test)]
@@ -228,15 +315,21 @@ mod tests {
         );
         assert_eq!(at_eof("{\"a\":1}\n{\"b\":2}\n"), Sniff::Format(Kind::Jsonl));
         assert_eq!(at_eof("[1]\r\n\r\n[2]"), Sniff::Format(Kind::Jsonl));
-        // Not strong evidence.
-        assert_eq!(at_eof("42\n"), Sniff::Text);
-        assert_eq!(at_eof("\"text\"\n"), Sniff::Text);
+        // A complete scalar document (review minor item).
+        assert_eq!(at_eof("42\n"), Sniff::Format(Kind::Json));
+        assert_eq!(at_eof("\"\\u00e9\"\n"), Sniff::Format(Kind::Json));
+        assert_eq!(at_eof("true"), Sniff::Format(Kind::Json));
+        // Not complete evidence.
+        assert_eq!(at_eof("1\n2\n"), Sniff::Text);
+        assert_eq!(at_eof("\"a\"\n\"b\"\n"), Sniff::Text);
         assert_eq!(at_eof("{\"a\": 1\n"), Sniff::Text);
         assert_eq!(at_eof("[section]\nkey = 1\n"), Sniff::Text);
         assert_eq!(at_eof("[INFO] started\n"), Sniff::Text);
         assert_eq!(at_eof("{\"a\":1}\nnot json\n"), Sniff::Text);
         assert_eq!(at_eof("{\"a\":1}\n{\n\"b\":2}\n"), Sniff::Text);
         assert_eq!(at_eof("{ a }\n"), Sniff::Text);
+        assert_eq!(at_eof("2024-01-01 start\n"), Sniff::Text);
+        assert_eq!(at_eof("nullable\n"), Sniff::Text);
     }
 
     #[test]
@@ -250,37 +343,35 @@ mod tests {
         assert_eq!(sniff(b"{\n  \"a\": 1,\n", false, false), Sniff::More);
         assert_eq!(sniff(b"{\n  a\n", false, false), Sniff::Text);
         assert_eq!(sniff(b"interface x\n", false, false), Sniff::Text);
+        assert_eq!(sniff(b"2024-01-01 x\n", false, false), Sniff::Text);
+        assert_eq!(sniff(b"42\n", false, false), Sniff::More);
         assert_eq!(sniff(b"", false, false), Sniff::More);
         assert_eq!(sniff(b"  ", false, false), Sniff::More);
         assert_eq!(sniff(b"<", false, false), Sniff::More);
         assert_eq!(sniff(b"<?xm", false, false), Sniff::More);
         assert_eq!(sniff(b"<roo", false, false), Sniff::More);
+        assert_eq!(sniff(b"<a b=\"c", false, false), Sniff::More);
     }
 
     #[test]
-    fn a_full_window_decides() {
-        let mut pretty = b"{\n".to_vec();
+    fn a_full_window_without_complete_evidence_is_text() {
+        // The review case: an incomplete value at the window limit.
+        let mut pretty = b"[\n".to_vec();
         while pretty.len() < SNIFF_LEN {
-            pretty.extend_from_slice(b"  \"key\": \"value \\u00e9\",\n");
+            pretty.extend_from_slice(b"1,\n");
         }
-        assert_eq!(sniff(&pretty, false, false), Sniff::Format(Kind::Json));
-        // One long line, cut inside a string.
+        assert_eq!(sniff(&pretty, false, false), Sniff::Text);
         let mut line = b"[".to_vec();
         while line.len() < SNIFF_LEN {
             line.extend_from_slice("\"vàlue\",".as_bytes());
         }
-        assert_eq!(
-            sniff(&line[..SNIFF_LEN], false, false),
-            Sniff::Format(Kind::Json)
-        );
-        assert_eq!(
-            sniff(&line[..SNIFF_LEN + 1], false, false),
-            Sniff::Format(Kind::Json)
-        );
-        // JSON Lines cut inside the second record.
+        assert_eq!(sniff(&line[..SNIFF_LEN], false, false), Sniff::Text);
         let mut records = b"{\"a\":1}\n{\"b\":\"".to_vec();
         records.resize(SNIFF_LEN, b'x');
-        assert_eq!(sniff(&records, false, false), Sniff::Format(Kind::Jsonl));
+        assert_eq!(sniff(&records, false, false), Sniff::Text);
+        let mut tag = b"<a b=\"".to_vec();
+        tag.resize(SNIFF_LEN, b'x');
+        assert_eq!(sniff(&tag, false, false), Sniff::Text);
     }
 
     #[test]
@@ -290,12 +381,27 @@ mod tests {
             Sniff::Format(Kind::Xml)
         );
         assert_eq!(
+            at_eof("<?xml version='1.0' encoding=\"x\" ?>"),
+            Sniff::Format(Kind::Xml)
+        );
+        assert_eq!(
             at_eof("\n<project>\n</project>\n"),
             Sniff::Format(Kind::Xml)
         );
-        assert_eq!(at_eof("<svg xmlns=\"x\"/>"), Sniff::Format(Kind::Xml));
+        assert_eq!(
+            at_eof("<svg xmlns=\"x\" a = 'b'\n  c=\"d\">"),
+            Sniff::Format(Kind::Xml)
+        );
         assert_eq!(at_eof("<a/>"), Sniff::Format(Kind::Xml));
         assert_eq!(at_eof("<ns:a>"), Sniff::Format(Kind::Xml));
+        // Not a complete plausible start tag.
+        assert_eq!(at_eof("<note to self: needle\n"), Sniff::Text);
+        assert_eq!(at_eof("<a b=c>"), Sniff::Text);
+        assert_eq!(at_eof("<a b=\"c\"d=\"e\">"), Sniff::Text);
+        assert_eq!(at_eof("<a b=\"<\">"), Sniff::Text);
+        assert_eq!(at_eof("<a / >"), Sniff::Text);
+        assert_eq!(at_eof("<?xml?>"), Sniff::Text);
+        assert_eq!(at_eof("<?xml version=\"1.0\""), Sniff::Text);
         assert_eq!(at_eof("<?xml-stylesheet href=\"a\"?>"), Sniff::Text);
         assert_eq!(at_eof("<!DOCTYPE html>"), Sniff::Text);
         assert_eq!(at_eof("<1>"), Sniff::Text);

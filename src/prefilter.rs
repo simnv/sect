@@ -145,7 +145,7 @@ impl Prefilter {
         &self,
         doc: &[u8],
         trigger: u8,
-        decode: fn(&[u8], usize, &mut Vec<u8>) -> usize,
+        decode: Decode,
         out: &mut Vec<u8>,
     ) -> bool {
         let keep = self.max_len.saturating_sub(1);
@@ -168,7 +168,12 @@ impl Prefilter {
             if next == doc.len() {
                 return self.find_literal(out, 0).is_some();
             }
-            i = decode(doc, next, out);
+            // A sequence that is not decoded exactly as the engine decodes
+            // it: no proof, so the engine runs.
+            let Some(after) = decode(doc, next, out) else {
+                return true;
+            };
+            i = after;
             if out.len() >= FLUSH {
                 if self.find_literal(out, 0).is_some() {
                     return true;
@@ -209,37 +214,36 @@ fn required(hir: &Hir) -> Option<Vec<Vec<u8>>> {
     )
 }
 
-/// Decodes the JSON escape at `doc[at]` (a backslash) into `out` as the
-/// JSON engine decodes it: a surrogate pair is one character, a lone
-/// surrogate is U+FFFD. A backslash that does not start a valid escape is
-/// copied (only invalid JSON has one). Returns the offset after it.
+/// Decodes the sequence at `doc[at]` (the trigger byte) into `out` and
+/// returns the offset after it, or `None` if it cannot decode the sequence
+/// exactly as the engine does (then the prefilter cannot skip).
+type Decode = fn(&[u8], usize, &mut Vec<u8>) -> Option<usize>;
+
+/// Decodes the JSON escape at `doc[at]` (a backslash) as the JSON engine
+/// decodes it: a surrogate pair is one character, a lone surrogate is
+/// U+FFFD. Any other backslash sequence is invalid JSON: `None`.
 ///
 /// In valid JSON a backslash occurs only inside strings, and each one
 /// starts an escape, so a decoding from left to right of all escapes of a
 /// document holds the decoded text of each string as a substring.
-fn json_escape(doc: &[u8], at: usize, out: &mut Vec<u8>) -> usize {
-    let short = match doc.get(at + 1) {
-        Some(b'"') => Some(b'"'),
-        Some(b'\\') => Some(b'\\'),
-        Some(b'/') => Some(b'/'),
-        Some(b'b') => Some(8),
-        Some(b'f') => Some(12),
-        Some(b'n') => Some(b'\n'),
-        Some(b'r') => Some(b'\r'),
-        Some(b't') => Some(b'\t'),
-        _ => None,
+fn json_escape(doc: &[u8], at: usize, out: &mut Vec<u8>) -> Option<usize> {
+    let short = match doc.get(at + 1)? {
+        b'"' => Some(b'"'),
+        b'\\' => Some(b'\\'),
+        b'/' => Some(b'/'),
+        b'b' => Some(8),
+        b'f' => Some(12),
+        b'n' => Some(b'\n'),
+        b'r' => Some(b'\r'),
+        b't' => Some(b'\t'),
+        b'u' => None,
+        _ => return None,
     };
     if let Some(byte) = short {
         out.push(byte);
-        return at + 2;
+        return Some(at + 2);
     }
-    let Some(unit) = (doc.get(at + 1) == Some(&b'u'))
-        .then(|| hex4(doc, at + 2))
-        .flatten()
-    else {
-        out.push(b'\\');
-        return at + 1;
-    };
+    let unit = hex4(doc, at + 2)?;
     let mut i = at + 6;
     let mut code = u32::from(unit);
     if (0xd800..=0xdbff).contains(&unit)
@@ -251,45 +255,32 @@ fn json_escape(doc: &[u8], at: usize, out: &mut Vec<u8>) -> usize {
         i += 6;
     }
     push_char(out, code);
-    i
+    Some(i)
 }
 
-/// Decodes the XML reference at `doc[at]` (`&`) into `out`: the five
-/// predefined entities and character references. Any other `&` is copied
-/// (the engine keeps an unknown entity as written). References are decoded
-/// everywhere, also in CDATA and comments: this makes more text, never less,
-/// where the engine decodes them, and a reference ends at its `;`, so the
-/// decoding stays in step.
-fn xml_reference(doc: &[u8], at: usize, out: &mut Vec<u8>) -> usize {
+/// Decodes the XML reference at `doc[at]` (`&`) with the functions that the
+/// XML engine uses: the five predefined entities and character references
+/// (any number of digits). An unclosed reference, an unknown entity or a
+/// character reference that does not resolve: `None`.
+///
+/// References are decoded everywhere, also in CDATA and comments, where the
+/// engine keeps the raw text: a match there is in the raw bytes, which the
+/// raw search covers. A reference ends at its `;`, so the decoding stays in
+/// step with the engine in text and attribute values.
+fn xml_reference(doc: &[u8], at: usize, out: &mut Vec<u8>) -> Option<usize> {
     let rest = &doc[at + 1..];
-    let end = rest.iter().take(12).position(|&b| b == b';');
-    let decoded = end.and_then(|end| {
-        let name = &rest[..end];
-        let code = match name {
-            b"lt" => u32::from(b'<'),
-            b"gt" => u32::from(b'>'),
-            b"amp" => u32::from(b'&'),
-            b"apos" => u32::from(b'\''),
-            b"quot" => u32::from(b'"'),
-            [b'#', b'x', hex @ ..] => {
-                u32::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?
-            }
-            [b'#', dec @ ..] => std::str::from_utf8(dec).ok()?.parse().ok()?,
-            _ => return None,
-        };
-        char::from_u32(code)?;
-        Some((code, end))
-    });
-    match decoded {
-        Some((code, end)) => {
-            push_char(out, code);
-            at + end + 2
-        }
-        None => {
-            out.push(b'&');
-            at + 1
-        }
+    let end = memchr::memchr2(b'&', b';', rest).filter(|&end| rest[end] == b';')?;
+    let name = std::str::from_utf8(&rest[..end]).ok()?;
+    if name.starts_with('#') {
+        let ch = quick_xml::events::BytesRef::new(name)
+            .resolve_char_ref()
+            .ok()
+            .flatten()?;
+        push_char(out, u32::from(ch));
+    } else {
+        out.extend_from_slice(quick_xml::escape::resolve_xml_entity(name)?.as_bytes());
     }
+    Some(at + end + 2)
 }
 
 fn push_char(out: &mut Vec<u8>, code: u32) {
@@ -299,19 +290,15 @@ fn push_char(out: &mut Vec<u8>, code: u32) {
 
 /// Decodes all escapes of `doc` (for tests).
 #[cfg(test)]
-fn unescape_all(
-    doc: &[u8],
-    trigger: u8,
-    decode: fn(&[u8], usize, &mut Vec<u8>) -> usize,
-) -> Vec<u8> {
+fn unescape_all(doc: &[u8], trigger: u8, decode: Decode) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut i = 0;
     while let Some(k) = memchr::memchr(trigger, &doc[i..]) {
         out.extend_from_slice(&doc[i..i + k]);
-        i = decode(doc, i + k, &mut out);
+        i = decode(doc, i + k, &mut out)?;
     }
     out.extend_from_slice(&doc[i..]);
-    out
+    Some(out)
 }
 
 fn hex4(doc: &[u8], at: usize) -> Option<u16> {
@@ -421,17 +408,42 @@ mod tests {
     #[test]
     fn unescape() {
         let out = unescape_all(
-            br#"a\"\\\/\b\f\n\r\t\u00e9\ud83d\ude00\udc00\x\u12"#,
+            br#"a\"\\\/\b\f\n\r\t\u00e9\ud83d\ude00\udc00\u00E9"#,
             b'\\',
             json_escape,
         );
-        assert_eq!(out, "a\"\\/\x08\x0c\n\r\té😀\u{fffd}\\x\\u12".as_bytes());
+        assert_eq!(out.unwrap(), "a\"\\/\x08\x0c\n\r\té😀\u{fffd}é".as_bytes());
+        for bad in [&br"\x"[..], br"\u12", br"\u12G4", br"\"] {
+            assert_eq!(unescape_all(bad, b'\\', json_escape), None, "{bad:?}");
+        }
         let out = unescape_all(
-            b"&lt;&gt;&amp;&apos;&quot;&#110;&#x41;&nbsp;&#xZZ;&#1114112;&&;",
+            b"&lt;&gt;&amp;&apos;&quot;&#110;&#x41;&#x0000000000000041;&#0000000000000065;",
             b'&',
             xml_reference,
         );
-        assert_eq!(out, b"<>&'\"nA&nbsp;&#xZZ;&#1114112;&&;");
+        assert_eq!(out.unwrap(), b"<>&'\"nAAA");
+        for bad in [
+            &b"&nbsp;"[..],
+            b"&#xZZ;",
+            b"&#1114112;",
+            b"&&;",
+            b"&amp",
+            b"& b;",
+        ] {
+            assert_eq!(unescape_all(bad, b'&', xml_reference), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn long_references_do_not_skip() {
+        // The review blocker: a valid reference with many leading zeros.
+        let p = plain(&["A"]).unwrap();
+        let mut s = Vec::new();
+        assert!(p.may_match(Kind::Xml, b"<r>&#0000000000000065;</r>", &mut s));
+        assert!(p.may_match(Kind::Xml, b"<r a=\"&#x00000000000000041;\"/>", &mut s));
+        // An unknown entity is not decoded: no proof, no skip.
+        assert!(p.may_match(Kind::Xml, b"<!DOCTYPE r><r>&e;</r>", &mut s));
+        assert!(!p.may_match(Kind::Xml, b"<r>&#66;</r>", &mut s));
     }
 
     #[test]

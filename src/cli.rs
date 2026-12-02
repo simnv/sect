@@ -138,10 +138,11 @@ Options:
                          or xml
   -k, --key              Structured formats: test only keys
   -V, --value            Structured formats: test only scalar values
-      --strict           Structured formats: check the syntax of each document.
-                         Without it, a document or JSON Lines record that
-                         cannot match is skipped, and its syntax errors are
-                         not reported
+      --strict           Structured formats: check the syntax of each document
+                         and JSON Lines record, also after -l found a match,
+                         and with line filters alone and an explicit -f.
+                         Without it, a document or record that cannot match
+                         is skipped, and its syntax errors are not reported
   -r, --recursive        Walk directory operands (obeys .gitignore, skips hidden and binary)
   -g, --glob GLOB        With -r: include or exclude (!GLOB) paths (repeatable)
   -l, --files-with-matches

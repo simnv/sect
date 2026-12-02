@@ -411,3 +411,160 @@ fn prefilter_and_strict_keep_the_results() {
     assert!(checked[0] > 1000 && checked[3] > 500, "{checked:?}");
     assert!(skipped_errors > 50, "{skipped_errors}");
 }
+
+/// Characters of the spelled texts: ASCII, two-byte, four-byte, and the
+/// characters that need an escape or a reference in some format.
+const CHARS: &[char] = &[
+    'a', 'b', 'A', 'x', 'é', '😀', '/', '&', '<', '>', '"', '\'', '\\', ' ', '1',
+];
+
+fn hex(rng: &mut Rng, value: u32, width: usize) -> String {
+    let text = format!("{value:0width$x}");
+    if rng.chance(50) {
+        text.to_uppercase()
+    } else {
+        text
+    }
+}
+
+fn json_spelling(rng: &mut Rng, c: char) -> String {
+    let must = matches!(c, '"' | '\\');
+    match rng.below(4) {
+        0 if !must => c.to_string(),
+        1 if matches!(c, '"' | '\\' | '/') => format!("\\{c}"),
+        _ => {
+            let mut units = [0u16; 2];
+            c.encode_utf16(&mut units)
+                .iter()
+                .map(|&u| format!("\\u{}", hex(rng, u32::from(u), 4)))
+                .collect()
+        }
+    }
+}
+
+fn xml_spelling(rng: &mut Rng, c: char, attribute: bool) -> String {
+    let must = matches!(c, '&' | '<') || (attribute && c == '"');
+    let zeros = "0".repeat(rng.below(3) * rng.below(12));
+    match rng.below(4) {
+        0 if !must => c.to_string(),
+        1 => match c {
+            '&' => "&amp;".into(),
+            '<' => "&lt;".into(),
+            '>' => "&gt;".into(),
+            '"' => "&quot;".into(),
+            '\'' => "&apos;".into(),
+            _ => format!("&#{zeros}{};", u32::from(c)),
+        },
+        2 => format!("&#{zeros}{};", u32::from(c)),
+        _ => format!("&#x{zeros}{};", hex(rng, u32::from(c), 1)),
+    }
+}
+
+fn toml_spelling(rng: &mut Rng, c: char) -> String {
+    let must = matches!(c, '"' | '\\');
+    match rng.below(4) {
+        0 if !must => c.to_string(),
+        1 if must => format!("\\{c}"),
+        2 if u32::from(c) <= 0xffff => format!("\\u{}", hex(rng, u32::from(c), 4)),
+        _ => format!("\\U{}", hex(rng, u32::from(c), 8)),
+    }
+}
+
+fn spelled(rng: &mut Rng, text: &str, spell: &mut dyn FnMut(&mut Rng, char) -> String) -> String {
+    text.chars().map(|c| spell(rng, c)).collect()
+}
+
+/// The prefilter decides exactly as the engine: for valid documents with
+/// random spellings of the same text (raw characters, escapes, references
+/// with leading zeros, hex and decimal, hex digits in both cases), the
+/// default output and status equal a run without prefilter.
+#[test]
+fn prefilter_matches_the_engine_on_spellings() {
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    for round in 0..3000 {
+        let texts: Vec<String> = (0..4)
+            .map(|_| {
+                (0..rng.below(5) + 1)
+                    .map(|_| CHARS[rng.below(CHARS.len())])
+                    .collect()
+            })
+            .collect();
+        let kind = [Kind::Json, Kind::Jsonl, Kind::Toml, Kind::Xml][round % 4];
+        let doc = match kind {
+            Kind::Json => {
+                let mut d = String::from("{");
+                for (i, t) in texts.iter().enumerate() {
+                    let key = spelled(&mut rng, t, &mut json_spelling);
+                    let value = spelled(&mut rng, &texts[(i + 1) % 4], &mut json_spelling);
+                    d.push_str(&format!(
+                        "{}\"{key}\": [\"{value}\"]",
+                        if i > 0 { ",\n " } else { "\n " }
+                    ));
+                }
+                d + "\n}\n"
+            }
+            Kind::Jsonl => texts
+                .iter()
+                .map(|t| {
+                    let v = spelled(&mut rng, t, &mut json_spelling);
+                    format!("{{\"k\":\"{v}\"}}\n")
+                })
+                .collect(),
+            Kind::Toml => texts
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    let v = spelled(&mut rng, t, &mut toml_spelling);
+                    format!("k{i} = \"{v}\"\n")
+                })
+                .collect(),
+            _ => {
+                let mut d = String::from("<r>\n");
+                for t in &texts {
+                    let a = spelled(&mut rng, t, &mut |r, c| xml_spelling(r, c, true));
+                    let v = spelled(&mut rng, t.trim(), &mut |r, c| xml_spelling(r, c, false));
+                    d.push_str(&format!("  <e a=\"{a}\">{v}</e>\n"));
+                }
+                d + "</r>\n"
+            }
+        };
+        let source = &texts[rng.below(4)];
+        let chars: Vec<char> = source.chars().collect();
+        let from = rng.below(chars.len());
+        let to = from + 1 + rng.below(chars.len() - from);
+        let literal: String = chars[from..to].iter().collect();
+        let mut cfg = Config {
+            patterns: vec![if rng.chance(10) { "zz".into() } else { literal }],
+            fixed_strings: true,
+            ignore_case: rng.chance(20),
+            invert: rng.chance(20),
+            keys_only: rng.chance(15),
+            format: match kind {
+                Kind::Json => Format::Json,
+                Kind::Jsonl => Format::Jsonl,
+                Kind::Toml => Format::Toml,
+                _ => Format::Xml,
+            },
+            ..Config::default()
+        };
+        cfg.values_only = !cfg.keys_only && rng.chance(15);
+        let reference = run(&cfg, false, doc.as_bytes(), false);
+        assert!(
+            !reference.failed,
+            "invalid generated document {:?}: {doc}",
+            reference.messages
+        );
+        let fast = run(&cfg, false, doc.as_bytes(), true);
+        assert_eq!(
+            fast, reference,
+            "round {round}, {kind:?}, {:?}\n{doc}",
+            cfg.patterns
+        );
+        cfg.strict = true;
+        assert_eq!(
+            run(&cfg, false, doc.as_bytes(), true),
+            reference,
+            "--strict, round {round}"
+        );
+    }
+}
