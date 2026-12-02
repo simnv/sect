@@ -19,3 +19,17 @@ The machine was in low power mode (`pmset` powermode 1). Absolute numbers are no
 | YAML | 173 | 175 | 3943 | | |
 
 Ratios to `jq select`: JSON 18x; JSON Lines 65x with the prefilter and 11x with `--strict`.
+
+## After issue 12 (main at 8f05516, low power mode, `--runs 5`)
+
+| Row | Floor | 580eedd | 8f05516 |
+|---|---|---:|---:|
+| Dense `^interface` (Cisco) | 1.8 GB/s | 1.39 | 2.12 |
+| Dense `^interface` (all-match) | 1.5 GB/s | 1.28 | 2.62 |
+| `-t` 500 MB single block | 1.2 GB/s | 0.83 | 1.43 |
+| `-p` 500 MB single block piped to `wc` | 1.2 GB/s | 0.71 | 1.15 |
+| `-t` 500 MB single block piped to `wc` | 1.2 GB/s | 0.71 | 1.17 |
+
+All `rg` ratio rows pass (1.06x to 1.25x). The memory gates pass: streaming 3.64 MiB, worst case 546 MiB and 156 MiB. Rows below the absolute floor in low power mode: the two piped rows above, the no-literal regex (1.99 against 2.2 GB/s, 1.06x `rg`) and the zero-literal anchored regex (1.72 against 1.8 GB/s, 1.16x `rg`). The old and new binaries give the same output (MD5) on eight large cases. A run in normal power mode is still necessary for the absolute floors.
+
+Issue 09 item "JSON and JSON Lines throughput against `jq`": see the structured table above.
