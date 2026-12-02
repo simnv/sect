@@ -22,7 +22,7 @@ Every package installs two identical binaries: [code]`sect`[/] and [code]`sectio
 [keyword]###[/] [heading]Shell installer (Linux and macOS)[/]
 
 [punctuation]```[/][tag]sh[/]
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/simnv/sect/releases/latest/download/sect-cli-installer.sh | sh
+curl --proto [string]'=https'[/] --tlsv1.2 -LsSf [url]https://github.com/simnv/sect/releases/latest/download/sect-cli-installer.sh[/] | sh
 [punctuation]```[/]
 
 [keyword]###[/] [heading]PowerShell installer (Windows)[/]
@@ -165,16 +165,16 @@ Given [code]`router.cfg`[/]:
 [punctuation]```[/][tag]text[/]
 interface GigabitEthernet0/0
  description uplink
- ip address 192.0.2.1 255.255.255.0
+ ip address [address]192.0.2.1[/] [address]255.255.255.0[/]
 !
 interface GigabitEthernet0/1
  description mgmt
- ip address 198.51.100.1 255.255.255.0
+ ip address [address]198.51.100.1[/] [address]255.255.255.0[/]
 !
-router bgp 65001
- neighbor 192.0.2.2 remote-as 65002
+router bgp [number]65001[/]
+ neighbor [address]192.0.2.2[/] remote-as [number]65002[/]
  address-family ipv4 unicast
-  neighbor 192.0.2.2 activate
+  neighbor [address]192.0.2.2[/] activate
  exit-address-family
 [punctuation]```[/]
 
@@ -182,16 +182,16 @@ Select every [code]`interface`[/] section:
 
 [comment]<!-- example-run -->[/]
 [punctuation]```[/][tag]sh[/]
-sect '^interface' router.cfg
+sect [string]'^interface'[/] router.cfg
 [punctuation]```[/]
 
 [punctuation]```[/][tag]text[/]
 interface GigabitEthernet0/0
  description uplink
- ip address 192.0.2.1 255.255.255.0
+ ip address [address]192.0.2.1[/] [address]255.255.255.0[/]
 interface GigabitEthernet0/1
  description mgmt
- ip address 198.51.100.1 255.255.255.0
+ ip address [address]198.51.100.1[/] [address]255.255.255.0[/]
 [punctuation]```[/]
 
 Select the parent section ([code]`-p`[/]) of a nested line:
@@ -204,7 +204,7 @@ sect -p mgmt router.cfg
 [punctuation]```[/][tag]text[/]
 interface GigabitEthernet0/1
  description mgmt
- ip address 198.51.100.1 255.255.255.0
+ ip address [address]198.51.100.1[/] [address]255.255.255.0[/]
 [punctuation]```[/]
 
 Select the top-level section ([code]`-t`[/]) with line numbers ([code]`-n`[/]; [code]`:`[/] marks matching lines, [code]`-`[/] marks context lines):
@@ -215,11 +215,11 @@ sect -tn activate router.cfg
 [punctuation]```[/]
 
 [punctuation]```[/][tag]text[/]
-9-router bgp 65001
-10- neighbor 192.0.2.2 remote-as 65002
-11- address-family ipv4 unicast
-12:  neighbor 192.0.2.2 activate
-13- exit-address-family
+9-router bgp [number]65001[/]
+[number]10[/]- neighbor [address]192.0.2.2[/] remote-as [number]65002[/]
+[number]11[/]- address-family ipv4 unicast
+[number]12[/]:  neighbor [address]192.0.2.2[/] activate
+[number]13[/]- exit-address-family
 [punctuation]```[/]
 
 Use Cisco regex boundary syntax ([code]`--cisco`[/]). An underscore matches line boundaries, spaces, commas, braces and parentheses, but not square brackets.
@@ -230,10 +230,10 @@ sect --cisco router_bgp_65001 router.cfg
 [punctuation]```[/]
 
 [punctuation]```[/][tag]text[/]
-router bgp 65001
- neighbor 192.0.2.2 remote-as 65002
+router bgp [number]65001[/]
+ neighbor [address]192.0.2.2[/] remote-as [number]65002[/]
  address-family ipv4 unicast
-  neighbor 192.0.2.2 activate
+  neighbor [address]192.0.2.2[/] activate
  exit-address-family
 [punctuation]```[/]
 
@@ -241,14 +241,14 @@ Filter lines inside selected sections with [code]`--include`[/] or [code]`--excl
 
 [comment]<!-- example-run -->[/]
 [punctuation]```[/][tag]sh[/]
-sect -e '^interface' --exclude description router.cfg
+sect -e [string]'^interface'[/] --exclude description router.cfg
 [punctuation]```[/]
 
 [punctuation]```[/][tag]text[/]
 interface GigabitEthernet0/0
- ip address 192.0.2.1 255.255.255.0
+ ip address [address]192.0.2.1[/] [address]255.255.255.0[/]
 interface GigabitEthernet0/1
- ip address 198.51.100.1 255.255.255.0
+ ip address [address]198.51.100.1[/] [address]255.255.255.0[/]
 [punctuation]```[/]
 
 [keyword]###[/] [heading]JSON and JSON Lines[/]
@@ -280,9 +280,9 @@ sect -k tls service.json
 [punctuation]```[/]
 
 [punctuation]```[/][tag]text[/]
-    "tls": {
-      "enabled": true,
-      "cert": "/etc/ssl/app.pem"
+    [string]"tls"[/]: {
+      [string]"enabled"[/]: true,
+      [string]"cert"[/]: [string]"/etc/ssl/app.pem"[/]
     }
 [punctuation]```[/]
 
@@ -290,13 +290,13 @@ Match a scalar value ([code]`-V`[/]) and select its parent member ([code]`-p`[/]
 
 [comment]<!-- example-run -->[/]
 [punctuation]```[/][tag]sh[/]
-sect -V -p 5432 service.json
+sect -V -p [number]5432[/] service.json
 [punctuation]```[/]
 
 [punctuation]```[/][tag]text[/]
-  "database": {
-    "host": "db.internal",
-    "port": 5432
+  [string]"database"[/]: {
+    [string]"host"[/]: [string]"db.internal"[/],
+    [string]"port"[/]: [number]5432[/]
   }
 [punctuation]```[/]
 
@@ -316,7 +316,7 @@ sect -t timeout events.jsonl
 [punctuation]```[/]
 
 [punctuation]```[/][tag]text[/]
-"[log-error]error[/]":{"code":504,"msg":"timeout"}
+[string]"error"[/]:{[string]"code"[/]:[number]504[/],[string]"msg"[/]:[string]"timeout"[/]}
 [punctuation]```[/]
 
 Print each complete record that holds a match with [code]`-w`[/] ([code]`-v -w`[/] prints the records without one):
@@ -327,7 +327,7 @@ sect -w worker events.jsonl
 [punctuation]```[/]
 
 [punctuation]```[/][tag]text[/]
-{"level":"[log-error]error[/]","service":"worker","[log-error]error[/]":{"code":504,"msg":"timeout"}}
+{[string]"level"[/]:[string]"error"[/],[string]"service"[/]:[string]"worker"[/],[string]"error"[/]:{[string]"code"[/]:[number]504[/],[string]"msg"[/]:[string]"timeout"[/]}}
 [punctuation]```[/]
 
 [keyword]###[/] [heading]Conversion with [/][code]`-o`[/]

@@ -32,7 +32,7 @@ An unknown language:
 A shell fence:
 
 [punctuation]```[/][tag]sh[/]
-sect -e 'interface' [log-error]ERROR[/] router.cfg
+sect -e [string]'interface'[/] [log-error]ERROR[/] router.cfg
 [punctuation]```[/]
 
 A longer fence holds a short one:
