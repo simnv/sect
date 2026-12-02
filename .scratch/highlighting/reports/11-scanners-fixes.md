@@ -68,3 +68,72 @@ The off-path medians differ by at most 1.5% in this run.
 
 - `cargo test -j 4 --offline -- --test-threads=4` passed. It ran 456 tests, including the PTY tests. Eight existing tests were ignored.
 - `cargo clippy --all-targets -j 4 --offline -- -D warnings`, `cargo fmt --check` and `python3 scripts/generate-third-party-notices.py --check` passed.
+
+## Context gate round
+
+The branch fast-forwarded to `56aa470`, the gate-round brief on top of `bd91025`. Both release builds include the removal of the terminal query. The candidate code is `3b8af9b`.
+
+The network scanners search skipped bytes for candidates. They use the full line state machine on candidate lines. IOS, VRP and Junos keep a cursor for each independent marker search. This prevents a false positive in one search from restarting another search. The quote scanners can pass a complete quote pair on the same line without running the lexer. RouterOS also checks for a line ending after a backslash before it runs the lexer.
+
+Markdown keeps only the last neutral line of an unindented run. It uses that line to set the paragraph and pipe flags. It searches for comment and fence terminators across the chunk. A top-level fence with no indentation passes complete runs to its inner scanner. The full block state still matters for lists, tables and nested containers. A lazy continuation can keep an earlier list open, so the last line alone cannot recover the list state.
+
+YAML uses one pass for line breaks, colons and hash marks. It keeps the existing exact summary for simple block fields. The summary still depends on the state at the start of the line. For example, the same indented field can set a different minimum continuation column if the prior line left a plain scalar open. Flow and block scalar cases use the line state machine. TOML and XML seek candidates in the default state. JSON keeps its existing chunk scanner. JSON Lines and plain text have no state that crosses a line.
+
+The IOS regression test fails on the previous per-line probes. It checks a false candidate at the front of a sparse chunk and an opener at its end. The extended split tests cover all 18 syntaxes. They pass complete lines on both sides of a skip boundary and compare the next spans with a full scan.
+
+### Measurements
+
+The run uses the same fixtures, commands and nine-run medians as the first round.
+
+| Syntax | Off (ms) | On (ms) | Retained |
+|---|---:|---:|---:|
+| ios | 129.73 | 229.38 | 56.6% |
+| iosxe | 24.58 | 43.43 | 56.6% |
+| nxos | 24.71 | 43.50 | 56.8% |
+| iosxr | 25.27 | 43.25 | 58.4% |
+| eos | 24.07 | 42.93 | 56.1% |
+| vrp | 24.40 | 38.22 | 63.8% |
+| comware | 25.11 | 38.55 | 65.1% |
+| junos | 25.28 | 62.79 | 40.3% |
+| routeros | 25.27 | 58.68 | 43.1% |
+| fortios | 23.82 | 73.98 | 32.2% |
+| sros | 24.26 | 60.38 | 40.2% |
+| markdown | 23.39 | 60.03 | 39.0% |
+| text | 24.06 | 24.21 | 99.4% |
+| json | 369.95 | 450.00 | 82.2% |
+| jsonl | 87.96 | 89.89 | 97.9% |
+| yaml | 1547.29 | 1986.69 | 77.9% |
+| toml | 1460.47 | 1697.05 | 86.1% |
+| xml | 1198.77 | 1516.32 | 79.1% |
+
+Only text, JSON, JSON Lines and TOML meet 80% in this run. The gate stays open for the other syntaxes.
+
+| Miss | Remaining work on the measured fixture |
+|---|---|
+| IOS family | The scanner still makes three independent searches per skipped range. The M1 check below isolates this cost. |
+| VRP and Comware | The scanner still searches twice, once for each command fragment. |
+| Junos, RouterOS, FortiOS and SR OS | The fixtures repeat quoted fields. Each pair still needs a search for its opener and a check for its closer. |
+| Markdown | The fixture is a neutral run. The scanner still checks the first byte after each LF before it can use the last line's summary. |
+| YAML | Each field can change the pending key or scalar state. The repeated flow lists and quoted values still need the exact lexer. |
+| XML | The fixture has markup on nearly every line. The less common case of tag-free text can skip the lexer. |
+
+A byte check found no quote, `banner` or `certificate` marker in the M1 file. A separate five-run check kept the M1 search and highlighting on. It took 131.60 ms with `--syntax text` and 234.79 ms with `--syntax ios`. The IOS candidate search adds work even when no skipped line needs the lexer.
+
+The YAML lines `  key: value` and `   true` produce different styles on the last line after the prefixes `a: leaf` and `# comment`. This confirms that the last line alone cannot recover the plain scalar state.
+
+The table gives the source of the remaining work, not a time profile of each operation. The candidate search cuts visits on mixed chunks with rare markers. It does not remove all extra passes on the gate fixtures. No further optimization was done after this measurement.
+
+### Off path
+
+| Benchmark | Base (ms) | Candidate (ms) | Retained |
+|---|---:|---:|---:|
+| M1 literal | 115.41 | 115.08 | 100.3% |
+| M1 anchored | 131.60 | 131.06 | 100.4% |
+| M2 JSON | 390.45 | 387.80 | 100.7% |
+
+The off-path medians differ by less than 1%.
+
+### Checks
+
+- `cargo test -j 4 --offline -- --test-threads=4` passed. It ran 462 tests, including the PTY tests. Eight existing tests were ignored.
+- `cargo clippy --all-targets -j 4 --offline -- -D warnings`, `cargo fmt --check` and `python3 scripts/generate-third-party-notices.py --check` passed.

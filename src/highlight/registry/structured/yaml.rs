@@ -1,7 +1,7 @@
-use memchr::{memchr, memchr2_iter};
+use memchr::{memchr, memchr2_iter, memchr3_iter};
 
 use super::{Class, Lexer, Nesting, Span, quote_end, space, span};
-use crate::{highlight::registry::skip_lines, lines::content};
+use crate::lines::content;
 
 struct Block {
     minimum: usize,
@@ -274,24 +274,41 @@ impl Lexer for Yaml {
 
     fn skip(&mut self, bytes: &[u8]) {
         let mut unused = Vec::new();
-        skip_lines(bytes, |line| {
+        let mut start = 0;
+        let mut colon = None;
+        let mut complex = false;
+        let mut advance = |line: &[u8], colon: Option<usize>, complex: bool| {
             let line = content(line);
             if (!line.is_empty() || self.quote.is_some() || self.block.is_some())
-                && !self.skip_plain_field(line)
+                && (complex || !colon.is_some_and(|at| self.skip_plain_field(line, at)))
             {
                 self.scan::<false>(line, &mut unused);
             }
-        });
+        };
+        for at in memchr3_iter(b'\n', b':', b'#', bytes) {
+            match bytes[at] {
+                b'\n' => {
+                    advance(&bytes[start..=at], colon, complex);
+                    start = at + 1;
+                    colon = None;
+                    complex = false;
+                }
+                b':' if colon.is_none() => colon = Some(at - start),
+                _ => complex = true,
+            }
+        }
+        if start < bytes.len() {
+            advance(&bytes[start..], colon, complex);
+        }
     }
 }
 
 impl Yaml {
     /// Skip a simple block key with a plain scalar value or no value.
-    fn skip_plain_field(&mut self, line: &[u8]) -> bool {
+    fn skip_plain_field(&mut self, line: &[u8], colon: usize) -> bool {
         if !self.flow.is_empty() || self.quote.is_some() || self.block.is_some() || self.explicit.is_some() {
             return false;
         }
-        let Some(colon) = memchr(b':', line) else { return false };
         let key = line[..colon].trim_ascii_start();
         let column = colon - key.len();
         if key.is_empty() || !line[..column].iter().all(|&b| b == b' ')
@@ -302,9 +319,7 @@ impl Yaml {
             return false;
         }
         let value = space(line, colon + 1);
-        if value < line.len() && (!line[value].is_ascii_alphanumeric()
-            || memchr::memchr2(b':', b'#', &line[value..]).is_some())
-        {
+        if value < line.len() && !line[value].is_ascii_alphanumeric() {
             return false;
         }
         let base = if self.plain.is_some() && column >= self.plain_minimum { colon } else { column };

@@ -1,5 +1,8 @@
 //! Byte checks for the RouterOS, FortiOS and SR OS scanners.
 
+use memchr::{memchr, memchr2, memchr3};
+
+use super::candidate_line;
 use crate::highlight::{Class, Span, tokens};
 
 pub(super) fn emit(
@@ -22,31 +25,8 @@ pub(super) fn emit(
 pub(super) struct Quote(Option<(u8, Class)>);
 
 impl Quote {
-    pub(super) fn can_skip(&self, bytes: &[u8], starts_token: impl Fn(u8) -> bool) -> bool {
-        match self.0 {
-            Some((quote, _)) => memchr::memchr(quote, bytes).is_none(),
-            None => balanced_quotes(bytes, starts_token, true),
-        }
-    }
-
-    /// A single pair on one line cannot change the quote state.
-    /// The caller checks that the first quote can start a token.
-    pub(super) fn can_skip_line(&self, line: &[u8], starts_token: impl FnOnce(u8) -> bool) -> bool {
-        use memchr::{memchr2, memchr3};
-        if let Some((quote, _)) = self.0 {
-            return memchr::memchr(quote, line).is_none();
-        }
-        let Some(open) = memchr2(b'"', b'\'', line) else {
-            return true;
-        };
-        if open != 0 && !starts_token(line[open - 1]) {
-            return false;
-        }
-        let tail = &line[open + 1..];
-        let Some(close) = memchr3(b'"', b'\'', b'\\', tail) else {
-            return false;
-        };
-        tail[close] == line[open] && memchr2(b'"', b'\'', &tail[close + 1..]).is_none()
+    pub(super) fn delimiter(&self) -> Option<u8> {
+        self.0.map(|(quote, _)| quote)
     }
 
     pub(super) fn resume(&mut self, line: &[u8], out: &mut Option<&mut Vec<Span>>) -> usize {
@@ -89,35 +69,44 @@ impl Quote {
     }
 }
 
-/// Accept only pairs of double quotes on one line. The caller checks that
-/// an opening quote can start a token. A comment can hide a complete pair.
-pub(super) fn balanced_quotes(
+/// The byte after a quote pair that cannot change the state. The caller
+/// checks that the opening quote can start a token.
+pub(super) fn plain_quote_end(bytes: &[u8], open: usize) -> Option<usize> {
+    let quote = bytes[open];
+    let tail = &bytes[open + 1..];
+    let end = memchr3(quote, b'\\', b'\n', tail)?;
+    (tail[end] == quote).then_some(open + end + 2)
+}
+
+/// Check only the lines with a quote that can change the state.
+pub(super) fn skip_quotes<T>(
     bytes: &[u8],
+    scanner: &mut T,
+    delimiter: impl Fn(&T) -> Option<u8>,
     starts_token: impl Fn(u8) -> bool,
-    apostrophe_is_quote: bool,
-) -> bool {
-    use memchr::{memchr, memchr_iter, memchr2};
-    let complex = if apostrophe_is_quote {
-        memchr2(b'\'', b'\\', bytes)
-    } else {
-        memchr(b'\\', bytes)
-    };
-    if complex.is_some() {
-        return false;
-    }
-    let mut quotes = memchr_iter(b'"', bytes);
-    while let Some(open) = quotes.next() {
-        if open != 0 && !starts_token(bytes[open - 1]) {
-            return false;
-        }
-        let Some(close) = quotes.next() else {
-            return false;
+    mut scan: impl FnMut(&mut T, &[u8]),
+) {
+    let mut start = 0;
+    let mut from = 0;
+    while from < bytes.len() {
+        let tail = &bytes[from..];
+        let quote = delimiter(scanner);
+        let Some(i) = quote.map_or_else(|| memchr2(b'"', b'\'', tail), |q| memchr(q, tail)) else {
+            break;
         };
-        if memchr(b'\n', &bytes[open + 1..close]).is_some() {
-            return false;
+        let at = from + i;
+        if quote.is_none()
+            && (at == start || starts_token(bytes[at - 1]))
+            && let Some(end) = plain_quote_end(bytes, at)
+        {
+            from = end;
+        } else {
+            let line = candidate_line(bytes, start, at);
+            start = line.end;
+            from = start;
+            scan(scanner, &bytes[line]);
         }
     }
-    true
 }
 
 pub(super) fn host_byte(b: u8) -> bool {

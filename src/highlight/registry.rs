@@ -2,22 +2,54 @@
 
 use std::{
     io::{self, Write},
+    ops::Range,
     path::Path,
 };
+
+use memchr::{memchr, memrchr};
 
 use super::{Highlighter, Span};
 
 pub(super) const SAMPLE_LEN: usize = 64 * 1024;
 const MAX_NESTING: usize = 1_024;
 
-fn skip_lines(bytes: &[u8], mut advance: impl FnMut(&[u8])) {
-    let mut at = 0;
-    for lf in memchr::memchr_iter(b'\n', bytes) {
-        advance(&bytes[at..=lf]);
-        at = lf + 1;
+/// Find the complete line that contains a candidate. The floor is a line start.
+fn candidate_line(bytes: &[u8], floor: usize, at: usize) -> Range<usize> {
+    let start = memrchr(b'\n', &bytes[floor..at]).map_or(floor, |i| floor + i + 1);
+    let end = memchr(b'\n', &bytes[at..]).map_or(bytes.len(), |i| at + i + 1);
+    start..end
+}
+
+type Search = fn(&[u8]) -> Option<usize>;
+
+/// Keep one cursor per search. A hit from one search does not cause another
+/// search to read the same suffix again.
+struct Candidates<'a, const N: usize> {
+    bytes: &'a [u8],
+    searches: [Search; N],
+    next: [Option<usize>; N],
+}
+
+impl<'a, const N: usize> Candidates<'a, N> {
+    fn new(bytes: &'a [u8], searches: [Search; N]) -> Self {
+        Self {
+            bytes,
+            searches,
+            next: [None; N],
+        }
     }
-    if at < bytes.len() {
-        advance(&bytes[at..]);
+
+    /// Find a candidate at or after `from`. Do not move `from` backwards.
+    fn seek(&mut self, from: usize) -> Option<usize> {
+        let mut first = self.bytes.len();
+        for (next, search) in self.next.iter_mut().zip(self.searches) {
+            let at = next.filter(|&at| at >= from).unwrap_or_else(|| {
+                search(&self.bytes[from..]).map_or(self.bytes.len(), |i| from + i)
+            });
+            *next = Some(at);
+            first = first.min(at);
+        }
+        (first < self.bytes.len()).then_some(first)
     }
 }
 

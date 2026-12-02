@@ -11,8 +11,9 @@
 
 mod inline;
 
-use super::{Family, Highlighter, MAX_NESTING, Marker, Span, Syntax, Variant, skip_lines};
-use crate::{highlight::Class, lines::content};
+use super::{Family, Highlighter, MAX_NESTING, Marker, Span, Syntax, Variant, candidate_line};
+use crate::{highlight::Class, lines::{content, line_end}};
+use memchr::{memchr, memchr_iter, memmem};
 
 pub(super) const FAMILY: Family = Family {
     name: "Markdown",
@@ -109,44 +110,59 @@ impl Highlighter for Markdown {
 
     fn skip(&mut self, bytes: &[u8]) {
         self.emit = false;
-        if !self.comment && self.fence.is_none() && self.lists.is_empty()
-            && self.quotes == 0 && !self.table
-            && let Some(last) = last_simple_line(bytes)
-        {
-            self.paragraph = false;
-            self.pipes = false;
-            self.advance(last);
-            return;
-        }
-        skip_lines(bytes, |line| {
-            if line.first().is_some_and(u8::is_ascii_alphabetic)
-                && !self.comment && self.fence.is_none()
-                && self.lists.is_empty() && self.quotes == 0
+        let mut start = 0;
+        while start < bytes.len() {
+            let tail = &bytes[start..];
+            let line = if self.comment {
+                self.paragraph = false;
+                let Some(i) = memmem::find(tail, b"-->") else { break };
+                candidate_line(bytes, start, start + i)
+            } else if let Some(fence) = self.fence.as_mut()
+                && fence.quotes == 0 && fence.column == 0
+                && (fence.indent == 0 || fence.inner.is_none())
             {
-                self.paragraph = true;
-                self.pipes = memchr::memchr(b'|', line).is_some();
+                let candidate = memchr(fence.marker, tail)
+                    .map(|i| candidate_line(bytes, start, start + i));
+                let end = candidate.as_ref().map_or(bytes.len(), |line| line.start);
+                if end > start && let Some(inner) = &mut fence.inner {
+                    inner.skip(&bytes[start..end]);
+                }
+                let Some(line) = candidate else { break };
+                line
             } else {
-                self.advance(line);
-            }
-        });
+                if self.fence.is_none() && self.lists.is_empty() && self.quotes == 0 && !self.table
+                    && let Some(last) = simple_prefix(tail)
+                {
+                    let text = content(&tail[last.clone()]);
+                    self.paragraph = !text.is_empty() && atx(text, 0).is_none();
+                    self.pipes = self.paragraph && memchr(b'|', text).is_some();
+                    start += last.end;
+                    continue;
+                }
+                start..line_end(bytes, start)
+            };
+            start = line.end;
+            self.advance(&bytes[line]);
+        }
     }
 }
 
-/// A heading, a blank line or unindented prose changes only the paragraph.
-fn last_simple_line(bytes: &[u8]) -> Option<&[u8]> {
+/// The last line of a run of headings, blank lines or unindented prose.
+/// Only this line can set the final paragraph and pipe flags.
+fn simple_prefix(bytes: &[u8]) -> Option<std::ops::Range<usize>> {
     let simple = |b: u8| b.is_ascii_alphabetic() || matches!(b, b'#' | b'\n' | b'\r');
     let &first = bytes.first()?;
     if !simple(first) {
         return None;
     }
     let mut start = 0;
-    for lf in memchr::memchr_iter(b'\n', &bytes[..bytes.len() - 1]) {
-        start = lf + 1;
-        if !simple(bytes[start]) {
-            return None;
+    for lf in memchr_iter(b'\n', &bytes[..bytes.len() - 1]) {
+        if !simple(bytes[lf + 1]) {
+            return Some(start..lf + 1);
         }
+        start = lf + 1;
     }
-    Some(&bytes[start..])
+    Some(start..bytes.len())
 }
 
 /// Skip spaces and tabs. A tab goes to the next multiple of 4 columns.
