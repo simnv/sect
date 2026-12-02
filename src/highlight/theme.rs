@@ -1,6 +1,6 @@
 //! Built-in themes and color depth (spec 9.1 and 9.2).
 //!
-//! A variant has one palette of twelve roles. All variants use the same
+//! A variant has an RGB palette. All variants use the same
 //! map from token class to role, so that a class looks the same in each
 //! theme family. `Theme::build` makes the escape bytes of a variant for one
 //! color depth. The program makes each theme one time and keeps it.
@@ -257,15 +257,113 @@ const DIM: u8 = 2;
 const ITALIC: u8 = 4;
 const UNDERLINE: u8 = 8;
 
-/// The attributes and colors of one style, before the depth is known.
+/// The role of each color in a style.
+#[derive(Clone, Copy)]
+enum Role {
+    Subtle,
+    Comment,
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Cyan,
+    Blue,
+    Purple,
+    Magenta,
+    HitFg,
+    HitBg,
+    StateDown,
+    StateUp,
+    LogError,
+    LogDebug,
+}
+
+impl Role {
+    const fn rgb(self, r: &Roles) -> Rgb {
+        match self {
+            Self::Subtle => r.subtle,
+            Self::Comment | Self::LogDebug => r.comment,
+            Self::Red | Self::StateDown | Self::LogError => r.red,
+            Self::Orange => r.orange,
+            Self::Yellow => r.yellow,
+            Self::Green | Self::StateUp => r.green,
+            Self::Cyan => r.cyan,
+            Self::Blue => r.blue,
+            Self::Purple => r.purple,
+            Self::Magenta => r.magenta,
+            Self::HitFg => r.hit_fg,
+            Self::HitBg => r.hit_bg,
+        }
+    }
+
+    const fn ansi256(self, variant: &Variant) -> u8 {
+        match self {
+            Self::StateUp => {
+                if variant.light {
+                    28
+                } else {
+                    34
+                }
+            }
+            Self::LogError => {
+                if variant.light {
+                    161
+                } else {
+                    196
+                }
+            }
+            Self::LogDebug => {
+                if variant.light {
+                    239
+                } else {
+                    250
+                }
+            }
+            Self::StateDown => {
+                let red = nearest_256(variant.roles.red);
+                // Solarized red and orange both map to 166.
+                if red == nearest_256(variant.roles.orange) {
+                    160
+                } else {
+                    red
+                }
+            }
+            _ => nearest_256(self.rgb(&variant.roles)),
+        }
+    }
+
+    /// ANSI indices for dark and light backgrounds.
+    const fn ansi16(self, light: bool) -> u8 {
+        let (dark, day) = match self {
+            Self::Subtle => (7, 8),
+            Self::Comment => (8, 8),
+            Self::Red | Self::StateDown => (1, 1),
+            Self::Orange => (3, 12),
+            Self::Yellow => (11, 3),
+            Self::Green => (2, 2),
+            Self::Cyan => (14, 4),
+            Self::Blue => (12, 4),
+            Self::Purple => (5, 5),
+            Self::Magenta => (13, 5),
+            Self::HitFg => (15, 0),
+            Self::HitBg => (4, 11),
+            Self::StateUp => (10, 6),
+            Self::LogError => (9, 9),
+            Self::LogDebug => (7, 13),
+        };
+        if light { day } else { dark }
+    }
+}
+
+/// The attributes and color roles of one style.
 #[derive(Clone, Copy)]
 struct Paint {
     attrs: u8,
-    fg: Option<Rgb>,
-    bg: Option<Rgb>,
+    fg: Option<Role>,
+    bg: Option<Role>,
 }
 
-const fn fg(attrs: u8, color: Rgb) -> Paint {
+const fn fg(attrs: u8, color: Role) -> Paint {
     Paint {
         attrs,
         fg: Some(color),
@@ -283,25 +381,28 @@ const fn attrs(attrs: u8) -> Paint {
 
 /// The map from token class to role. No class has a background, so the hit
 /// style always differs from a class style.
-const fn paint(r: &Roles, class: Class) -> Paint {
+const fn paint(class: Class) -> Paint {
     use Class::*;
     match class {
-        Comment | LogDebug => fg(0, r.comment),
-        Keyword | Key => fg(0, r.blue),
-        Section | Heading => fg(BOLD, r.blue),
-        Negation | Literal | Time => fg(0, r.magenta),
-        StateDown | Tag => fg(0, r.red),
-        LogError => fg(BOLD, r.red),
-        StateUp | String | Code => fg(0, r.green),
-        Interface | LogInfo => fg(0, r.cyan),
-        Url => fg(UNDERLINE, r.cyan),
-        Link => fg(UNDERLINE, r.blue),
-        Address => fg(0, r.purple),
-        Prompt => fg(BOLD, r.purple),
-        Mac | Number => fg(0, r.orange),
-        Secret => fg(DIM, r.comment),
-        ListMarker | LogWarn => fg(0, r.yellow),
-        Punctuation => fg(0, r.subtle),
+        Comment => fg(0, Role::Comment),
+        LogDebug => fg(0, Role::LogDebug),
+        Keyword | Key => fg(0, Role::Blue),
+        Section | Heading => fg(BOLD, Role::Blue),
+        Negation | Literal | Time => fg(0, Role::Magenta),
+        StateDown => fg(0, Role::StateDown),
+        Tag => fg(0, Role::Red),
+        LogError => fg(BOLD, Role::LogError),
+        StateUp => fg(0, Role::StateUp),
+        String | Code => fg(0, Role::Green),
+        Interface | LogInfo => fg(0, Role::Cyan),
+        Url => fg(UNDERLINE, Role::Cyan),
+        Link => fg(UNDERLINE, Role::Blue),
+        Address => fg(0, Role::Purple),
+        Prompt => fg(BOLD, Role::Purple),
+        Mac | Number => fg(0, Role::Orange),
+        Secret => fg(DIM, Role::Comment),
+        ListMarker | LogWarn => fg(0, Role::Yellow),
+        Punctuation => fg(0, Role::Subtle),
         Emphasis => attrs(ITALIC),
         Strong => attrs(BOLD),
     }
@@ -374,17 +475,15 @@ impl Style {
         s.push(b'0' + n % 10)
     }
 
-    const fn color(self, base: u8, color: Rgb, depth: Depth) -> Self {
+    const fn color(self, base: u8, role: Role, variant: &Variant, depth: Depth) -> Self {
         match depth {
-            Depth::True => self
-                .param(base)
-                .param(2)
-                .param(color.0)
-                .param(color.1)
-                .param(color.2),
-            Depth::Ansi256 => self.param(base).param(5).param(nearest_256(color)),
+            Depth::True => {
+                let Rgb(r, g, b) = role.rgb(&variant.roles);
+                self.param(base).param(2).param(r).param(g).param(b)
+            }
+            Depth::Ansi256 => self.param(base).param(5).param(role.ansi256(variant)),
             Depth::Ansi16 => {
-                let n = nearest_16(color);
+                let n = role.ansi16(variant.light);
                 // 30-37 and 90-97 for a foreground; add 10 for a background.
                 let offset = if base == 38 { 0 } else { 10 };
                 let code = if n < 8 { 30 + n } else { 82 + n };
@@ -393,7 +492,7 @@ impl Style {
         }
     }
 
-    const fn new(paint: Paint, depth: Depth) -> Self {
+    const fn new(paint: Paint, variant: &Variant, depth: Depth) -> Self {
         let mut s = Style {
             len: 0,
             bytes: [0; STYLE_CAP],
@@ -413,10 +512,10 @@ impl Style {
             s = s.param(4);
         }
         if let Some(c) = paint.fg {
-            s = s.color(38, c, depth);
+            s = s.color(38, c, variant, depth);
         }
         if let Some(c) = paint.bg {
-            s = s.color(48, c, depth);
+            s = s.color(48, c, variant, depth);
         }
         s.push(b'm')
     }
@@ -469,38 +568,6 @@ const fn nearest_256(color: Rgb) -> u8 {
     }
 }
 
-/// The default xterm values of the 16 ANSI colors.
-const ANSI_16: [Rgb; 16] = [
-    Rgb(0, 0, 0),
-    Rgb(205, 0, 0),
-    Rgb(0, 205, 0),
-    Rgb(205, 205, 0),
-    Rgb(0, 0, 238),
-    Rgb(205, 0, 205),
-    Rgb(0, 205, 205),
-    Rgb(229, 229, 229),
-    Rgb(127, 127, 127),
-    Rgb(255, 0, 0),
-    Rgb(0, 255, 0),
-    Rgb(255, 255, 0),
-    Rgb(92, 92, 255),
-    Rgb(255, 0, 255),
-    Rgb(0, 255, 255),
-    Rgb(255, 255, 255),
-];
-
-const fn nearest_16(color: Rgb) -> u8 {
-    let mut best = 0;
-    let mut i = 1;
-    while i < ANSI_16.len() {
-        if distance(color, ANSI_16[i]) < distance(color, ANSI_16[best]) {
-            best = i;
-        }
-        i += 1;
-    }
-    best as u8
-}
-
 /// A built-in theme at one color depth: the escape bytes of each style.
 pub struct Theme {
     name: &'static str,
@@ -525,28 +592,27 @@ impl Theme {
     pub const DARK: Self = Self::build(&VARIANTS[0], Depth::True);
 
     const fn build(variant: &Variant, depth: Depth) -> Self {
-        let r = &variant.roles;
         let mut styles = [Style {
             len: 0,
             bytes: [0; STYLE_CAP],
         }; CLASSES.len()];
         let mut i = 0;
         while i < CLASSES.len() {
-            styles[i] = Style::new(paint(r, CLASSES[i]), depth);
+            styles[i] = Style::new(paint(CLASSES[i]), variant, depth);
             i += 1;
         }
         let hit = Paint {
             attrs: BOLD,
-            fg: Some(r.hit_fg),
-            bg: Some(r.hit_bg),
+            fg: Some(Role::HitFg),
+            bg: Some(Role::HitBg),
         };
         Self {
             name: variant.name,
             depth,
             styles,
-            hit: Style::new(hit, depth),
-            header: Style::new(fg(BOLD, r.magenta), depth),
-            line_number: Style::new(fg(0, r.comment), depth),
+            hit: Style::new(hit, variant, depth),
+            header: Style::new(fg(BOLD, Role::Magenta), variant, depth),
+            line_number: Style::new(fg(0, Role::Comment), variant, depth),
         }
     }
 
@@ -627,22 +693,35 @@ mod tests {
 
     #[test]
     fn escape_forms_for_each_depth() {
+        let variant = Variant {
+            roles: Roles {
+                red: hex(0xff0000),
+                ..SECT_LIGHT.roles
+            },
+            ..SECT_LIGHT
+        };
         let paint = Paint {
             attrs: BOLD | UNDERLINE,
-            fg: Some(Rgb(255, 0, 0)),
-            bg: Some(Rgb(0, 0, 0)),
+            fg: Some(Role::Red),
+            bg: Some(Role::HitFg),
         };
-        let bytes = |depth| Style::new(paint, depth).bytes().to_vec();
-        assert_eq!(bytes(Depth::True), b"\x1b[1;4;38;2;255;0;0;48;2;0;0;0m");
-        assert_eq!(bytes(Depth::Ansi256), b"\x1b[1;4;38;5;196;48;5;16m");
-        assert_eq!(bytes(Depth::Ansi16), b"\x1b[1;4;91;40m");
+        let bytes = |depth| Style::new(paint, &variant, depth).bytes().to_vec();
+        assert_eq!(bytes(Depth::True), b"\x1b[1;4;38;2;255;0;0;48;2;26;27;38m");
+        assert_eq!(bytes(Depth::Ansi256), b"\x1b[1;4;38;5;196;48;5;234m");
+        assert_eq!(bytes(Depth::Ansi16), b"\x1b[1;4;31;40m");
         let widest = Paint {
             attrs: BOLD | DIM | ITALIC | UNDERLINE,
-            fg: Some(Rgb(255, 255, 255)),
-            bg: Some(Rgb(255, 255, 255)),
+            fg: Some(Role::HitFg),
+            bg: Some(Role::HitFg),
         };
-        assert_eq!(Style::new(widest, Depth::True).len as usize, STYLE_CAP);
-        assert_eq!(Style::new(attrs(ITALIC), Depth::Ansi16).bytes(), b"\x1b[3m");
+        assert_eq!(
+            Style::new(widest, &SECT_DARK, Depth::True).len as usize,
+            STYLE_CAP
+        );
+        assert_eq!(
+            Style::new(attrs(ITALIC), &SECT_DARK, Depth::Ansi16).bytes(),
+            b"\x1b[3m"
+        );
     }
 
     #[test]
@@ -653,9 +732,6 @@ mod tests {
         assert_eq!(nearest_256(Rgb(0x87, 0x25, 0x36)), 89);
         assert_eq!(xterm_256(196), Rgb(255, 0, 0));
         assert_eq!(xterm_256(255), Rgb(238, 238, 238));
-        assert_eq!(nearest_16(Rgb(0x87, 0x25, 0x36)), 1);
-        assert_eq!(nearest_16(Rgb(0x73, 0x7a, 0xa2)), 8);
-        assert_eq!(nearest_16(Rgb(250, 250, 250)), 15);
     }
 
     #[test]

@@ -1,24 +1,19 @@
 //! Translation of Cisco's underscore boundary into a Rust regex.
 
 use std::convert::Infallible;
-use std::fmt::Display;
 
 use regex_syntax::ast::{self, Ast, LiteralKind, Visitor};
 
 pub(crate) fn translate(pattern: &str) -> Result<String, String> {
     let ast = ast::parse::Parser::new()
         .parse(pattern)
-        .map_err(|e| format!("invalid pattern: {e}"))?;
+        .map_err(|e| crate::matcher::diagnostic(&[pattern.to_owned()], e.kind()))?;
     let translation = Translation {
         pattern,
         output: String::with_capacity(pattern.len()),
         copied: 0,
     };
     Ok(ast::visit(&ast, translation).unwrap())
-}
-
-pub(crate) fn diagnostic(patterns: &[String], error: impl Display) -> String {
-    format!("invalid pattern:\n{}\nerror: {error}", patterns.join("\n"))
 }
 
 struct Translation<'a> {

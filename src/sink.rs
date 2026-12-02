@@ -147,6 +147,7 @@ impl<W: Write> Sink<W> {
         self.out.stop = false;
         if let Some(state) = &mut self.syntax {
             state.reset();
+            self.out.input_escape = highlight::InputEscape::default();
         }
     }
 

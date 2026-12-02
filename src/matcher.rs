@@ -110,16 +110,12 @@ impl Matcher {
                 .build()
                 .parse(&source)
                 .map_err(|e| {
-                    if cisco {
-                        let error: &dyn std::fmt::Display = match &e {
-                            regex_syntax::Error::Parse(e) => e.kind(),
-                            regex_syntax::Error::Translate(e) => e.kind(),
-                            _ => &e,
-                        };
-                        crate::cisco::diagnostic(std::slice::from_ref(pattern), error)
-                    } else {
-                        format!("invalid pattern: {e}")
-                    }
+                    let error: &dyn std::fmt::Display = match &e {
+                        regex_syntax::Error::Parse(e) => e.kind(),
+                        regex_syntax::Error::Translate(e) => e.kind(),
+                        _ => &"unsupported regular expression",
+                    };
+                    diagnostic(std::slice::from_ref(pattern), error)
                 })?;
             parsed.push(hir);
         }
@@ -132,7 +128,7 @@ impl Matcher {
                         // This error can apply to the whole alternative, so
                         // report the original patterns together.
                         let error = std::error::Error::source(&e).unwrap_or(&e);
-                        crate::cisco::diagnostic(patterns, error)
+                        diagnostic(patterns, error)
                     } else {
                         format!("invalid pattern: {e}")
                     }
@@ -201,6 +197,14 @@ impl Matcher {
     pub fn find_iter<'a>(&'a self, content: &'a [u8]) -> impl Iterator<Item = (usize, usize)> + 'a {
         self.re.find_iter(content).map(|m| (m.start(), m.end()))
     }
+}
+
+pub(crate) fn diagnostic(patterns: &[String], error: impl std::fmt::Display) -> String {
+    let escaped = patterns
+        .iter()
+        .map(|p| crate::escape_diagnostic_value(p))
+        .collect::<Vec<_>>();
+    format!("invalid pattern:\n{}\nerror: {error}", escaped.join("\n"))
 }
 
 /// On a line, this HIR is exactly a byte prefix test. A non-whitespace

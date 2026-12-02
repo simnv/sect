@@ -65,6 +65,8 @@ pub(super) struct Inline {
     depth: Vec<(i32, i32)>,
     #[cfg(test)]
     link_visits: usize,
+    #[cfg(test)]
+    opener_visits: usize,
 }
 
 /// Bytes that can start inline syntax.
@@ -275,6 +277,10 @@ impl Inline {
     /// Match the delimiters (CommonMark "process emphasis") and paint the
     /// emphasis and strong ranges.
     fn emphasis(&mut self, len: usize, paint: &mut [Option<Class>]) {
+        #[cfg(test)]
+        {
+            self.opener_visits = 0;
+        }
         self.depth.clear();
         self.depth.resize(len + 1, (0, 0));
         let mut any = false;
@@ -290,6 +296,10 @@ impl Inline {
                 let mut opener = c.prev;
                 let mut found = NONE;
                 while opener != NONE && opener >= bottom[kind] {
+                    #[cfg(test)]
+                    {
+                        self.opener_visits += 1;
+                    }
                     let o = &self.delims[opener];
                     let odd = (o.can_close || c.can_open)
                         && (o.len + c.len).is_multiple_of(3)
@@ -484,5 +494,18 @@ mod tests {
         assert_eq!(paint[26], Some(Class::Link));
         assert_eq!(paint[0], Some(Class::Punctuation));
         assert!(inline.link_visits <= 5 * count, "{} link visits", inline.link_visits);
+    }
+
+    #[test]
+    fn emphasis_checks_a_linear_number_of_openers() {
+        for n in [2_048, 16_384] {
+            let mut inline = Inline::default();
+            let mut text = b"*a _a **a __a ".repeat(n);
+            text.extend(b"close* close_ close** close__ ".repeat(n));
+            let mut paint = vec![None; text.len()];
+            inline.scan(&text, 0, Options { emphasis: true, pipes: false }, &mut paint);
+            assert!(paint.contains(&Some(Class::Emphasis)));
+            assert!((n..=text.len()).contains(&inline.opener_visits), "{} opener visits", inline.opener_visits);
+        }
     }
 }

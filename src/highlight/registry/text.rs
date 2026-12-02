@@ -323,3 +323,22 @@ fn time_boundary(tail: &[u8]) -> bool {
         [] => true,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quote_search_visits_a_linear_number_of_bytes() {
+        for n in [8_192, 65_536] {
+            for body in [br#"\"  "#.repeat(n), br#""x" '\y' "#.repeat(n)] {
+                let mut line = b"\" ".to_vec();
+                line.extend(body);
+                tokens::QUOTE_BYTES.with(|n| n.set(0));
+                Text.line(&line, &mut Vec::new());
+                let bytes = tokens::QUOTE_BYTES.with(std::cell::Cell::get);
+                assert!(bytes >= n && bytes <= 2 * line.len(), "{bytes} quote bytes");
+            }
+        }
+    }
+}

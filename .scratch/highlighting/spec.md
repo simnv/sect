@@ -24,7 +24,8 @@ When the output goes to a terminal, `sect` colors the printed text by its syntax
 - Each line ends with a reset before its line ending (LF or CRLF), unless the line ends inside an input escape sequence. The next line opens its styles again outside the sequence.
 - Control characters in the content stay byte-exact (spec 9.1 of the product spec). A highlighter never reads an escape in the input as its own.
 - The renderer does not style an input escape sequence or C1 control. It ends the current style before ESC or C1. It can start a style again only after the CSI, OSC, DCS or other ESC sequence ends.
-- This rule also applies to hit styles, raw C1 bytes and UTF-8 C1 characters. A control string can continue on a later output line. The renderer does not change or remove these bytes.
+- This rule also applies to hit styles. Only the UTF-8 form (bytes `C2 80` through `C2 9F`) is a C1 control. A raw byte from `80` through `9F` is data.
+- A control string can continue on a later output line of the same input. The renderer resets its input escape state before each input. It does not change or remove input bytes.
 
 ## 4. Hits
 
@@ -154,9 +155,10 @@ Built-in themes only (no theme files in 0.2.0):
 ### 9.2 Color depth
 
 - Themes are 24-bit. The depth is 24 when `COLORTERM` is `truecolor` or `24bit` (or Windows Terminal, `WT_SESSION`), 256 when `TERM` contains `256color`, else 16.
-- At depth 256 or 16 each theme color maps to the nearest color of that palette.
+- At depth 256 most colors map to the nearest xterm color. Some roles use fixed colors to keep them distinct.
+- At depth 16 the renderer uses one fixed ANSI role map for dark themes and one for light themes.
 - `--color-depth 24|256|16` overrides the detection.
-- On a Windows console without virtual terminal support, `anstream` maps to 16 colors.
+- On a Windows console without virtual terminal support, the renderer uses depth 16 even if the flag requests a higher depth.
 
 ### 9.3 Light or dark
 

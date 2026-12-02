@@ -49,14 +49,9 @@ impl InputEscape {
                     *self = Self::Intermediate;
                 }
                 Self::ControlString { osc } => {
-                    if line[at..].starts_with(b"\x1b\\") {
+                    if matches!(line[at..], [0x1b, b'\\', ..] | [0xc2, 0x9c, ..]) {
                         *self = Self::Plain;
                         at += 2;
-                    } else if let Some((0x9c, width)) =
-                        (!ascii).then(|| control_at(line, at)).flatten()
-                    {
-                        *self = Self::Plain;
-                        at += width;
                     } else {
                         if matches!(b, 0x18 | 0x1a) || osc && b == 7 {
                             *self = Self::Plain;
@@ -111,18 +106,11 @@ impl InputEscape {
     }
 }
 
-/// Recognize a raw C1 byte or a UTF-8 C1 character. A continuation byte
-/// in a different UTF-8 character is not an input control.
+/// Recognize ESC and UTF-8 C1 characters. A raw C1 byte is data.
 fn control_at(line: &[u8], at: usize) -> Option<(u8, usize)> {
     match line[at] {
         0x1b => Some((0x1b, 1)),
         0xc2 if matches!(line.get(at + 1), Some(0x80..=0x9f)) => Some((line[at + 1], 2)),
-        b @ 0x80..=0x9f
-            if crate::color::split_scalar(line, at)
-                .is_none_or(|r| std::str::from_utf8(&line[r]).is_err()) =>
-        {
-            Some((b, 1))
-        }
         _ => None,
     }
 }

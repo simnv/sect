@@ -106,6 +106,7 @@ fn skip_does_not_change_plain_text_tokens() {
 }
 
 #[test]
+#[ignore = "manual timing check; CI counts quote search work"]
 fn long_hostile_lines_scale_linearly() {
     fn measure(scanner: &mut dyn Highlighter, line: &[u8]) -> f64 {
         let mut spans = Vec::new();

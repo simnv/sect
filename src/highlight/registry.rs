@@ -172,7 +172,7 @@ pub fn list_syntaxes(out: &mut impl Write) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn by_extension(path: &Path) -> Option<Syntax> {
+fn by_extension(path: &Path) -> Option<Syntax> {
     let ext = path.extension()?.to_str()?;
     (ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
         .then_some(Syntax::MARKDOWN)
@@ -181,12 +181,25 @@ pub(super) fn by_extension(path: &Path) -> Option<Syntax> {
 /// Choose a syntax from the path and the bytes that the caller has read.
 /// The caller handles an explicit syntax or a structured format first.
 pub fn detect(path: Option<&Path>, bytes: &[u8]) -> Syntax {
-    path.and_then(by_extension).unwrap_or_else(|| score(bytes))
+    select(None, None, path, Some(bytes)).expect("the sample gives at least plain text")
+}
+
+/// Choose a syntax in priority order. Without a sample, None means to wait.
+pub(super) fn select(
+    explicit: Option<Syntax>,
+    structured: Option<Syntax>,
+    path: Option<&Path>,
+    sample: Option<&[u8]>,
+) -> Option<Syntax> {
+    explicit
+        .or(structured)
+        .or_else(|| path.and_then(by_extension))
+        .or_else(|| sample.map(score))
 }
 
 /// Require at least two non-blank lines and four points.
 /// A tie between families gives plain text.
-pub(super) fn score(bytes: &[u8]) -> Syntax {
+fn score(bytes: &[u8]) -> Syntax {
     let truncated = bytes.len() >= SAMPLE_LEN;
     let bytes = &bytes[..bytes.len().min(SAMPLE_LEN)];
     let lines = || {

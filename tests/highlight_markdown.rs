@@ -261,6 +261,7 @@ fn time(input: &[u8]) -> f64 {
 /// the time at two input sizes, 4 times apart. Linear work gives a ratio
 /// near 4, quadratic work near 16.
 #[test]
+#[ignore = "manual timing check; CI counts delimiter search work"]
 fn hostile_input_is_linear() {
     type Make = fn(usize) -> Vec<u8>;
     let cases: &[(&str, Make)] = &[

@@ -69,6 +69,7 @@ pub(crate) fn named(option: &str, name: &str) -> Result<&'static Encoding, Strin
         } else {
             ""
         };
+        let name = crate::escape_diagnostic_value(name);
         format!(
             "{option}: unknown encoding '{name}'\nSupported encodings:\n{}{same}",
             NAMES.trim_end()
