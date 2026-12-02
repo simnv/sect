@@ -61,14 +61,17 @@ Do the steps in this order. Steps 3 and 6 need tokens: create them yourself and 
    gh repo create simnv/scoop-bucket --public --template ScoopInstaller/BucketTemplate --clone
    ```
 
-   - In `bin/auto-pr.ps1`, set the upstream to `simnv/scoop-bucket:main`.
+   - In `bin/auto-pr.ps1`, set the upstream to `simnv/scoop-bucket:master` (the template branch is `master`).
    - Write the first manifest and commit it as `bucket/sect.json`:
 
      ```sh
      gh release download v0.1.0 --repo simnv/sect --pattern '*windows-msvc.zip.sha256' --dir /tmp/sect-rel
      python3 packaging/make-manifests.py 0.1.0 "$(cut -d ' ' -f 1 /tmp/sect-rel/*.sha256)" YYYY-MM-DD /tmp/sect-manifests
+     mkdir -p scoop-bucket/bucket
      cp /tmp/sect-manifests/scoop/sect.json scoop-bucket/bucket/sect.json
      ```
+
+   - GitHub registers a workflow that has no push trigger only after a commit changes its file. Change `.github/workflows/excavator.yml` one time (for example, add a comment), then start it: `gh workflow run excavator.yml --repo simnv/scoop-bucket`.
 
 7. Send the first winget version. Create a classic personal access token with the scope `public_repo` (Komac needs a classic token). Give it to the release job and to the local Komac (both read the value without showing it):
 
