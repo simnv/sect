@@ -380,18 +380,22 @@ fn hierarchy_leaf(line: &[u8]) -> bool {
 }
 
 fn edit_command(line: &[u8]) -> bool {
-    let command = statement_head(line);
+    let (command, rest) = statement(line);
     matches!(command, b"set" | b"delete" | b"deactivate")
-        && root(statement_head(line[command.len()..].trim_ascii_start()))
+        && root(statement_head(rest.trim_ascii_start()))
 }
 
-fn statement_head(mut line: &[u8]) -> &[u8] {
+fn statement_head(line: &[u8]) -> &[u8] {
+    statement(line).0
+}
+
+fn statement(mut line: &[u8]) -> (&[u8], &[u8]) {
     let mut word = &line[..word_end(line)];
     while prefix_class(word).is_some() {
         line = line[word.len()..].trim_ascii_start();
         word = &line[..word_end(line)];
     }
-    word
+    (word, &line[word.len()..])
 }
 
 // Use only common Junos paths as evidence for automatic detection.
@@ -419,6 +423,13 @@ fn root(word: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefixed_edit_commands_count_for_detection() {
+        assert!(edit_command(b"inactive: set system host-name Router"));
+        assert!(edit_command(b"delete: inactive: delete interfaces ge-0/0/1"));
+        assert!(!edit_command(b"inactive: set unknown sample"));
+    }
 
     #[test]
     fn other_families_do_not_add_junos_points() {

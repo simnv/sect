@@ -449,7 +449,10 @@ impl Vrp {
     fn tokens(&self, line: &[u8], start: usize, end: usize, spans: &mut Vec<Span>) -> usize {
         if line.get(end) == Some(&b' ') && self.interface_type(&line[start..end]) {
             let (number, number_end) = word(line, end + 1);
-            if number_end == end + 1 + number.len() && interface_number(number) == number.len() {
+            if !number.is_empty()
+                && number_end == end + 1 + number.len()
+                && interface_number(number) == number.len()
+            {
                 spans.push(Span::new(start, number_end, Class::Interface));
                 return number_end;
             }
@@ -666,6 +669,21 @@ fn eq(word: &[u8], name: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Class, FAMILY, Syntax, WORD_VISITS};
+
+    #[test]
+    fn interface_type_does_not_include_a_trailing_space() {
+        let line = b"foo GigabitEthernet 1/0/1 ";
+        let mut scanner = Syntax::parse("vrp").unwrap().highlighter();
+        let mut spans = Vec::new();
+        scanner.line(line, &mut spans);
+        assert!(spans.iter().any(|span| span.class == Class::Interface
+            && &line[span.range.clone()] == b"GigabitEthernet 1/0/1"));
+
+        let line = b"foo GigabitEthernet ";
+        spans.clear();
+        scanner.line(line, &mut spans);
+        assert!(spans.iter().all(|span| span.range.end < line.len()), "{spans:?}");
+    }
 
     #[test]
     fn adjacent_quotes_have_linear_word_visits() {
