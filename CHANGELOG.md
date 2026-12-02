@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-02)
 
 Syntax highlighting. Output to a terminal shows the syntax of the printed text in color. The printed bytes do not change.
 
