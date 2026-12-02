@@ -53,6 +53,9 @@
 //!   error offset, and set `error`. Never panic on any input, and never
 //!   overflow the stack on deep nesting (10 000 levels must work or give a
 //!   clean error).
+//! - **Time.** Time is linear in the input size, for every input. The match
+//!   test is called one time at most for each key or scalar token of a valid
+//!   input, in source order.
 //! - **No DOM.** Do not build a tree of the document. Memory in addition to
 //!   the input is proportional to the nesting depth and to the result.
 //!
