@@ -157,10 +157,10 @@ fn tokens_and_variant_keywords() {
          [number]24[/]\n"
     );
     assert_eq!(tags(vrp, b"[not a prompt]\n<>\n"), "[not a prompt]\n<>\n");
-    // Control bytes stay as they are and do not start a token.
+    // The string style starts again after the input CSI.
     assert_eq!(
         tags(vrp, b" description \x1b[31m\x00red\n"),
-        " [keyword]description[/] [string]\x1b[31m\x00red[/]\n"
+        " [keyword]description[/] \x1b[31m[string]\x00red[/]\n"
     );
 }
 
