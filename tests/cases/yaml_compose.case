@@ -1,0 +1,253 @@
+docker-compose files in YAML mode (spec 7, YAML rules), with -f yaml.
+=== -p on an image selects the service
+--- args
+-f
+yaml
+-p
+postgres
+--- input
+services:
+  web:
+    image: nginx:1.25
+    ports:
+      - "8080:80"
+    depends_on:
+      - db
+    environment:
+      - TZ=Europe/Moscow
+  db:
+    image: postgres:16
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready"]
+      interval: 10s
+
+volumes:
+  db-data: {}
+--- expected
+  db:
+    image: postgres:16
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready"]
+      interval: 10s
+=== a quoted item of a block sequence
+--- args
+-f
+yaml
+8080
+--- input
+services:
+  web:
+    image: nginx:1.25
+    ports:
+      - "8080:80"
+    depends_on:
+      - db
+    environment:
+      - TZ=Europe/Moscow
+  db:
+    image: postgres:16
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready"]
+      interval: 10s
+
+volumes:
+  db-data: {}
+--- expected
+      - "8080:80"
+=== an item of a flow sequence inside a block
+--- args
+-f
+yaml
+pg_isready
+--- input
+services:
+  web:
+    image: nginx:1.25
+    ports:
+      - "8080:80"
+    depends_on:
+      - db
+    environment:
+      - TZ=Europe/Moscow
+  db:
+    image: postgres:16
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready"]
+      interval: 10s
+
+volumes:
+  db-data: {}
+--- expected
+"pg_isready"
+=== -p on a flow item selects its member
+--- args
+-f
+yaml
+-p
+pg_isready
+--- input
+services:
+  web:
+    image: nginx:1.25
+    ports:
+      - "8080:80"
+    depends_on:
+      - db
+    environment:
+      - TZ=Europe/Moscow
+  db:
+    image: postgres:16
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready"]
+      interval: 10s
+
+volumes:
+  db-data: {}
+--- expected
+      test: ["CMD", "pg_isready"]
+=== an empty flow mapping
+--- args
+-f
+yaml
+-k
+^db-data$
+--- input
+services:
+  web:
+    image: nginx:1.25
+    ports:
+      - "8080:80"
+    depends_on:
+      - db
+    environment:
+      - TZ=Europe/Moscow
+  db:
+    image: postgres:16
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready"]
+      interval: 10s
+
+volumes:
+  db-data: {}
+--- expected
+  db-data: {}
+=== -v of a flow item removes its separator
+--- args
+-f
+yaml
+-v
+^CMD$
+--- input
+services:
+  web:
+    image: nginx:1.25
+    ports:
+      - "8080:80"
+    depends_on:
+      - db
+    environment:
+      - TZ=Europe/Moscow
+  db:
+    image: postgres:16
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready"]
+      interval: 10s
+
+volumes:
+  db-data: {}
+--- expected
+services:
+  web:
+    image: nginx:1.25
+    ports:
+      - "8080:80"
+    depends_on:
+      - db
+    environment:
+      - TZ=Europe/Moscow
+  db:
+    image: postgres:16
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["pg_isready"]
+      interval: 10s
+
+volumes:
+  db-data: {}
+=== -o toml
+--- args
+-f
+yaml
+-o
+toml
+-p
+^nginx
+--- input
+services:
+  web:
+    image: nginx:1.25
+    ports:
+      - "8080:80"
+    depends_on:
+      - db
+    environment:
+      - TZ=Europe/Moscow
+  db:
+    image: postgres:16
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready"]
+      interval: 10s
+
+volumes:
+  db-data: {}
+--- expected
+services = { web = { image = "nginx:1.25", ports = ["8080:80"], depends_on = ["db"], environment = ["TZ=Europe/Moscow"] } }
+=== --include filters the selected lines
+--- args
+-f
+yaml
+-t
+--include
+image
+-e
+services
+--- input
+services:
+  web:
+    image: nginx:1.25
+    ports:
+      - "8080:80"
+    depends_on:
+      - db
+    environment:
+      - TZ=Europe/Moscow
+  db:
+    image: postgres:16
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready"]
+      interval: 10s
+
+volumes:
+  db-data: {}
+--- expected
+    image: nginx:1.25
+    image: postgres:16

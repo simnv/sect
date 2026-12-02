@@ -1,0 +1,825 @@
+Kubernetes manifests in YAML mode (spec 7, YAML rules). Multi-document streams, -f yaml.
+=== a key in a list item prints with its line
+--- args
+-f
+yaml
+^image$
+--- input
+# Source: web/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  labels:
+    app: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: nginx
+          image: "nginx:1.25"
+          ports:
+            - containerPort: 80
+          env:
+            # The log level.
+            - name: LOG_LEVEL
+              value: debug
+          resources:
+            limits: {cpu: 500m, memory: 128Mi}
+        - name: exporter
+          image: nginx/nginx-prometheus-exporter:1.1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  type: ClusterIP
+  ports:
+    - port: 80
+      targetPort: 80
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-config
+data:
+  nginx.conf: |
+    server {
+      listen 80;
+    }
+--- expected
+          image: "nginx:1.25"
+          image: nginx/nginx-prometheus-exporter:1.1
+=== -p on a value selects the list item with its dash
+--- args
+-f
+yaml
+-p
+^exporter$
+--- input
+# Source: web/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  labels:
+    app: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: nginx
+          image: "nginx:1.25"
+          ports:
+            - containerPort: 80
+          env:
+            # The log level.
+            - name: LOG_LEVEL
+              value: debug
+          resources:
+            limits: {cpu: 500m, memory: 128Mi}
+        - name: exporter
+          image: nginx/nginx-prometheus-exporter:1.1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  type: ClusterIP
+  ports:
+    - port: 80
+      targetPort: 80
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-config
+data:
+  nginx.conf: |
+    server {
+      listen 80;
+    }
+--- expected
+        - name: exporter
+          image: nginx/nginx-prometheus-exporter:1.1
+=== the comment above an item belongs to it
+--- args
+-f
+yaml
+-p
+LOG_LEVEL
+--- input
+# Source: web/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  labels:
+    app: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: nginx
+          image: "nginx:1.25"
+          ports:
+            - containerPort: 80
+          env:
+            # The log level.
+            - name: LOG_LEVEL
+              value: debug
+          resources:
+            limits: {cpu: 500m, memory: 128Mi}
+        - name: exporter
+          image: nginx/nginx-prometheus-exporter:1.1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  type: ClusterIP
+  ports:
+    - port: 80
+      targetPort: 80
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-config
+data:
+  nginx.conf: |
+    server {
+      listen 80;
+    }
+--- expected
+            # The log level.
+            - name: LOG_LEVEL
+              value: debug
+=== -t selects the top-level member in each document
+--- args
+-f
+yaml
+-t
+^80$
+--- input
+# Source: web/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  labels:
+    app: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: nginx
+          image: "nginx:1.25"
+          ports:
+            - containerPort: 80
+          env:
+            # The log level.
+            - name: LOG_LEVEL
+              value: debug
+          resources:
+            limits: {cpu: 500m, memory: 128Mi}
+        - name: exporter
+          image: nginx/nginx-prometheus-exporter:1.1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  type: ClusterIP
+  ports:
+    - port: 80
+      targetPort: 80
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-config
+data:
+  nginx.conf: |
+    server {
+      listen 80;
+    }
+--- expected
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: nginx
+          image: "nginx:1.25"
+          ports:
+            - containerPort: 80
+          env:
+            # The log level.
+            - name: LOG_LEVEL
+              value: debug
+          resources:
+            limits: {cpu: 500m, memory: 128Mi}
+        - name: exporter
+          image: nginx/nginx-prometheus-exporter:1.1
+spec:
+  type: ClusterIP
+  ports:
+    - port: 80
+      targetPort: 80
+=== -c counts the selections of all documents
+--- args
+-f
+yaml
+-c
+-k
+^name$
+--- input
+# Source: web/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  labels:
+    app: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: nginx
+          image: "nginx:1.25"
+          ports:
+            - containerPort: 80
+          env:
+            # The log level.
+            - name: LOG_LEVEL
+              value: debug
+          resources:
+            limits: {cpu: 500m, memory: 128Mi}
+        - name: exporter
+          image: nginx/nginx-prometheus-exporter:1.1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  type: ClusterIP
+  ports:
+    - port: 80
+      targetPort: 80
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-config
+data:
+  nginx.conf: |
+    server {
+      listen 80;
+    }
+--- expected
+6
+=== -V tests values only
+--- args
+-f
+yaml
+-V
+^web$
+--- input
+# Source: web/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  labels:
+    app: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: nginx
+          image: "nginx:1.25"
+          ports:
+            - containerPort: 80
+          env:
+            # The log level.
+            - name: LOG_LEVEL
+              value: debug
+          resources:
+            limits: {cpu: 500m, memory: 128Mi}
+        - name: exporter
+          image: nginx/nginx-prometheus-exporter:1.1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  type: ClusterIP
+  ports:
+    - port: 80
+      targetPort: 80
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-config
+data:
+  nginx.conf: |
+    server {
+      listen 80;
+    }
+--- expected
+  name: web
+    app: web
+      app: web
+        app: web
+  name: web
+=== a flow mapping member prints as its bytes
+--- args
+-f
+yaml
+^cpu$
+--- input
+# Source: web/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  labels:
+    app: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: nginx
+          image: "nginx:1.25"
+          ports:
+            - containerPort: 80
+          env:
+            # The log level.
+            - name: LOG_LEVEL
+              value: debug
+          resources:
+            limits: {cpu: 500m, memory: 128Mi}
+        - name: exporter
+          image: nginx/nginx-prometheus-exporter:1.1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  type: ClusterIP
+  ports:
+    - port: 80
+      targetPort: 80
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-config
+data:
+  nginx.conf: |
+    server {
+      listen 80;
+    }
+--- expected
+cpu: 500m
+=== a block scalar prints to its last content line
+--- args
+-f
+yaml
+-k
+nginx.conf
+--- input
+# Source: web/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  labels:
+    app: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: nginx
+          image: "nginx:1.25"
+          ports:
+            - containerPort: 80
+          env:
+            # The log level.
+            - name: LOG_LEVEL
+              value: debug
+          resources:
+            limits: {cpu: 500m, memory: 128Mi}
+        - name: exporter
+          image: nginx/nginx-prometheus-exporter:1.1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  type: ClusterIP
+  ports:
+    - port: 80
+      targetPort: 80
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-config
+data:
+  nginx.conf: |
+    server {
+      listen 80;
+    }
+--- expected
+  nginx.conf: |
+    server {
+      listen 80;
+    }
+=== a match inside a block scalar selects its member
+--- args
+-f
+yaml
+listen
+--- input
+# Source: web/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  labels:
+    app: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: nginx
+          image: "nginx:1.25"
+          ports:
+            - containerPort: 80
+          env:
+            # The log level.
+            - name: LOG_LEVEL
+              value: debug
+          resources:
+            limits: {cpu: 500m, memory: 128Mi}
+        - name: exporter
+          image: nginx/nginx-prometheus-exporter:1.1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  type: ClusterIP
+  ports:
+    - port: 80
+      targetPort: 80
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-config
+data:
+  nginx.conf: |
+    server {
+      listen 80;
+    }
+--- expected
+  nginx.conf: |
+    server {
+      listen 80;
+    }
+=== -n numbers the lines of the stream
+--- args
+-f
+yaml
+-n
+ClusterIP
+--- input
+# Source: web/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  labels:
+    app: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: nginx
+          image: "nginx:1.25"
+          ports:
+            - containerPort: 80
+          env:
+            # The log level.
+            - name: LOG_LEVEL
+              value: debug
+          resources:
+            limits: {cpu: 500m, memory: 128Mi}
+        - name: exporter
+          image: nginx/nginx-prometheus-exporter:1.1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  type: ClusterIP
+  ports:
+    - port: 80
+      targetPort: 80
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-config
+data:
+  nginx.conf: |
+    server {
+      listen 80;
+    }
+--- expected
+37:  type: ClusterIP
+=== -v removes the members and keeps the document marks
+--- args
+-f
+yaml
+-v
+-t
+^(spec|data)$
+--- input
+# Source: web/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  labels:
+    app: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: nginx
+          image: "nginx:1.25"
+          ports:
+            - containerPort: 80
+          env:
+            # The log level.
+            - name: LOG_LEVEL
+              value: debug
+          resources:
+            limits: {cpu: 500m, memory: 128Mi}
+        - name: exporter
+          image: nginx/nginx-prometheus-exporter:1.1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  type: ClusterIP
+  ports:
+    - port: 80
+      targetPort: 80
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-config
+data:
+  nginx.conf: |
+    server {
+      listen 80;
+    }
+--- expected
+# Source: web/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  labels:
+    app: web
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-config
+=== a document mark and a mapping line are found by the sniff
+--- args
+-t
+^Service$
+--- input
+---
+# Source: web/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  labels:
+    app: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: nginx
+          image: "nginx:1.25"
+          ports:
+            - containerPort: 80
+          env:
+            # The log level.
+            - name: LOG_LEVEL
+              value: debug
+          resources:
+            limits: {cpu: 500m, memory: 128Mi}
+        - name: exporter
+          image: nginx/nginx-prometheus-exporter:1.1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  type: ClusterIP
+  ports:
+    - port: 80
+      targetPort: 80
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-config
+data:
+  nginx.conf: |
+    server {
+      listen 80;
+    }
+--- expected
+kind: Service
+=== -o json converts each document with a selection
+--- args
+-f
+yaml
+-o
+json
+-p
+^exporter$
+--- input
+# Source: web/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  labels:
+    app: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: nginx
+          image: "nginx:1.25"
+          ports:
+            - containerPort: 80
+          env:
+            # The log level.
+            - name: LOG_LEVEL
+              value: debug
+          resources:
+            limits: {cpu: 500m, memory: 128Mi}
+        - name: exporter
+          image: nginx/nginx-prometheus-exporter:1.1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  type: ClusterIP
+  ports:
+    - port: 80
+      targetPort: 80
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-config
+data:
+  nginx.conf: |
+    server {
+      listen 80;
+    }
+--- expected
+{"spec":{"template":{"spec":{"containers":[{"name":"exporter","image":"nginx/nginx-prometheus-exporter:1.1"}]}}}}

@@ -6,7 +6,8 @@
 //! caller with the sniffed bytes in front of the rest, so nothing is lost
 //! (stdin included). A structured input is read here:
 //!
-//! - JSON, TOML, XML: the whole document is read (a plain read to the end),
+//! - JSON, YAML, TOML, XML: the whole document (for YAML the whole stream
+//!   of documents) is read (a plain read to the end),
 //!   converted to UTF-8 if its byte-order mark, `--encoding` or (XML) the
 //!   `encoding` of its declaration names another encoding, given to the
 //!   engine, and the [`Emitter`] writes the members through the sink.
@@ -125,6 +126,7 @@ impl<'c> Structured<'c> {
             Format::Text | Format::Auto => None,
             Format::Json => Some(Kind::Json),
             Format::Jsonl => Some(Kind::Jsonl),
+            Format::Yaml => Some(Kind::Yaml),
             Format::Toml => Some(Kind::Toml),
             Format::Xml => Some(Kind::Xml),
         };
@@ -177,7 +179,6 @@ impl<'c> Structured<'c> {
             Mode::Text => (None, Origin::Option),
             Mode::Fixed(kind) => (Some(kind), Origin::Option),
             Mode::Auto => match path.and_then(detect::by_extension) {
-                Some(Kind::Yaml) => (None, Origin::Extension),
                 Some(kind) => (Some(kind), Origin::Extension),
                 None => match self.sniff(&mut source, prefix) {
                     Ok(kind) => (kind, Origin::Sniff),
@@ -257,7 +258,6 @@ impl<'c> Structured<'c> {
                             None
                         });
                     }
-                    Sniff::Format(Kind::Yaml) => return Ok(None),
                     Sniff::Format(kind) => return Ok(Some(kind)),
                     Sniff::More if source.eof || full => return Ok(None),
                     Sniff::More => {}
@@ -352,10 +352,19 @@ impl<'c> Structured<'c> {
         }
         let converting = self.converting();
         let strict = self.cfg.strict || converting;
-        let selection = self.select(kind, text, strict);
+        let mut selection = self.select(kind, text, strict);
         let result = if origin == Origin::Sniff && selection.error.is_some() && !converting {
             None
         } else {
+            // -l stops at the first selection: without --strict, an error
+            // after it is not reported (the members end before the error).
+            if self.cfg.files_with_matches
+                && !self.cfg.strict
+                && !self.cfg.invert
+                && !selection.members.is_empty()
+            {
+                selection.error = None;
+            }
             select_output(sink.writer_mut(), info);
             if converting {
                 self.select_conversion_encoding(info);
@@ -439,7 +448,7 @@ impl<'c> Structured<'c> {
             Kind::Json | Kind::Jsonl => crate::json::select(doc, &query),
             Kind::Toml => crate::toml::select(doc, &query),
             Kind::Xml => crate::xml::select(doc, &query),
-            Kind::Yaml => unreachable!("YAML has no engine yet"),
+            Kind::Yaml => crate::yaml::select(doc, &query),
         }
     }
 
@@ -496,72 +505,96 @@ impl<'c> Structured<'c> {
         sink: &mut Sink<W>,
     ) -> io::Result<()> {
         let format = self.cfg.output.expect("conversion was requested");
-        let pretty = self.cfg.pretty.unwrap_or_else(|| sink.interactive());
-        let document = crate::convert::document(kind, doc, selection, self.cfg.invert, format)
-            .and_then(|document| {
-                let Some(document) = document else {
-                    return Ok(None);
-                };
-                if format == OutputFormat::Toml && self.converted_any {
-                    return Err(crate::convert::Error::Message(
-                        "TOML output accepts only one document (use -o json or -o yaml)".into(),
-                    ));
-                }
-                document.validate(format)?;
-                Ok(Some(document))
-            });
-        match document {
-            Ok(Some(document)) => {
-                if format == OutputFormat::Yaml && sink.converted_header() {
-                    let name = String::from_utf8_lossy(label).replace(
-                        |ch: char| {
-                            ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}' | '\u{feff}')
-                        },
-                        " ",
-                    );
-                    writeln!(sink.writer_mut(), "# ==> {name} <==")?;
-                    if self.cfg.line_buffered {
+        let mut doc = doc;
+        let mut first_line = first_line;
+        let mut selection = std::borrow::Cow::Borrowed(selection);
+        let mut restarted = false;
+        loop {
+            let restart = if kind == Kind::Yaml {
+                selection
+                    .error
+                    .as_ref()
+                    .and_then(|error| crate::convert::yaml_restart(doc, error.offset))
+            } else {
+                None
+            };
+            let (one, many, multiple) = if kind == Kind::Yaml {
+                let stream = crate::convert::yaml_documents(doc, &selection, self.cfg.invert);
+                let multiple = stream.multiple;
+                (None, Some(stream), multiple)
+            } else {
+                let one = crate::convert::document(kind, doc, &selection, self.cfg.invert, format);
+                (one.transpose(), None, kind == Kind::Jsonl)
+            };
+            let options = crate::convert::Output {
+                format,
+                stream: multiple
+                    || restarted
+                    || restart.is_some()
+                    || self.cfg.files.len() > 1
+                    || self.cfg.recursive,
+                pretty: self.cfg.pretty.unwrap_or_else(|| sink.interactive()),
+                encoding: self.conversion_encoding,
+                line_buffered: self.cfg.line_buffered,
+            };
+            for document in one.into_iter().chain(many.into_iter().flatten()) {
+                let document = document.and_then(|document| {
+                    if format == OutputFormat::Toml && self.converted_any {
+                        return Err(crate::convert::Error::Message(
+                            "TOML output accepts only one document (use -o json or -o yaml)".into(),
+                        ));
+                    }
+                    document.validate(format)?;
+                    Ok(document)
+                });
+                match document {
+                    Ok(document) => {
+                        if format == OutputFormat::Yaml && sink.converted_header() {
+                            let name = String::from_utf8_lossy(label).replace(
+                                |ch: char| {
+                                    ch.is_control()
+                                        || matches!(ch, '\u{2028}' | '\u{2029}' | '\u{feff}')
+                                },
+                                " ",
+                            );
+                            writeln!(sink.writer_mut(), "# ==> {name} <==")?;
+                            if self.cfg.line_buffered {
+                                sink.flush()?;
+                            }
+                        }
+                        document.write(sink.writer_mut(), options)?;
+                        sink.converted_document();
+                        self.converted_any = true;
+                    }
+                    Err(error) => {
                         sink.flush()?;
+                        match error {
+                            crate::convert::Error::Message(msg) => {
+                                crate::report(&[label, b": ", msg.as_bytes()])
+                            }
+                            crate::convert::Error::Located { offset, message } => {
+                                let before = &doc[..offset];
+                                let start = memrchr(b'\n', before).map_or(0, |i| i + 1);
+                                let line = first_line + crate::emit::count_lf(before);
+                                let column = 1 + before[start..]
+                                    .iter()
+                                    .filter(|&&b| !(0x80..0xc0).contains(&b))
+                                    .count();
+                                let msg = format!(":{line}:{column}: {message}");
+                                crate::report(&[label, msg.as_bytes()]);
+                            }
+                        }
+                        self.failed = true;
                     }
                 }
-                document.write(
-                    sink.writer_mut(),
-                    crate::convert::Output {
-                        format,
-                        stream: kind == Kind::Jsonl
-                            || self.cfg.files.len() > 1
-                            || self.cfg.recursive,
-                        pretty,
-                        encoding: self.conversion_encoding,
-                        line_buffered: self.cfg.line_buffered,
-                    },
-                )?;
-                sink.converted_document();
-                self.converted_any = true;
             }
-            Ok(None) => {}
-            Err(error) => {
-                sink.flush()?;
-                match error {
-                    crate::convert::Error::Message(msg) => {
-                        crate::report(&[label, b": ", msg.as_bytes()])
-                    }
-                    crate::convert::Error::Located { offset, message } => {
-                        let before = &doc[..offset];
-                        let start = memrchr(b'\n', before).map_or(0, |i| i + 1);
-                        let line = first_line + crate::emit::count_lf(before);
-                        let column = 1 + before[start..]
-                            .iter()
-                            .filter(|&&b| !(0x80..0xc0).contains(&b))
-                            .count();
-                        let msg = format!(":{line}:{column}: {message}");
-                        crate::report(&[label, msg.as_bytes()]);
-                    }
-                }
-                self.failed = true;
-            }
+            self.report_parse_error(kind, doc, selection.error.as_ref(), label, first_line, sink)?;
+            let Some(next) = restart else { return Ok(()) };
+            first_line += crate::emit::count_lf(&doc[..next]);
+            doc = &doc[next..];
+            selection = std::borrow::Cow::Owned(self.select(kind, doc, true));
+            restarted = true;
         }
-        self.report_parse_error(kind, doc, selection.error.as_ref(), label, first_line, sink)
     }
 
     fn report_parse_error<W: Write>(

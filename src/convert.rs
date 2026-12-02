@@ -6,6 +6,7 @@ mod output;
 mod serialize;
 mod toml;
 mod xml;
+mod yaml;
 
 use std::borrow::Cow;
 use std::io::{self, Write};
@@ -36,6 +37,8 @@ enum Value<'a> {
 
 enum Number<'a> {
     Json(&'a str),
+    /// A YAML integer or float, as JSON number text.
+    Yaml(Cow<'a, str>),
     TomlFloat(&'a str),
     TomlInt(&'a str, toml_parser::decoder::IntegerRadix),
 }
@@ -70,6 +73,7 @@ enum Body<'a> {
     CompleteJson(&'a [u8]),
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Output {
     pub(crate) format: OutputFormat,
     pub(crate) stream: bool,
@@ -137,9 +141,50 @@ pub(crate) fn document<'a>(
             message: error.message,
         })?,
         Kind::Xml => xml::prune(doc, keep).map_err(Error::Message)?,
-        Kind::Yaml => return Err(Error::Message("YAML input is not supported yet".into())),
+        Kind::Yaml => unreachable!("YAML uses the document stream route"),
     };
     Ok(value.map(|value| Document(Body::Tree(value))))
+}
+
+pub(crate) struct YamlDocuments<'a, 's> {
+    stream: yaml::Stream<'a, 's>,
+    pub(crate) multiple: bool,
+}
+
+impl<'a> Iterator for YamlDocuments<'a, '_> {
+    type Item = std::result::Result<Document<'a>, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.stream.next().map(|value| {
+            value
+                .map(|value| Document(Body::Tree(value)))
+                .map_err(Error::Message)
+        })
+    }
+}
+
+pub(crate) fn yaml_documents<'a, 's>(
+    doc: &'a [u8],
+    selection: &'s Selection,
+    invert: bool,
+) -> YamlDocuments<'a, 's> {
+    let keep = Keep {
+        members: &selection.members,
+        invert,
+    };
+    let end = selection
+        .error
+        .as_ref()
+        .map_or(doc.len(), |error| error.offset);
+    let stream = yaml::prune(&doc[..end], keep, selection.error.is_some());
+    YamlDocuments {
+        multiple: stream.multiple,
+        stream,
+    }
+}
+
+pub(crate) fn yaml_restart(doc: &[u8], error: usize) -> Option<usize> {
+    yaml::restart(doc, error)
 }
 
 /// The ordinary sniff can fall back to text from a malformed candidate.

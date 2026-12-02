@@ -5,7 +5,9 @@ Usage: python3 scripts/make-structured-inputs.py DIR [--mb N]
 Files (about N MB each, default 250): records.jsonl (one record on each
 line), records.json (the same records as one pretty-printed array),
 records.toml (one [[record]] table for each record), records.xml (one
-<record> element for each record). One record in 10 000 holds the word
+<record> element for each record), records.yaml (one block sequence item
+for each record; no escapes, because one backslash makes the prefilter run
+the engine on the whole stream). One record in 10 000 holds the word
 "needle" in its "note" value; the others never hold it, not even as an
 escape. One record in 20 has a non-ASCII character; in one record in 40 it is a
 \\u escape (JSON) or a character reference (XML).
@@ -19,6 +21,7 @@ import random
 ap = argparse.ArgumentParser()
 ap.add_argument("dir")
 ap.add_argument("--mb", type=int, default=250)
+ap.add_argument("--only", default="", help="write only the files whose name holds this text")
 args = ap.parse_args()
 os.makedirs(args.dir, exist_ok=True)
 rng = random.Random(7)
@@ -44,6 +47,8 @@ def record(i):
 
 
 def write(name, head, body, tail):
+    if args.only not in name:
+        return
     path = os.path.join(args.dir, name)
     rng.seed(7)
     size = 0
@@ -93,3 +98,15 @@ def xml_record(r, i):
 
 
 write("records.xml", '<?xml version="1.0" encoding="UTF-8"?>\n<records>\n', xml_record, "</records>\n")
+
+
+def yaml_record(r, i):
+    tags = ", ".join(r["tags"])
+    return (
+        f"- id: {r['id']}\n  name: {r['name']}\n  active: {str(r['active']).lower()}\n"
+        f"  score: {r['score']}\n  tags: [{tags}]\n  address:\n    city: {r['address']['city']}\n"
+        f"    zip: \"{r['address']['zip']}\"\n  # The note.\n  note: {r['note']}\n"
+    )
+
+
+write("records.yaml", "", yaml_record, "")
