@@ -35,6 +35,18 @@ Type "clear"
 Enter
 Sleep 300ms
 Show
+Type "# Every container with a :latest image, in a whole directory:"
+Enter
+Sleep 300ms
+Type "sect -r -p -V ':latest$' manifests"
+Sleep 400ms
+Enter
+Sleep 4s
+Hide
+Type "clear"
+Enter
+Sleep 300ms
+Show
 Type "# Which interfaces are shut down?"
 Enter
 Sleep 300ms

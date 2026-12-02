@@ -8,7 +8,7 @@
 
 The demo shows, in this order:
 
-1. A Kubernetes manifest: the container that runs nginx, then only the replicas and images as JSON, with their paths.
+1. Kubernetes manifests: the container that runs nginx, only the replicas and images as JSON with their paths, then with `-r` each container with a `:latest` image in a directory.
 2. A Cisco configuration: the interfaces that are shut down, and the complete BGP block of one neighbor.
 3. JSON and JSON Lines: each stopped server as it is in the file and as YAML, then the complete log records with level `error`.
 4. Speed: a 944 MB configuration against `rg`, and a 238 MB JSON file against `jq`. The `jq` command selects the same records.

@@ -1,0 +1,15 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shop
+spec:
+  template:
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.27
+        - name: api
+          image: ghcr.io/acme/shop-api:latest
+          env:
+            - name: DB_HOST
+              value: postgres
