@@ -21,6 +21,7 @@
 //! matches nothing, which gives the same result as a run without prefilter.
 
 use std::io::{self, Read, Write};
+use std::ops::Range;
 use std::path::Path;
 
 use encoding_rs::{Decoder, Encoding, UTF_8};
@@ -256,6 +257,15 @@ impl<'c> Structured<'c> {
                     }
                 };
                 match detect::sniff(window, source.eof, full) {
+                    // -w: one JSON value on one line is a JSON Lines stream
+                    // of one record, and an empty input is a stream of no
+                    // record (spec section 7).
+                    Sniff::Format(Kind::Json) if self.cfg.whole_records && one_line(window) => {
+                        return Ok(Some(Kind::Jsonl));
+                    }
+                    Sniff::Text if self.cfg.whole_records && source.eof && blank(window) => {
+                        return Ok(Some(Kind::Jsonl));
+                    }
                     Sniff::Text => {
                         return Ok(if self.converting() {
                             crate::convert::malformed_candidate(window)
@@ -776,10 +786,7 @@ impl<'c> Structured<'c> {
                 // (the lines before it are kept). A record with a syntax
                 // error is never printed whole.
                 if invert {
-                    if kept < start {
-                        let number = lines.line_at(chunk, kept);
-                        sink.lines(&chunk[kept..start], number, mark)?;
-                    }
+                    self.pass_lines(chunk, kept..start, &mut lines, mark, sink)?;
                     kept = end;
                 }
                 let number = lines.line_at(chunk, start);
@@ -802,10 +809,7 @@ impl<'c> Structured<'c> {
                 continue;
             }
             if invert {
-                if kept < start {
-                    let number = lines.line_at(chunk, kept);
-                    sink.lines(&chunk[kept..start], number, mark)?;
-                }
+                self.pass_lines(chunk, kept..start, &mut lines, mark, sink)?;
                 kept = end;
             }
             let number = lines.line_at(chunk, start);
@@ -821,12 +825,48 @@ impl<'c> Structured<'c> {
                 return Ok(0);
             }
         }
-        if invert && kept < chunk.len() {
-            let number = lines.line_at(chunk, kept);
-            sink.lines(&chunk[kept..], number, mark)?;
+        if invert {
+            self.pass_lines(chunk, kept..chunk.len(), &mut lines, mark, sink)?;
         }
         sink.chunk_done()?;
         Ok(lines.line_at(chunk, chunk.len()))
+    }
+
+    /// -v: outputs the lines of `chunk[range]` unchanged. With -w a blank
+    /// line is not a record: it is not output and not counted.
+    fn pass_lines<W: Write>(
+        &self,
+        chunk: &[u8],
+        range: Range<usize>,
+        lines: &mut LineCursor,
+        mark: bool,
+        sink: &mut Sink<W>,
+    ) -> io::Result<()> {
+        if !self.cfg.whole_records {
+            if range.start < range.end {
+                let number = lines.line_at(chunk, range.start);
+                sink.lines(&chunk[range], number, mark)?;
+            }
+            return Ok(());
+        }
+        let mut run = range.start;
+        let mut at = range.start;
+        while at < range.end {
+            let end = line_end(chunk, at);
+            if blank(&chunk[at..end]) {
+                if run < at {
+                    let number = lines.line_at(chunk, run);
+                    sink.lines(&chunk[run..at], number, mark)?;
+                }
+                run = end;
+            }
+            at = end;
+        }
+        if run < range.end {
+            let number = lines.line_at(chunk, run);
+            sink.lines(&chunk[run..range.end], number, mark)?;
+        }
+        Ok(())
     }
 
     #[cold]
@@ -858,6 +898,27 @@ impl<'c> Structured<'c> {
         sink.chunk_done()?;
         Ok(line)
     }
+}
+
+/// True if `b` is JSON white space.
+fn space(b: &u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+/// True if `text` holds only JSON white space.
+fn blank(text: &[u8]) -> bool {
+    text.iter().all(space)
+}
+
+/// True if `text` (white space removed at the two ends) is on one line.
+fn one_line(text: &[u8]) -> bool {
+    let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
+    let start = text.iter().position(|b| !space(b)).unwrap_or(text.len());
+    let end = text
+        .iter()
+        .rposition(|b| !space(b))
+        .map_or(start, |i| i + 1);
+    memchr::memchr(b'\n', &text[start..end]).is_none()
 }
 
 /// The error for `-w` on input that is not JSON Lines.

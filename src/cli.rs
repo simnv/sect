@@ -162,7 +162,8 @@ Options:
       --compact          With -o json: compact output (default when piped or
                          streaming)
   -w, --whole            JSON Lines: print the complete record that holds a
-                         selection (with -v: the records with no selection)
+                         selection (with -v: the records with no selection).
+                         A blank line is not a record
   -k, --key              Structured formats: test only keys
   -V, --value            Structured formats: test only scalar values
       --strict           Structured formats: validate every document and JSON
