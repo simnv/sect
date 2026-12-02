@@ -865,3 +865,77 @@ fn yaml_review_fixes() {
     let f = d.file("stream", b"---\na: 1\n---\n- b: 2\n");
     check(&sect(&["-c", "^b$", &f], b""), b"1\n", 0);
 }
+
+#[test]
+fn files_with_matches_and_line_filters() {
+    // Final review M7: a match that the line filters remove does not list
+    // the file, so a later syntax error is reported.
+    let yaml = b"hit: 1\nbad: [@\n";
+    for filter in [&["--exclude", "hit"][..], &["--include", "xyz"]] {
+        let mut args = vec!["-f", "yaml", "-l", "-e", "hit"];
+        args.extend(filter);
+        let out = sect(&args, yaml);
+        check(&out, b"", 2);
+        assert!(
+            stderr(&out).contains(":2:7: invalid YAML"),
+            "{}",
+            stderr(&out)
+        );
+    }
+    let json = b"{\"hit\": 1,\n\"bad\": @}\n";
+    let out = sect(&["-f", "json", "-l", "-e", "hit", "--exclude", "hit"], json);
+    check(&out, b"", 2);
+    assert!(
+        stderr(&out).contains(":2:8: invalid JSON"),
+        "{}",
+        stderr(&out)
+    );
+    // A line that stays lists the file; the error after it is not reported.
+    let out = sect(&["-f", "yaml", "-l", "-e", "hit", "--include", "hit"], yaml);
+    check(&out, b"(standard input)\n", 0);
+    let out = sect(&["-f", "json", "-l", "-e", "hit", "--include", "hit"], json);
+    check(&out, b"(standard input)\n", 0);
+    // With --strict the error is reported also after the listing.
+    let out = sect(&["-f", "yaml", "--strict", "-l", "-e", "hit"], yaml);
+    check(&out, b"(standard input)\n", 2);
+    // JSON Lines: a filtered-out record does not stop the check.
+    let lines = b"{\"hit\":1}\n{\"hit\":@}\n";
+    let out = sect(
+        &["-f", "jsonl", "-l", "-e", "hit", "--exclude", "hit"],
+        lines,
+    );
+    check(&out, b"", 2);
+}
+
+#[test]
+fn yaml_error_positions_count_a_lone_cr() {
+    // Final review m1: YAML reads a lone CR as a line break, also in the
+    // position of a conversion error and of a syntax error.
+    let out = sect(
+        &["-f", "yaml", "-o", "json", "."],
+        b"a: 1\rzzz: !!int nope\r",
+    );
+    check(&out, b"", 2);
+    assert!(stderr(&out).contains(":2:6:"), "{}", stderr(&out));
+    let out = sect(&["-f", "yaml", "a"], b"a: 1\rb: [@\r");
+    check(&out, b"a: 1\n", 2);
+    assert!(
+        stderr(&out).contains(":2:5: invalid YAML"),
+        "{}",
+        stderr(&out)
+    );
+    // CR LF is one line break.
+    let out = sect(&["-f", "yaml", "a"], b"a: 1\r\nb: [@\r\n");
+    assert!(
+        stderr(&out).contains(":2:5: invalid YAML"),
+        "{}",
+        stderr(&out)
+    );
+    // JSON does not read CR as a line break.
+    let out = sect(&["-f", "json", "a"], b"{\"a\": 1,\r\"b\": @}");
+    assert!(
+        stderr(&out).contains(":1:15: invalid JSON"),
+        "{}",
+        stderr(&out)
+    );
+}

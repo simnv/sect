@@ -95,7 +95,15 @@ pub fn walk_dir(root: &Path, globs: &[String], strip_dot: bool) -> Result<DirWal
         .require_git(false)
         .sort_by_file_path(|a, b| a.cmp(b));
     if !globs.is_empty() {
-        builder.overrides(build_overrides(root, globs)?);
+        // Not as walker overrides: an override wins over the hidden and
+        // ignore rules, and `-g` must not bring back hidden or ignored
+        // files (spec 7). The filter sees only entries that those rules
+        // keep.
+        let overrides = build_overrides(root, globs)?;
+        builder.filter_entry(move |dent| {
+            let dir = dent.file_type().is_some_and(|t| t.is_dir());
+            !overrides.matched(dent.path(), dir).is_ignore()
+        });
     }
     Ok(DirWalk {
         inner: builder.build(),

@@ -360,19 +360,10 @@ impl<'c> Structured<'c> {
         }
         let converting = self.converting();
         let strict = self.cfg.strict || converting;
-        let mut selection = self.select(kind, text, strict);
+        let selection = self.select(kind, text, strict);
         let result = if origin == Origin::Sniff && selection.error.is_some() && !converting {
             None
         } else {
-            // -l stops at the first selection: without --strict, an error
-            // after it is not reported (the members end before the error).
-            if self.cfg.files_with_matches
-                && !self.cfg.strict
-                && !self.cfg.invert
-                && !selection.members.is_empty()
-            {
-                selection.error = None;
-            }
             select_output(sink.writer_mut(), info);
             if converting {
                 self.select_conversion_encoding(info);
@@ -581,13 +572,7 @@ impl<'c> Structured<'c> {
                                 crate::report(&[label, b": ", msg.as_bytes()])
                             }
                             crate::convert::Error::Located { offset, message } => {
-                                let before = &doc[..offset];
-                                let start = memrchr(b'\n', before).map_or(0, |i| i + 1);
-                                let line = first_line + crate::emit::count_lf(before);
-                                let column = 1 + before[start..]
-                                    .iter()
-                                    .filter(|&&b| !(0x80..0xc0).contains(&b))
-                                    .count();
+                                let (line, column) = position(kind, doc, offset, first_line);
                                 let msg = format!(":{line}:{column}: {message}");
                                 crate::report(&[label, msg.as_bytes()]);
                             }
@@ -598,7 +583,7 @@ impl<'c> Structured<'c> {
             }
             self.report_parse_error(kind, doc, selection.error.as_ref(), label, first_line, sink)?;
             let Some(next) = restart else { return Ok(()) };
-            first_line += crate::emit::count_lf(&doc[..next]);
+            first_line += line_breaks(kind, doc, next);
             doc = &doc[next..];
             selection = std::borrow::Cow::Owned(self.select(kind, doc, true));
             restarted = true;
@@ -614,16 +599,16 @@ impl<'c> Structured<'c> {
         first_line: u64,
         sink: &mut Sink<W>,
     ) -> io::Result<()> {
+        // -l: an error after the file was listed is not reported without
+        // --strict (spec 7). With line filters the file is listed only when
+        // a line stays, so a filtered-out match keeps the error.
+        if self.cfg.files_with_matches && !self.cfg.strict && !self.cfg.invert && sink.should_stop()
+        {
+            return Ok(());
+        }
         if let Some(e) = error {
             sink.flush()?;
-            let before = &doc[..e.offset];
-            let start = memrchr(b'\n', before).map_or(0, |i| i + 1);
-            let line = first_line + crate::emit::count_lf(before);
-            // The column counts characters, not bytes.
-            let column = 1 + before[start..]
-                .iter()
-                .filter(|&&b| !(0x80..0xc0).contains(&b))
-                .count();
+            let (line, column) = position(kind, doc, e.offset, first_line);
             let name = if kind == Kind::Jsonl {
                 "JSON"
             } else {
@@ -823,6 +808,42 @@ impl<'c> Structured<'c> {
         sink.chunk_done()?;
         Ok(line)
     }
+}
+
+/// The number of line breaks in `doc[..end]`: LF, and for YAML also a lone
+/// CR (YAML reads CR, LF and CR LF as line breaks).
+fn line_breaks(kind: Kind, doc: &[u8], end: usize) -> u64 {
+    let lf = crate::emit::count_lf(&doc[..end]);
+    if kind != Kind::Yaml {
+        return lf;
+    }
+    let lone_cr = memchr::memchr_iter(b'\r', &doc[..end])
+        .filter(|&i| doc.get(i + 1) != Some(&b'\n'))
+        .count() as u64;
+    lf + lone_cr
+}
+
+/// The 1-based line and column (in characters) of `doc[offset]`; the first
+/// line of `doc` is `first_line`.
+fn position(kind: Kind, doc: &[u8], offset: usize, first_line: u64) -> (u64, usize) {
+    let before = &doc[..offset];
+    let start = if kind == Kind::Yaml {
+        before
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|&(i, &b)| b == b'\n' || (b == b'\r' && doc.get(i + 1) != Some(&b'\n')))
+            .map_or(0, |(i, _)| i + 1)
+    } else {
+        memrchr(b'\n', before).map_or(0, |i| i + 1)
+    };
+    let line = first_line + line_breaks(kind, doc, offset);
+    // The column counts characters, not bytes.
+    let column = 1 + before[start..]
+        .iter()
+        .filter(|&&b| !(0x80..0xc0).contains(&b))
+        .count();
+    (line, column)
 }
 
 /// True if `prefix` is a proper start of a byte-order mark.
