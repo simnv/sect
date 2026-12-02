@@ -7,6 +7,8 @@ members = ["cargo:."]
 cargo-dist-version = "0.34.0"
 # CI backends to support
 ci = "github"
+# Keep the hand-hardened release workflow (see the release preparation report).
+allow-dirty = ["ci"]
 # Pull requests plan in the read-only CI workflow, not the release workflow.
 pr-run-mode = "skip"
 # The script installers fetch these archives but retain only their binaries.
