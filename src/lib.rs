@@ -15,6 +15,7 @@ mod detect;
 mod emit;
 mod encoding;
 pub mod format;
+pub mod highlight;
 pub mod json;
 pub mod lines;
 pub mod matcher;
@@ -55,6 +56,12 @@ where
         Ok(Action::Help) => print(&format!("{}\n\n{}\n", cli::USAGE, cli::HELP)),
         Ok(Action::Version) => print(&format!("sect {}\n", env!("CARGO_PKG_VERSION"))),
         Ok(Action::EncodingList) => print(encoding::NAMES),
+        Ok(Action::SyntaxList) => match highlight::list_syntaxes(&mut io::stdout().lock()) {
+            Ok(()) => 0,
+            Err(e) => output_error(&e),
+        },
+        // TODO(issue 02): Print the built-in theme names.
+        Ok(Action::ThemeList) => 0,
         Ok(Action::ThirdPartyNotices) => print(include_str!("../THIRD-PARTY-NOTICES")),
         Err(msg) => {
             report(&[msg.as_bytes(), b"\nTry 'sect --help' for more information."]);
@@ -177,7 +184,9 @@ fn execute(cfg: &Config) -> u8 {
     });
     let stdout = io::stdout();
     let interactive = stdout.is_terminal();
-    let use_color = !cfg.files_with_matches && !cfg.count && color::enabled(cfg.color, interactive);
+    let prints_lines = !cfg.files_with_matches && !cfg.count;
+    let use_syntax = prints_lines && cfg.highlight.enabled(cfg.color, interactive);
+    let use_color = prints_lines && (use_syntax || color::enabled(cfg.color, interactive));
     let (highlight, highlight_skip_blank) = if use_color {
         if !cfg.invert && section.is_some() {
             (section.clone(), true)
@@ -206,6 +215,7 @@ fn execute(cfg: &Config) -> u8 {
             None
         },
         highlight_skip_blank,
+        syntax_highlight: use_syntax.then_some(cfg.syntax),
     };
     let structured = structured::Structured::new(cfg);
     let text = Text::new(TextOptions {

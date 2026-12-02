@@ -30,6 +30,7 @@ use std::ops::Range;
 use memchr::{memchr, memrchr};
 
 use crate::detect::Kind;
+use crate::highlight::Span;
 use crate::lines::line_end;
 use crate::sink::Sink;
 
@@ -265,6 +266,7 @@ impl Emitter {
         let mut cursor = LineCursor::new(first_line);
         let mut columns = Columns::new();
         let mut next_hit = 0;
+        let mut source = sink.syntax_highlighting().then(SourceStyles::default);
         for member in members {
             sink.section();
             if !lines {
@@ -336,10 +338,27 @@ impl Emitter {
                     line,
                     if last { term } else { b"" },
                 ];
-                sink.line_parts(&parts, number, matched, Some(&self.spans))?;
+                if let Some(source) = &mut source {
+                    if sink.keeps_parts(&parts) {
+                        source.project(doc, at..end, offset, sink);
+                        sink.projected_line(
+                            &parts,
+                            number,
+                            matched,
+                            &source.projected,
+                            Some(&self.spans),
+                        )?;
+                        source.projected.clear();
+                    }
+                } else {
+                    sink.line_parts(&parts, number, matched, Some(&self.spans))?;
+                }
                 number += 1;
                 at = end;
             }
+        }
+        if let Some(source) = source {
+            source.finish(doc, sink);
         }
         Ok(())
     }
@@ -366,7 +385,18 @@ impl Emitter {
         if sink.colors() {
             self.spans.extend(hits.iter().cloned());
         }
-        sink.line_parts(&[record, term], number, true, Some(&self.spans))
+        if sink.syntax_highlighting() {
+            let parts = [record, term];
+            if !sink.keeps_parts(&parts) {
+                sink.highlight_skip(record);
+                return Ok(());
+            }
+            let mut source = SourceStyles::default();
+            source.project(record, 0..record.len(), 0, sink);
+            sink.projected_line(&parts, number, true, &source.projected, Some(&self.spans))
+        } else {
+            sink.line_parts(&[record, term], number, true, Some(&self.spans))
+        }
     }
 
     /// Outputs `doc[..upto]` without the members (`-v`). `first_line` is the
@@ -417,12 +447,14 @@ impl Emitter {
             }
             self.removed = merged;
         }
+        let source = sink.syntax_highlighting().then(SourceStyles::default);
         let mut out = Kept {
             doc,
             sink,
             numbers: LineCursor::new(first_line),
             matched,
             pieces: Vec::new(),
+            source,
             open: None,
         };
         let mut pos = 0;
@@ -537,6 +569,76 @@ fn inline(
     (member.clone(), earlier)
 }
 
+/// Scan each source line once. Reuse its spans if two printed parts share
+/// the line. Project each span onto the bytes that the output keeps.
+#[derive(Default)]
+struct SourceStyles {
+    start: usize,
+    next: usize,
+    index: usize,
+    projected: Vec<Span>,
+    pieces: Vec<Range<usize>>,
+}
+
+impl SourceStyles {
+    fn project<W: Write>(
+        &mut self,
+        doc: &[u8],
+        range: Range<usize>,
+        offset: usize,
+        sink: &mut Sink<W>,
+    ) {
+        let spans = if range.start >= self.next {
+            self.start = memrchr(b'\n', &doc[self.next..range.start])
+                .map_or(self.next, |lf| self.next + lf + 1);
+            sink.highlight_skip(&doc[self.next..self.start]);
+            self.next = line_end(doc, self.start);
+            self.index = 0;
+            sink.highlight_scan(&doc[self.start..self.next])
+        } else {
+            sink.highlight_spans()
+        };
+        let start = range.start - self.start;
+        let end = range.end - self.start;
+        while self.index < spans.len() {
+            let span = &spans[self.index];
+            if span.range.start >= end {
+                break;
+            }
+            let a = span.range.start.max(start);
+            let b = span.range.end.min(end);
+            if a < b {
+                self.projected.push(Span::new(
+                    offset + a - start,
+                    offset + b - start,
+                    span.class,
+                ));
+            }
+            if span.range.end > end {
+                break;
+            }
+            self.index += 1;
+        }
+    }
+
+    fn pass<W: Write>(
+        &mut self,
+        doc: &[u8],
+        range: Range<usize>,
+        number: u64,
+        matched: bool,
+        sink: &mut Sink<W>,
+    ) -> io::Result<()> {
+        sink.highlight_skip(&doc[self.next..range.start]);
+        self.next = range.end;
+        sink.lines(&doc[range], number, matched)
+    }
+
+    fn finish<W: Write>(self, doc: &[u8], sink: &mut Sink<W>) {
+        sink.highlight_skip(&doc[self.next..]);
+    }
+}
+
 /// Writes the kept pieces of `-v` as complete output lines. An output line
 /// made of more than one piece goes to the sink as borrowed parts.
 struct Kept<'a, 'b, W: Write> {
@@ -546,6 +648,7 @@ struct Kept<'a, 'b, W: Write> {
     matched: bool,
     /// The pieces of the open output line.
     pieces: Vec<&'a [u8]>,
+    source: Option<SourceStyles>,
     /// The line number of the open output line.
     open: Option<u64>,
 }
@@ -559,10 +662,40 @@ impl<W: Write> Kept<'_, '_, W> {
         }
     }
 
+    fn push_piece(&mut self, range: Range<usize>) {
+        if let Some(source) = &mut self.source {
+            source.pieces.push(range.clone());
+        }
+        self.pieces.push(&self.doc[range]);
+    }
+
     fn flush_open(&mut self, number: u64) -> io::Result<()> {
         self.open = None;
-        self.sink
-            .line_parts(&self.pieces, number, self.matched, None)?;
+        if let Some(source) = &mut self.source {
+            if self.sink.keeps_parts(&self.pieces) {
+                let mut pieces = std::mem::take(&mut source.pieces);
+                let mut offset = 0;
+                for range in pieces.drain(..) {
+                    let len = range.len();
+                    source.project(self.doc, range, offset, self.sink);
+                    offset += len;
+                }
+                source.pieces = pieces;
+                self.sink.projected_line(
+                    &self.pieces,
+                    number,
+                    self.matched,
+                    &source.projected,
+                    None,
+                )?;
+                source.projected.clear();
+            } else {
+                source.pieces.clear();
+            }
+        } else {
+            self.sink
+                .line_parts(&self.pieces, number, self.matched, None)?;
+        }
         self.pieces.clear();
         Ok(())
     }
@@ -576,12 +709,12 @@ impl<W: Write> Kept<'_, '_, W> {
         if let Some(number) = self.open {
             match memchr(b'\n', &doc[a..b]) {
                 Some(i) => {
-                    self.pieces.push(&doc[a..a + i + 1]);
+                    self.push_piece(a..a + i + 1);
                     self.flush_open(number)?;
                     a += i + 1;
                 }
                 None => {
-                    self.pieces.push(&doc[a..b]);
+                    self.push_piece(a..b);
                     return Ok(());
                 }
             }
@@ -590,12 +723,17 @@ impl<W: Write> Kept<'_, '_, W> {
             let number = self.number(a);
             match memchr(b'\n', &doc[a..b]) {
                 Some(i) => {
-                    self.sink
-                        .line_parts(&[&doc[a..a + i + 1]], number, self.matched, None)?;
+                    if self.source.is_some() {
+                        self.push_piece(a..a + i + 1);
+                        self.flush_open(number)?;
+                    } else {
+                        self.sink
+                            .line_parts(&[&doc[a..a + i + 1]], number, self.matched, None)?;
+                    }
                     a += i + 1;
                 }
                 None => {
-                    self.pieces.push(&doc[a..b]);
+                    self.push_piece(a..b);
                     self.open = Some(number);
                     return Ok(());
                 }
@@ -607,14 +745,18 @@ impl<W: Write> Kept<'_, '_, W> {
         let tail = match memrchr(b'\n', &doc[a..b]) {
             Some(i) => {
                 let number = self.number(a);
-                self.sink.lines(&doc[a..a + i + 1], number, self.matched)?;
+                if let Some(source) = &mut self.source {
+                    source.pass(doc, a..a + i + 1, number, self.matched, self.sink)?;
+                } else {
+                    self.sink.lines(&doc[a..a + i + 1], number, self.matched)?;
+                }
                 a + i + 1
             }
             None => a,
         };
         if tail < b {
             let number = self.number(tail);
-            self.pieces.push(&doc[tail..b]);
+            self.push_piece(tail..b);
             self.open = Some(number);
         }
         Ok(())
@@ -625,6 +767,9 @@ impl<W: Write> Kept<'_, '_, W> {
             && !self.pieces.is_empty()
         {
             self.flush_open(number)?;
+        }
+        if let Some(source) = self.source.take() {
+            source.finish(self.doc, self.sink);
         }
         Ok(())
     }
@@ -730,6 +875,71 @@ mod tests {
         // A comma is not a separator in XML (review).
         assert_eq!(exp(b"<r>\n<a/>,\n</r>", 4..8, XML), None);
         assert_eq!(exp(b"<r>\n<a/>,\n</r>", 4..8, JSON), Some(4..10));
+    }
+
+    #[test]
+    fn highlight_scans_removed_bytes_and_projects_source_lines() {
+        use crate::highlight::{Class, Theme, test_scanner::Scanner};
+
+        let doc = "{\n  \"skip\": \"OPEN!\",\n  \"first\": 1, \"second\": 2\n}\n";
+        for invert in [false, true] {
+            let trace = std::rc::Rc::default();
+            let mut s = Sink::new(
+                Vec::new(),
+                SinkOptions {
+                    color: true,
+                    syntax_highlight: Some(None),
+                    ..SinkOptions::default()
+                },
+            );
+            s.set_test_scanner(Box::new(Scanner {
+                trace: std::rc::Rc::clone(&trace),
+                word: b"OPEN!",
+                active: false,
+            }));
+            let mut e = Emitter::default();
+            if invert {
+                e.inverted(
+                    doc.as_bytes(),
+                    &[span(doc, "\"skip\": \"OPEN!\"")],
+                    JSON,
+                    doc.len(),
+                    1,
+                    false,
+                    &mut s,
+                )
+                .unwrap();
+            } else {
+                e.selected(
+                    doc.as_bytes(),
+                    &[span(doc, "\"first\": 1"), span(doc, "\"second\": 2")],
+                    &[],
+                    JSON,
+                    1,
+                    &mut s,
+                )
+                .unwrap();
+            }
+            let trace = trace.borrow();
+            assert_eq!(trace.seen, doc.as_bytes());
+            assert!(
+                !trace
+                    .printed
+                    .iter()
+                    .any(|line| line.windows(5).any(|p| p == b"OPEN!"))
+            );
+            assert_eq!(
+                trace
+                    .printed
+                    .iter()
+                    .filter(|line| line.starts_with(b"  \"first"))
+                    .count(),
+                1
+            );
+            let result = out(s);
+            let style = Theme::DARK.style(Class::Comment);
+            assert!(result.as_bytes().windows(style.len()).any(|w| w == style));
+        }
     }
 
     #[test]

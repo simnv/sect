@@ -118,7 +118,12 @@ Default mode and `-v` in default mode use constant memory (plus pending blank li
 - A read error in the middle of an input: print what was selected from the complete lines read so far (a held `-p`/`-t` block included), then the error, exit code 2, and continue with the next operand.
 - When stdout is a terminal, the output is flushed after each input chunk. `--line-buffered` flushes after each line on any output.
 - The exit code follows the final output: if the line filters remove all selected lines, the exit code is 1.
-- Color: only when stdout is a terminal (or `--color always`). The matched text is bold red, file headers are bold. Color never goes into a pipe.
+- `--highlight auto` uses syntax colors when stdout is a terminal and color is on.
+- `--highlight always` turns on color and syntax colors, also in a pipe and with `NO_COLOR`.
+- `--highlight never` keeps the 0.1 styles. Hits are bold red and file headers are bold when color is on.
+- `--color never` always wins. The program adds no escape sequence.
+- In a pipe, `--color always` without `--highlight always` uses only the 0.1 styles.
+- `-c` and `-l` never use syntax colors. When syntax colors are off, the program does not run the highlighter.
 - A closed output pipe (for example `sect x f | head -1`) ends the program quietly with exit code 0.
 - Errors go to stderr in the form `sect: FILE: message`, without the OS error number. A directory gives `sect: DIR: is a directory`. A failed write to stderr is ignored (no abort).
 - A directory operand without `-r` is an error for that operand; the other operands are processed.
@@ -223,7 +228,7 @@ Use `-o json|yaml|toml` to print a pruned copy of each selected input document. 
 - With `-v`, remove the selected members and retain the other values. If an existing root container loses every member, print its empty form. If the root itself is selected and removed, print no document.
 - Exit 0 if at least one document was printed, 1 if none were printed, and 2 on error. An empty TOML document consists of zero bytes and still counts as a document. Other converted documents use LF and end with one LF.
 - A syntax error produces no converted document for the affected input document or record. Report the position and continue with subsequent documents. A recognizable malformed JSON or XML opener gets a parser diagnostic instead of falling back to text when `-o` is active. Explicit text is a usage error. If detection yields text, the diagnostic names `-f FMT`.
-- `-n`, `--include`, `--exclude`, `--begin` and `--until` cannot be used with `-o`. `-c` and `-l` retain their byte-exact behavior, including the absence of conversion errors. Converted data contains no color.
+- `-n`, `--include`, `--exclude`, `--begin` and `--until` cannot be used with `-o`. `-c` and `-l` retain their byte-exact behavior, including the absence of conversion errors. Converted data contains no color unless syntax highlighting is on. The highlighter uses the output format (highlighting spec 7.5).
 - Output encoding follows section 5.1. In quoted JSON and YAML strings, characters that the selected output encoding cannot hold are emitted as Unicode escapes instead of `?`. JSON uses surrogate pairs for supplementary characters. An unpaired surrogate escape in a JSON string or key is a conversion error, even outside the selection.
 
 ### 8.1 Document streams

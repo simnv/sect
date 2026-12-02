@@ -1,0 +1,377 @@
+//! Check the syntax registry and the two renderers against the same spans.
+
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Output, Stdio},
+};
+
+use sect_cli::highlight::{self, Class, Span, Syntax, Theme};
+
+fn strip_sgr(bytes: &[u8]) -> Vec<u8> {
+    let mut result = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if let Some(after) = bytes[at..].strip_prefix(b"\x1b[") {
+            let end = after
+                .iter()
+                .take_while(|b| b.is_ascii_digit() || **b == b';')
+                .count();
+            if after.get(end) == Some(&b'm') {
+                at += 3 + end;
+                continue;
+            }
+        }
+        result.push(bytes[at]);
+        at += 1;
+    }
+    result
+}
+
+fn assert_strip(syntax: Syntax, bytes: &[u8]) {
+    let mut scanner = syntax.highlighter();
+    let mut spans = Vec::new();
+    let mut tags = Vec::new();
+    let mut escapes = Vec::new();
+    for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+        spans.clear();
+        scanner.line(line, &mut spans);
+        highlight::write_tags(&mut tags, line, &spans).unwrap();
+        highlight::write_escapes(&mut escapes, line, &spans, &[], &Theme::DARK).unwrap();
+    }
+    assert_eq!(strip_sgr(&escapes), bytes, "{}", syntax.name());
+}
+
+fn syntax_names() -> Vec<Syntax> {
+    let mut names = Vec::new();
+    highlight::list_syntaxes(&mut names).unwrap();
+    std::str::from_utf8(&names)
+        .unwrap()
+        .lines()
+        .map(|line| Syntax::parse(line.split('\t').next().unwrap()).unwrap())
+        .collect()
+}
+
+#[test]
+fn goldens() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/highlight");
+    let regenerate = std::env::var_os("SECT_REGENERATE_TAGS").is_some_and(|v| v == "1");
+    let mut count = 0;
+    for dir in root.read_dir().unwrap() {
+        let dir = dir.unwrap().path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let name = dir.file_name().unwrap().to_str().unwrap();
+        let syntax = Syntax::parse(name).unwrap_or_else(|| panic!("unknown syntax {name}"));
+        for file in dir.read_dir().unwrap() {
+            let path = file.unwrap().path();
+            if path.extension().is_none_or(|x| x != "in") {
+                continue;
+            }
+            count += 1;
+            let bytes = fs::read(&path).unwrap();
+            let tags = path.with_extension("tags");
+            let mut scanner = syntax.highlighter();
+            let mut spans = Vec::new();
+            let mut out = Vec::new();
+            for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+                spans.clear();
+                scanner.line(line, &mut spans);
+                highlight::write_tags(&mut out, line, &spans).unwrap();
+            }
+            if regenerate {
+                fs::write(&tags, &out).unwrap();
+            }
+            assert_eq!(out, fs::read(&tags).unwrap(), "{}", tags.display());
+            assert_strip(syntax, &bytes);
+        }
+    }
+    assert!(count > 0);
+}
+
+#[test]
+fn strip_random_inputs_for_all_syntaxes() {
+    let mut seed = 0x1234_5678u32;
+    let mut byte = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as u8
+    };
+    let syntaxes = syntax_names();
+    for _ in 0..250 {
+        let size = usize::from(byte()) * 4;
+        let mut bytes: Vec<_> = (0..size).map(|_| byte()).collect();
+        // An SGR in the input and an SGR from the theme are indistinguishable
+        // in a pipe. Test literal SGR bytes separately.
+        bytes.retain(|&b| b != 0x1b);
+        for &syntax in &syntaxes {
+            assert_strip(syntax, &bytes);
+        }
+    }
+}
+
+#[test]
+fn render_hit_over_syntax_and_keep_control_bytes() {
+    let line = b"ERROR\x1b[31m\x00\xff\r\n";
+    let span = Span::new(0, 5, Class::LogError);
+    let mut out = Vec::new();
+    let hit = 1..4;
+    highlight::write_escapes(
+        &mut out,
+        line,
+        &[span],
+        std::slice::from_ref(&hit),
+        &Theme::DARK,
+    )
+    .unwrap();
+    let reset = b"\x1b[0m";
+    assert_eq!(
+        out,
+        [
+            Theme::DARK.style(Class::LogError),
+            b"E",
+            reset,
+            Theme::DARK.hit(),
+            b"RRO",
+            reset,
+            Theme::DARK.style(Class::LogError),
+            b"R",
+            reset,
+            b"\x1b[31m\x00\xff",
+            reset,
+            b"\r\n",
+        ]
+        .concat()
+    );
+}
+
+#[test]
+fn detection() {
+    let samples: &[(&str, &[u8])] = &[
+        ("ios", b"!\nhostname Router\ninterface GigabitEthernet0/0\n"),
+        (
+            "iosxe",
+            b"Cisco IOS XE Software, Version 17.12\nhostname Router\n",
+        ),
+        ("nxos", b"feature ospf\ninterface ethernet1/1\n"),
+        ("iosxr", b"RP/0/RP0/CPU0:Router#show run\n!\n"),
+        ("eos", b"! device: Router\nhostname Router\n"),
+        ("vrp", b"#\nsysname Example\nundo shutdown\n"),
+        ("comware", b"version 7.1.070\nsysname Example\n"),
+        (
+            "junos",
+            b"system {\n host-name Example;\n}\ninterfaces {\n}\n",
+        ),
+        (
+            "junos",
+            b"set system host-name Example\nset system time-zone UTC\n",
+        ),
+        (
+            "routeros",
+            b"/ip address\nadd address=192.0.2.1/24 interface=ether1\n",
+        ),
+        (
+            "fortios",
+            b"config system interface\n edit port1\n next\nend\n",
+        ),
+        ("sros", b"configure\n    port 1/1/c1/1\nexit all\n"),
+        ("markdown", b"# Heading\n\n- One\n- Two\n"),
+        ("text", b"INFO wait\nERROR retry\n"),
+        ("text", b"# Short\n"),
+        ("text", b"feature ospf\n/ip address\n"),
+    ];
+    for &(expected, sample) in samples {
+        assert_eq!(
+            highlight::detect(None, sample).name(),
+            expected,
+            "{sample:?}"
+        );
+    }
+    assert_eq!(
+        highlight::detect(Some(Path::new("x.MARKDOWN")), b"/ip address\nadd\n"),
+        Syntax::MARKDOWN
+    );
+    let mut too_late = b"\n".repeat(64 * 1024);
+    too_late.extend_from_slice(samples[0].1);
+    assert_eq!(highlight::detect(None, &too_late), Syntax::TEXT);
+}
+
+fn run(args: &[&str], input: &[u8]) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sect"))
+        .args(args)
+        .env("NO_COLOR", "1")
+        .env("TERM", "dumb")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn ok(args: &[&str], input: &[u8]) -> Vec<u8> {
+    let result = run(args, input);
+    assert!(result.status.success(), "{args:?} {:?}", result.stderr);
+    result.stdout
+}
+
+#[test]
+fn cli_pipe_policy() {
+    let input = b"INFO x\r\n ERROR next\r\n";
+    let plain = ok(&["--color", "never", "x"], input);
+    assert_eq!(plain, input);
+    assert_eq!(ok(&["x"], input), plain);
+    let legacy = ok(&["--color", "always", "x"], input);
+    assert_eq!(
+        legacy,
+        b"INFO \x1b[1;31mx\x1b[0m\r\n ERROR ne\x1b[1;31mx\x1b[0mt\r\n"
+    );
+    assert_eq!(
+        ok(&["--color", "always", "--highlight", "never", "x"], input),
+        legacy
+    );
+    let themed = ok(&["--highlight", "always", "x"], input);
+    assert_eq!(strip_sgr(&themed), plain);
+    assert!(themed.starts_with(Theme::DARK.style(Class::LogInfo)));
+    assert!(themed.windows(6).any(|w| w == b"\x1b[0m\r\n"));
+    let hit_style = Theme::DARK.hit();
+    assert!(themed.windows(hit_style.len()).any(|w| w == hit_style));
+    assert_eq!(
+        ok(&["--highlight", "always", "--color", "never", "x"], input),
+        plain
+    );
+    assert_eq!(ok(&["--highlight", "always", "-c", "x"], input), b"1\n");
+    assert_eq!(
+        ok(&["--highlight", "always", "-l", "x"], input),
+        b"(standard input)\n"
+    );
+}
+
+#[test]
+fn cli_flags_and_format_precedence() {
+    let list = ok(&["--list-syntaxes"], b"");
+    for (alias, canonical) in [
+        ("cisco", "ios"),
+        ("arista", "eos"),
+        ("huawei", "vrp"),
+        ("h3c", "comware"),
+        ("juniper", "junos"),
+        ("mikrotik", "routeros"),
+        ("fortinet", "fortios"),
+        ("nokia", "sros"),
+        ("md", "markdown"),
+    ] {
+        assert_eq!(Syntax::parse(alias).unwrap().name(), canonical);
+        assert!(list.windows(alias.len()).any(|w| w == alias.as_bytes()));
+    }
+    for args in [
+        &["--list-syntaxes=x"][..],
+        &["--list-themes=bad"],
+        &["--syntax", "bad", "x"],
+        &["--highlight", "bad", "x"],
+        &["--color-depth", "8", "x"],
+    ] {
+        assert_eq!(run(args, b"").status.code(), Some(2), "{args:?}");
+    }
+    let input = b"{\"INFO\": \"needle\"}\n";
+    let structured = ok(&["-f", "json", "--highlight", "always", "needle"], input);
+    let forced = ok(
+        &[
+            "-f",
+            "json",
+            "--highlight",
+            "always",
+            "--syntax",
+            "text",
+            "needle",
+        ],
+        input,
+    );
+    assert_eq!(strip_sgr(&forced), strip_sgr(&structured));
+    // The JSON scanner is a stub in issue 01. The explicit text scanner
+    // sees INFO, but it does not change the mode or the selection.
+    let log = Theme::DARK.style(Class::LogInfo);
+    assert!(!structured.windows(log.len()).any(|w| w == log));
+    assert!(forced.windows(log.len()).any(|w| w == log));
+
+    let themed = ok(
+        &[
+            "--highlight",
+            "always",
+            "--theme",
+            "nord",
+            "--color-depth",
+            "16",
+            "needle",
+        ],
+        input,
+    );
+    assert_eq!(themed, structured);
+    assert!(ok(&["--list-themes"], b"").is_empty());
+}
+
+#[test]
+fn strip_cli_selection_and_conversion() {
+    let text = b"head\n INFO needle\n WARN child\n\nDEBUG tail\n";
+    let data = b"[{\"keep\":\"needle\",\"drop\":\"INFO\"},{\"gone\":true}]\n";
+    let records = b"{\"miss\": true}\n\n{\"whole\": \"needle\"}\n{\"x\": 3}";
+    for (args, input) in [
+        (&["-n", "-p", "needle"][..], &text[..]),
+        (&["-n", "-v", "--begin", "head", "-e", "needle"], &text[..]),
+        (&["--exclude", "child", "-e", "needle"], &text[..]),
+        (&["-f", "json", "-n", "-v", "needle"], &data[..]),
+        (&["-f", "jsonl", "-n", "-w", "-v", "needle"], &records[..]),
+        (&["-f", "json", "-o", "json", "needle"], &data[..]),
+        (&["-f", "json", "-o", "yaml", "needle"], &data[..]),
+    ] {
+        let plain = ok(&[&["--color", "never"], args].concat(), input);
+        let themed = ok(&[&["--highlight", "always"], args].concat(), input);
+        assert!(themed.contains(&0x1b), "{args:?}");
+        assert_eq!(strip_sgr(&themed), plain, "{args:?}");
+    }
+}
+
+#[test]
+fn syntax_detection_does_not_wait_for_stdin() {
+    use std::{
+        io::{BufRead, BufReader},
+        sync::mpsc,
+        thread,
+        time::Duration,
+    };
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sect"))
+        .args([
+            "--highlight",
+            "always",
+            "-f",
+            "text",
+            "--line-buffered",
+            "needle",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut line = Vec::new();
+        BufReader::new(stdout).read_until(b'\n', &mut line).unwrap();
+        tx.send(line).unwrap();
+    });
+    input.write_all(b"INFO needle\n").unwrap();
+    let first = rx.recv_timeout(Duration::from_secs(5));
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    reader.join().unwrap();
+    assert_eq!(
+        strip_sgr(&first.expect("the first line does not wait for EOF")),
+        b"INFO needle\n"
+    );
+}

@@ -111,6 +111,7 @@ impl<'a> Text<'a> {
         // The bytes before `scan_from` have no LF.
         let mut scan_from = 0;
         let mut eof = false;
+        let mut observed_tail = 0;
         loop {
             let end = if eof {
                 filled
@@ -118,6 +119,10 @@ impl<'a> Text<'a> {
                 memchr::memrchr(b'\n', &buf[scan_from..filled]).map_or(0, |i| scan_from + i + 1)
             };
             if end > 0 || eof {
+                if sink.highlight_needs_sample() {
+                    sink.highlight_sample(&buf[observed_tail..filled]);
+                    observed_tail = filled - end;
+                }
                 let stop = range
                     .chunk(&buf[..end], &mut engine, sink)
                     .map_err(Error::Output)?;
@@ -189,6 +194,9 @@ impl<'a> Range<'a> {
             let begin = self.begin.expect("outside the range only with --begin");
             let found = begin.lines(chunk, false).find(0);
             let skip = found.unwrap_or(chunk.len());
+            if sink.syntax_highlighting() {
+                sink.highlight_skip(&chunk[..skip]);
+            }
             if engine.numbers {
                 engine.lineno += count_lf(&chunk[..skip]);
             }
@@ -441,6 +449,8 @@ impl Stream<'_> {
                         if sink.should_stop() {
                             return Ok(());
                         }
+                    } else if sink.syntax_highlighting() {
+                        sink.highlight_skip(&chunk[at..stop]);
                     }
                     if numbers {
                         *lineno += count_lf(&chunk[at..stop]);
@@ -485,6 +495,8 @@ impl Stream<'_> {
                                 // The blank lines in this chunk are in the run.
                                 sink.lines(&self.pending_owned, 0, false)?;
                             }
+                        } else if sink.syntax_highlighting() {
+                            sink.highlight_skip(&self.pending_owned);
                         }
                         self.pending_owned.clear();
                     }
@@ -514,6 +526,8 @@ impl Stream<'_> {
             };
             if self.emit_selected {
                 sink.lines(&chunk[run..stop], 0, false)?;
+            } else if sink.syntax_highlighting() {
+                sink.highlight_skip(&chunk[run..stop]);
             }
             if self.pending {
                 self.pending_owned
@@ -536,11 +550,16 @@ impl Stream<'_> {
         let stop = if self.pending { self.pending_from } else { at };
         if self.emit_selected {
             sink.lines(&chunk[run..stop], 0, false)?;
+        } else if sink.syntax_highlighting() {
+            sink.highlight_skip(&chunk[run..stop]);
         }
         if self.pending {
             self.pending = false;
             if self.emit_other {
                 self.flush_pending(chunk, at, sink)?;
+            } else if sink.syntax_highlighting() {
+                sink.highlight_skip(&self.pending_owned);
+                sink.highlight_skip(&chunk[self.pending_from..at]);
             }
             self.pending_owned.clear();
         }
@@ -673,7 +692,13 @@ impl Blocks<'_> {
                     if numbers {
                         *lineno += count_lf(&chunk[at..top]);
                     }
-                    self.drop_block();
+                    if sink.syntax_highlighting() {
+                        self.end_block(&chunk[..at], sink)?;
+                        sink.highlight_skip(&chunk[at..top]);
+                        self.base = top;
+                    } else {
+                        self.drop_block();
+                    }
                     at = top;
                     continue;
                 }
@@ -689,6 +714,8 @@ impl Blocks<'_> {
                         if sink.should_stop() {
                             return Ok(());
                         }
+                    } else if sink.syntax_highlighting() {
+                        sink.highlight_skip(&chunk[at..end]);
                     }
                 } else {
                     let flags = if self.filtered {
@@ -803,6 +830,8 @@ impl Blocks<'_> {
                 if self.tally {
                     sink.count_kept(count_kept(&self.lines, self.filtered));
                 }
+            } else if sink.syntax_highlighting() {
+                sink.highlight_skip(bytes);
             }
             self.drop_block();
             return Ok(());
@@ -832,6 +861,9 @@ impl Blocks<'_> {
                         + 1
                 };
                 sink.lines(&bytes[..end], self.first_lineno, false)?;
+                if sink.syntax_highlighting() {
+                    sink.highlight_skip(&bytes[end..]);
+                }
             }
         } else if self.tally {
             self.walk::<true, W>(bytes, sink)?;
@@ -853,6 +885,7 @@ impl Blocks<'_> {
             bytes,
             emit: self.emit,
             numbers: sink.line_numbers(),
+            themed: sink.syntax_highlighting(),
             pos: 0,
             pending: 0,
             run: 0,
@@ -934,6 +967,7 @@ struct BlockOutput<'b> {
     bytes: &'b [u8],
     emit: bool,
     numbers: bool,
+    themed: bool,
     /// A line start in `bytes`.
     pos: usize,
     /// Lines after `pos` that belong to the current run.
@@ -968,8 +1002,12 @@ impl BlockOutput<'_> {
         }
         if self.numbers {
             if out {
+                let previous = self.pos;
                 self.locate();
                 let start = self.pos;
+                if self.themed {
+                    sink.highlight_skip(&self.bytes[previous..start]);
+                }
                 self.pending = n;
                 self.locate();
                 let lines = &self.bytes[start..self.pos];
@@ -988,6 +1026,8 @@ impl BlockOutput<'_> {
             self.locate();
             if self.run_out {
                 sink.lines(&self.bytes[self.run..self.pos], 0, false)?;
+            } else if self.themed {
+                sink.highlight_skip(&self.bytes[self.run..self.pos]);
             }
             self.run = self.pos;
             self.run_out = out;
@@ -998,8 +1038,13 @@ impl BlockOutput<'_> {
 
     /// Outputs the last run; it ends at the end of the block.
     fn finish<W: Write>(&mut self, sink: &mut Sink<W>) -> io::Result<()> {
-        if self.emit && !self.numbers && self.run_out {
-            sink.lines(&self.bytes[self.run..], 0, false)?;
+        if self.emit {
+            if !self.numbers && self.run_out {
+                sink.lines(&self.bytes[self.run..], 0, false)?;
+            } else if self.themed {
+                let start = if self.numbers { self.pos } else { self.run };
+                sink.highlight_skip(&self.bytes[start..]);
+            }
         }
         Ok(())
     }
@@ -1076,6 +1121,69 @@ mod tests {
             begin: None,
             until: None,
             tab_width: 8,
+        }
+    }
+
+    #[test]
+    fn highlight_context_in_input_order() {
+        use crate::highlight::{Class, Theme, test_scanner::Scanner};
+
+        struct Chunked<'a>(&'a [u8], usize);
+        impl Read for Chunked<'_> {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                let n = self.1.min(dst.len()).min(self.0.len());
+                dst[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+
+        let matcher = |p: &str| Matcher::new(&[p.into()], MatchOptions::default()).unwrap();
+        let needle = matcher("HIT");
+        let begin = matcher("^root");
+        let small = b"OPEN!\n first\n\nroot\n HIT\n\n still child\n\nnext\n A\nleaf HIT\n last\n\n";
+        let mut wide = b"OPEN!\n parent\n".to_vec();
+        wide.extend_from_slice(&b"skip\n child\n".repeat(900));
+        wide.extend_from_slice(small);
+        for input in [&small[..], &wide] {
+            for select in [Select::Own, Select::Parent(1), Select::Top] {
+                for invert in [false, true] {
+                    for numbers in [false, true] {
+                        for size in [9, CHUNK] {
+                            let mut opts = options(&needle, select, invert);
+                            if input == small {
+                                opts.begin = Some(&begin);
+                            }
+                            let trace = std::rc::Rc::default();
+                            let mut bytes = Vec::new();
+                            let mut sink = Sink::new(
+                                &mut bytes,
+                                SinkOptions {
+                                    exclude: Some(matcher("still")),
+                                    line_numbers: numbers,
+                                    color: true,
+                                    syntax_highlight: Some(None),
+                                    ..SinkOptions::default()
+                                },
+                            );
+                            sink.set_test_scanner(Box::new(Scanner {
+                                trace: std::rc::Rc::clone(&trace),
+                                word: b"OPEN!",
+                                active: false,
+                            }));
+                            Text::new(opts)
+                                .process(Chunked(input, size), &mut Vec::new(), &mut sink)
+                                .unwrap();
+                            assert!(sink.end_file().unwrap());
+                            let trace = trace.borrow();
+                            assert_eq!(trace.seen, input, "{select:?} {invert} {numbers} {size}");
+                            assert!(!trace.printed.iter().any(|line| line.starts_with(b" still")));
+                            let style = Theme::DARK.style(Class::Comment);
+                            assert!(bytes.windows(style.len()).any(|w| w == style));
+                        }
+                    }
+                }
+            }
         }
     }
 
