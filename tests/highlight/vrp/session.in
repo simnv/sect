@@ -1,0 +1,27 @@
+<HUAWEI>system-view
+Enter system view, return user view with return command.
+[~HUAWEI]interface GigabitEthernet 0/0/2
+[~HUAWEI-GigabitEthernet0/0/2]undo shutdown
+[*HUAWEI-GigabitEthernet0/0/2]description Link to "server" 7
+[*HUAWEI-GigabitEthernet0/0/2]commit
+[~HUAWEI-GigabitEthernet0/0/2]quit
+[~HUAWEI]header shell information "
+Example banner text.
+  Line two with # and ! inside.
+"
+[~HUAWEI]display interface brief
+PHY: Physical
+*down: administratively down
+Interface                   PHY      Protocol  InUti OutUti   inErrors  outErrors
+Eth-Trunk1                  up       up        0.01%  0.02%          0          0
+  GigabitEthernet0/0/1      *down    down         0%     0%          0          0
+  XGigabitEthernet0/0/1     up       up        0.10%  0.20%          0          0
+GE0/0/2                     up       up           0%     0%          0          0
+LoopBack0                   up       up(s)        0%     0%          0          0
+Vlanif10                    up       up           --     --          0          0
+<HUAWEI>display arp
+IP ADDRESS      MAC ADDRESS     EXPIRE(M) TYPE        INTERFACE      VPN-INSTANCE
+192.0.2.20      0000-5e00-5302  18        D-0         GE0/0/1
+<HUAWEI>display ipv6 interface brief
+Vlanif10                          up         up
+[IPv6 Address] 2001:DB8:10::1

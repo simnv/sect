@@ -1,0 +1,81 @@
+[prompt]<HUAWEI>[/][keyword]display[/] current-configuration
+[comment]!Software Version V200R021C10SPC600[/]
+[comment]!Last configuration was updated at 2026-12-02 09:30:00+00:00[/]
+[comment]#[/]
+ [keyword]sysname[/] Example-Core
+[comment]#[/]
+ [keyword]vlan[/] batch [number]10[/] [number]20[/] [number]100[/] to [number]110[/]
+[comment]#[/]
+ [keyword]stp[/] mode rstp
+ [keyword]stp[/] instance [number]0[/] priority [number]4096[/]
+[comment]#[/]
+ [keyword]info-center[/] loghost [address]192.0.2.50[/]
+[comment]#[/]
+ [keyword]header[/] login information [string]"Authorized users only"[/]
+[comment]#[/]
+[section]aaa[/]
+ [keyword]authentication-scheme[/] default
+ [keyword]authorization-scheme[/] default
+ [keyword]domain[/] default
+ [keyword]local-user[/] admin password irreversible-cipher [secret]$1c$ExampleOnly$[/]
+ [keyword]local-user[/] admin privilege level [number]15[/]
+ [keyword]local-user[/] admin service-type terminal ssh
+ [keyword]local-user[/] operator password cipher [secret]%^%#ExampleCipherText%^%#[/]
+[comment]#[/]
+[section]interface[/] [interface]Vlanif10[/]
+ [keyword]description[/] [string]Management "core" VLAN[/]
+ [keyword]ip[/] address [address]192.0.2.1[/] [address]255.255.255.0[/]
+ [keyword]ipv6[/] enable
+ [keyword]ipv6[/] address [address]2001:DB8:10::1/64[/]
+[comment]#[/]
+[section]interface[/] [interface]MEth0/0/1[/]
+ [negation]undo[/] [state-up]shutdown[/]
+ [keyword]ip[/] address [address]198.51.100.10[/] [number]24[/]
+[comment]#[/]
+[section]interface[/] [interface]Eth-Trunk1[/]
+ [keyword]description[/] [string]Uplink to Example-Dist[/]
+ [keyword]port[/] link-type trunk
+ [keyword]port[/] trunk allow-pass vlan [number]10[/] [number]20[/] [number]100[/] to [number]110[/]
+ [keyword]mode[/] lacp
+[comment]#[/]
+[section]interface[/] [interface]GigabitEthernet0/0/1[/]
+ [keyword]port[/] link-type access
+ [keyword]port[/] default vlan [number]10[/]
+ [keyword]stp[/] edged-port enable
+ [state-down]shutdown[/]
+[comment]#[/]
+[section]interface[/] [interface]XGigabitEthernet0/0/1[/]
+ [keyword]eth-trunk[/] [number]1[/]
+ [keyword]mac-address[/] [mac]0000-5e00-5301[/]
+[comment]#[/]
+[section]interface[/] [interface]100GE1/0/1:2[/]
+ [negation]undo[/] [keyword]portswitch[/]
+ [keyword]mtu[/] [number]9000[/]
+[comment]#[/]
+[section]interface[/] [interface]LoopBack0[/]
+ [keyword]ip[/] address [address]203.0.113.1[/] [address]255.255.255.255[/]
+[comment]#[/]
+[section]interface[/] [interface]NULL0[/]
+[comment]#[/]
+[section]ospf[/] [number]1[/] router-id [address]203.0.113.1[/]
+ [keyword]area[/] [address]0.0.0.0[/]
+  [keyword]network[/] [address]192.0.2.0[/] [address]0.0.0.255[/]
+  [keyword]authentication-mode[/] md5 [number]1[/] cipher [secret]%^%#OspfExampleKey%^%#[/]
+[comment]#[/]
+[section]ip[/] route-static [address]0.0.0.0[/] [address]0.0.0.0[/] [address]198.51.100.1[/]
+[section]ip[/] route-static [address]192.0.2.128[/] [number]25[/] [interface]NULL0[/]
+[comment]#[/]
+[section]snmp-agent[/]
+[section]snmp-agent[/] community read cipher [secret]%^%#ExampleCommunity%^%#[/] acl [number]2000[/]
+[section]snmp-agent[/] sys-info version v3
+[negation]undo[/] [keyword]snmp-agent[/] sys-info version v2c
+[comment]#[/]
+[section]stelnet[/] server enable
+[section]ssh[/] server cipher aes256_ctr aes128_ctr
+[section]ssh[/] user admin authentication-type password
+[comment]#[/]
+[section]user-interface[/] vty [number]0[/] [number]4[/]
+ [keyword]authentication-mode[/] aaa
+ [keyword]protocol[/] inbound ssh
+[comment]#[/]
+[keyword]return[/]

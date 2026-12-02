@@ -1,0 +1,100 @@
+[prompt]<H3C>[/][keyword]display[/] current-configuration
+[comment]#[/]
+ [keyword]version[/] 7.1.070, Release 6728P22
+[comment]#[/]
+ [keyword]sysname[/] Example-Access
+[comment]#[/]
+ [keyword]clock[/] timezone Example add 00:00:00
+[comment]#[/]
+ [keyword]irf[/] mac-address persistent timer
+ [keyword]irf[/] auto-update enable
+[comment]#[/]
+ [keyword]lldp[/] global enable
+[comment]#[/]
+ [keyword]password-recovery[/] enable
+[comment]#[/]
+[section]vlan[/] [number]1[/]
+[comment]#[/]
+[section]vlan[/] [number]10[/]
+ [keyword]name[/] Management
+[comment]#[/]
+[section]vlan[/] [number]20[/] to [number]30[/]
+[comment]#[/]
+ [keyword]stp[/] global enable
+[comment]#[/]
+[section]interface[/] [interface]Bridge-Aggregation1[/]
+ [keyword]description[/] [string]Uplink "core"[/]
+ [keyword]port[/] link-type trunk
+ [negation]undo[/] [keyword]port[/] trunk permit vlan [number]1[/]
+ [keyword]port[/] trunk permit vlan [number]10[/] [number]20[/] to [number]30[/]
+ [keyword]link-aggregation[/] mode dynamic
+[comment]#[/]
+[section]interface[/] [interface]NULL0[/]
+[comment]#[/]
+[section]interface[/] [interface]LoopBack0[/]
+ [keyword]ip[/] address [address]203.0.113.2[/] [address]255.255.255.255[/]
+[comment]#[/]
+[section]interface[/] [interface]Vlan-interface10[/]
+ [keyword]ip[/] address [address]192.0.2.2[/] [address]255.255.255.0[/]
+ [keyword]ipv6[/] address [address]2001:db8:10::2/64[/]
+[comment]#[/]
+[section]interface[/] [interface]M-GigabitEthernet0/0/0[/]
+ [keyword]ip[/] address [address]198.51.100.20[/] [address]255.255.255.0[/]
+[comment]#[/]
+[section]interface[/] [interface]GigabitEthernet1/0/1[/]
+ [keyword]port[/] link-mode bridge
+ [keyword]port[/] access vlan [number]10[/]
+ [state-down]shutdown[/]
+ [keyword]stp[/] edged-port
+[comment]#[/]
+[section]interface[/] [interface]Ten-GigabitEthernet1/0/49[/]
+ [keyword]port[/] link-mode bridge
+ [keyword]port[/] link-type trunk
+ [negation]undo[/] [state-up]shutdown[/]
+ [keyword]port[/] link-aggregation group [number]1[/]
+[comment]#[/]
+[section]interface[/] [interface]FortyGigE1/0/53[/]
+ [keyword]mac-address[/] [mac]0000-5e00-5303[/]
+[comment]#[/]
+ [keyword]ip[/] route-static [address]0.0.0.0[/] [number]0[/] [address]198.51.100.1[/]
+[comment]#[/]
+ [keyword]snmp-agent[/]
+ [keyword]snmp-agent[/] community read simple [secret]example-public[/]
+ [keyword]snmp-agent[/] sys-info version v3
+[comment]#[/]
+ [keyword]ssh[/] server enable
+ [keyword]ssh2[/] algorithm cipher aes128-ctr aes256-ctr
+[comment]#[/]
+[section]radius[/] scheme example
+ [keyword]primary[/] authentication [address]192.0.2.60[/]
+ [keyword]key[/] authentication cipher [secret]$c$3$ExampleCipherText==[/]
+[comment]#[/]
+ [keyword]header[/] motd [string]%[/]
+[string]Example banner for H3C.[/]
+[string]  Second line # not a comment.[/]
+[string]%[/]
+ [keyword]header[/] login [string]#Authorized users only#[/]
+[comment]#[/]
+[section]public-key[/] peer example-peer
+ [keyword]public-key-code[/] begin
+  [string]30819F300D06092A864886F70D010101050003818D0030818902818100C9A1B2C3[/]
+  [string]0203010001[/]
+ [keyword]public-key-code[/] end
+ [keyword]peer-public-key[/] end
+[comment]#[/]
+[section]line[/] class console
+ [keyword]user-role[/] network-admin
+[comment]#[/]
+[section]line[/] vty [number]0[/] [number]63[/]
+ [keyword]authentication-mode[/] scheme
+ [keyword]user-role[/] network-operator
+[comment]#[/]
+[section]local-user[/] admin class manage
+ [keyword]password[/] hash [secret]$h$6$ExampleSaltOnly$ExampleHashOnly==[/]
+ [keyword]service-type[/] ssh terminal
+ [keyword]authorization-attribute[/] user-role network-admin
+ [keyword]authorization-attribute[/] user-role network-operator
+[comment]#[/]
+ [keyword]super[/] password role network-admin hash [secret]$h$6$ExampleSuperHash==[/]
+[comment]#[/]
+[keyword]return[/]

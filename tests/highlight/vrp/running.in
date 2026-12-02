@@ -1,0 +1,81 @@
+<HUAWEI>display current-configuration
+!Software Version V200R021C10SPC600
+!Last configuration was updated at 2026-12-02 09:30:00+00:00
+#
+ sysname Example-Core
+#
+ vlan batch 10 20 100 to 110
+#
+ stp mode rstp
+ stp instance 0 priority 4096
+#
+ info-center loghost 192.0.2.50
+#
+ header login information "Authorized users only"
+#
+aaa
+ authentication-scheme default
+ authorization-scheme default
+ domain default
+ local-user admin password irreversible-cipher $1c$ExampleOnly$
+ local-user admin privilege level 15
+ local-user admin service-type terminal ssh
+ local-user operator password cipher %^%#ExampleCipherText%^%#
+#
+interface Vlanif10
+ description Management "core" VLAN
+ ip address 192.0.2.1 255.255.255.0
+ ipv6 enable
+ ipv6 address 2001:DB8:10::1/64
+#
+interface MEth0/0/1
+ undo shutdown
+ ip address 198.51.100.10 24
+#
+interface Eth-Trunk1
+ description Uplink to Example-Dist
+ port link-type trunk
+ port trunk allow-pass vlan 10 20 100 to 110
+ mode lacp
+#
+interface GigabitEthernet0/0/1
+ port link-type access
+ port default vlan 10
+ stp edged-port enable
+ shutdown
+#
+interface XGigabitEthernet0/0/1
+ eth-trunk 1
+ mac-address 0000-5e00-5301
+#
+interface 100GE1/0/1:2
+ undo portswitch
+ mtu 9000
+#
+interface LoopBack0
+ ip address 203.0.113.1 255.255.255.255
+#
+interface NULL0
+#
+ospf 1 router-id 203.0.113.1
+ area 0.0.0.0
+  network 192.0.2.0 0.0.0.255
+  authentication-mode md5 1 cipher %^%#OspfExampleKey%^%#
+#
+ip route-static 0.0.0.0 0.0.0.0 198.51.100.1
+ip route-static 192.0.2.128 25 NULL0
+#
+snmp-agent
+snmp-agent community read cipher %^%#ExampleCommunity%^%# acl 2000
+snmp-agent sys-info version v3
+undo snmp-agent sys-info version v2c
+#
+stelnet server enable
+ssh server cipher aes256_ctr aes128_ctr
+ssh user admin authentication-type password
+#
+user-interface vty 0 4
+ authentication-mode aaa
+ protocol inbound ssh
+#
+return

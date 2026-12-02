@@ -1,0 +1,100 @@
+<H3C>display current-configuration
+#
+ version 7.1.070, Release 6728P22
+#
+ sysname Example-Access
+#
+ clock timezone Example add 00:00:00
+#
+ irf mac-address persistent timer
+ irf auto-update enable
+#
+ lldp global enable
+#
+ password-recovery enable
+#
+vlan 1
+#
+vlan 10
+ name Management
+#
+vlan 20 to 30
+#
+ stp global enable
+#
+interface Bridge-Aggregation1
+ description Uplink "core"
+ port link-type trunk
+ undo port trunk permit vlan 1
+ port trunk permit vlan 10 20 to 30
+ link-aggregation mode dynamic
+#
+interface NULL0
+#
+interface LoopBack0
+ ip address 203.0.113.2 255.255.255.255
+#
+interface Vlan-interface10
+ ip address 192.0.2.2 255.255.255.0
+ ipv6 address 2001:db8:10::2/64
+#
+interface M-GigabitEthernet0/0/0
+ ip address 198.51.100.20 255.255.255.0
+#
+interface GigabitEthernet1/0/1
+ port link-mode bridge
+ port access vlan 10
+ shutdown
+ stp edged-port
+#
+interface Ten-GigabitEthernet1/0/49
+ port link-mode bridge
+ port link-type trunk
+ undo shutdown
+ port link-aggregation group 1
+#
+interface FortyGigE1/0/53
+ mac-address 0000-5e00-5303
+#
+ ip route-static 0.0.0.0 0 198.51.100.1
+#
+ snmp-agent
+ snmp-agent community read simple example-public
+ snmp-agent sys-info version v3
+#
+ ssh server enable
+ ssh2 algorithm cipher aes128-ctr aes256-ctr
+#
+radius scheme example
+ primary authentication 192.0.2.60
+ key authentication cipher $c$3$ExampleCipherText==
+#
+ header motd %
+Example banner for H3C.
+  Second line # not a comment.
+%
+ header login #Authorized users only#
+#
+public-key peer example-peer
+ public-key-code begin
+  30819F300D06092A864886F70D010101050003818D0030818902818100C9A1B2C3
+  0203010001
+ public-key-code end
+ peer-public-key end
+#
+line class console
+ user-role network-admin
+#
+line vty 0 63
+ authentication-mode scheme
+ user-role network-operator
+#
+local-user admin class manage
+ password hash $h$6$ExampleSaltOnly$ExampleHashOnly==
+ service-type ssh terminal
+ authorization-attribute user-role network-admin
+ authorization-attribute user-role network-operator
+#
+ super password role network-admin hash $h$6$ExampleSuperHash==
+#
+return
