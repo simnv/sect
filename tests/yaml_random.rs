@@ -51,7 +51,23 @@ fn engine(input: &str) -> Result<Vec<Scalar>, usize> {
         }
         let texts = texts.into_inner();
         assert_eq!(texts.len(), s.hits.len());
-        for (text, hit) in texts.into_iter().zip(s.hits) {
+        for (mut text, hit) in texts.into_iter().zip(s.hits) {
+            // A block scalar whose last line has no line break has no final
+            // LF (spec section 7); saphyr-parser gives one.
+            let bytes = input.as_bytes();
+            let header = &bytes[hit.start..hit.end.min(hit.start + 4)];
+            if hit.end == bytes.len()
+                && bytes[hit.clone()].iter().any(|&b| b == b'\n' || b == b'\r')
+                && !bytes.ends_with(b"\n")
+                && !bytes.ends_with(b"\r")
+                && matches!(header.first(), Some(b'|' | b'>'))
+                && !header
+                    .iter()
+                    .take_while(|b| !b.is_ascii_whitespace())
+                    .any(|&b| b == b'-')
+            {
+                text.push('\n');
+            }
             let start = if hit.is_empty() { EMPTY } else { hit.start };
             all.push((hit.start, Scalar { key, text, start }));
         }

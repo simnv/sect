@@ -459,6 +459,10 @@ mod tests {
     #[test]
     fn block_scalars() {
         assert_eq!(blk("|\n a\n b\n\n"), ("a\nb\n".into(), 7));
+        // No line break after the last line: no final line feed.
+        assert_eq!(blk("|\n a\n b"), ("a\nb".into(), 7));
+        assert_eq!(blk("|+\n a"), ("a".into(), 5));
+        assert_eq!(blk(">\n a\n b"), ("a b".into(), 7));
         assert_eq!(blk("|-\n a\n b\n"), ("a\nb".into(), 8));
         assert_eq!(blk("|+\n a\n\n"), ("a\n\n".into(), 5));
         assert_eq!(blk(">\n a\n b\n\n c\n"), ("a b\nc\n".into(), 11));

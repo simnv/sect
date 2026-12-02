@@ -1,389 +1,114 @@
-//! Replay YAML events one document at a time. Omitted values do not enter
-//! the graph unless an anchor needs them for alias resolution.
+//! YAML input for conversion, on the events of the YAML engine: the same
+//! scanner, parser and decoded text as selection, so each input that the
+//! engine accepts converts, and a converted string is the text that the
+//! pattern sees.
+//!
+//! Only the output is built: the nodes of the selected members (or, with
+//! `-v`, of the members that are not removed), the containers on the path to
+//! them, and the anchored nodes that an alias in the output needs. Omitted
+//! nodes are not built and their text is not decoded. A document is given
+//! only at its end, so a document with a syntax error gives no output.
+//!
+//! Anchors are bound at the event of their node; an alias copies the whole
+//! anchored node, within a limit (a guard against the exponential growth of
+//! nested aliases). Merge keys (`<<`) are kept as written. Scalars get the
+//! types of the YAML 1.2 core schema. A key must be a scalar when the entry
+//! is in the output.
 
-use std::{borrow::Cow, collections::HashMap, io::BufReader, ops::Range};
+use std::borrow::Cow;
+use std::collections::HashMap;
 
-use libyaml_safer::{EventData, Parser, ScalarStyle};
+use crate::yaml::{self, Events, Props, Role, ScalarRef, Text};
 
-use super::{Fields, Keep, MAX_DEPTH, Number, Result, TOO_DEEP, Value};
+use super::{Fields, Keep, MAX_DEPTH, Number, TOO_DEEP, Value};
 
-/// Guard against the exponential growth of nested aliases.
-const MAX_NODES: usize = 1_000_000;
+/// The largest number of nodes that the aliases of one document copy.
+const MAX_COPIED_NODES: usize = 1_000_000;
+/// The largest number of bytes of text that the aliases of one document copy.
+const MAX_COPIED_BYTES: usize = 64 << 20;
+
+const TOO_LARGE: &str = "cannot convert YAML input: the aliases make a document that is too large";
+const OWN_NODE: &str = "cannot convert YAML input: an alias inside its own anchored node";
+const COLLECTION_KEY: &str =
+    "cannot convert YAML input: a selected node needs a key that is a collection";
+
+/// The tag prefix of the YAML core schema (`!!`).
 const CORE: &str = "tag:yaml.org,2002:";
 
-type Id = usize;
-
-enum Node {
-    Map(Vec<(Id, Id)>),
-    Seq(Vec<Id>),
-    Scalar(Scalar),
-    Alias(Id),
-}
-
-struct Scalar {
-    value: String,
-    plain: bool,
-    tag: Option<String>,
-}
-
-struct Entry {
-    node: Node,
-    span: Range<usize>,
-    anchored: bool,
-}
-
-/// Flat ownership permits skipping and dropping deeply nested input
-/// without recursing. Keys are held only while their values are read.
-#[derive(Default)]
-struct Arena {
-    entries: Vec<Option<Entry>>,
-    free: Vec<Id>,
-}
-
-impl Arena {
-    fn insert(&mut self, entry: Entry) -> Id {
-        if let Some(id) = self.free.pop() {
-            self.entries[id] = Some(entry);
-            id
-        } else {
-            let id = self.entries.len();
-            self.entries.push(Some(entry));
-            id
-        }
-    }
-
-    fn get(&self, id: Id) -> &Entry {
-        self.entries[id].as_ref().expect("retained YAML node")
-    }
-
-    fn remove_key(&mut self, id: Id) {
-        if self.get(id).anchored {
-            return;
-        }
-        let entry = self.entries[id].take().expect("retained YAML key");
-        self.free.push(id);
-        // Complex keys cannot be emitted, but their anchors are still
-        // available to aliases. Release everything else in their subtree.
-        let mut pending = Vec::new();
-        children(entry.node, &mut pending);
-        while let Some(id) = pending.pop() {
-            if !self.get(id).anchored {
-                let entry = self.entries[id].take().expect("retained YAML child");
-                self.free.push(id);
-                children(entry.node, &mut pending);
-            }
-        }
-    }
-}
-
-fn children(node: Node, out: &mut Vec<Id>) {
-    match node {
-        Node::Map(entries) => out.extend(entries.into_iter().flat_map(|(k, v)| [k, v])),
-        Node::Seq(items) => out.extend(items),
-        Node::Scalar(_) | Node::Alias(_) => {}
-    }
-}
-
-struct Doc {
-    root: Option<Id>,
-    arena: Arena,
-}
-
+/// The converted documents of a stream, in input order (documents without
+/// output are left out), then the conversion error if there is one.
 pub(super) struct Stream<'a, 's> {
-    replay: Replay<'a, 's>,
+    docs: std::vec::IntoIter<Value<'a>>,
+    error: Option<Failure>,
+    /// The input has more than one document.
     pub(super) multiple: bool,
+    keep: std::marker::PhantomData<Keep<'s>>,
 }
 
 impl<'a> Iterator for Stream<'a, '_> {
-    type Item = Result<Value<'a>>;
+    type Item = std::result::Result<Value<'a>, Failure>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let doc = match self.replay.next_doc() {
-                Ok(Some(doc)) => doc,
-                Ok(None) => return None,
-                Err(error) => return Some(Err(error)),
-            };
-            let mut converter = Converter {
-                arena: &doc.arena,
-                keep: self.replay.keep,
-                budget: MAX_NODES,
-            };
-            match converter.root(doc.root) {
-                Ok(Some(value)) => return Some(Ok(value)),
-                Ok(None) => {}
-                Err(error) => return Some(Err(error)),
-            }
+        match self.docs.next() {
+            Some(doc) => Some(Ok(doc)),
+            None => self.error.take().map(Err),
         }
     }
 }
 
+/// A conversion error, at a source offset if it has one.
+pub(super) struct Failure {
+    offset: Option<usize>,
+    message: String,
+}
+
+impl From<Failure> for super::Error {
+    fn from(f: Failure) -> Self {
+        match f.offset {
+            Some(offset) => super::Error::Located {
+                offset,
+                message: f.message,
+            },
+            None => super::Error::Message(f.message),
+        }
+    }
+}
+
+/// Converts the documents of a stream. `error`: the input ends at a syntax
+/// error that the engine found; the document that it ends gives no output.
 pub(super) fn prune<'a, 's>(doc: &'a [u8], keep: Keep<'s>, error: bool) -> Stream<'a, 's> {
-    let input = doc.strip_prefix(b"\xef\xbb\xbf").unwrap_or(doc);
-    let offset = doc.len() - input.len();
+    // Only an alias in the output needs an anchored node that is not in the
+    // output: find them first, if there is an alias at all.
+    let needed = if memchr::memchr(b'*', doc).is_some() {
+        needed_anchors(doc, keep)
+    } else {
+        Vec::new()
+    };
+    let converter = Converter {
+        input: doc,
+        keep,
+        needed,
+        error,
+        members: Vec::new(),
+        frames: Vec::new(),
+        names: HashMap::new(),
+        next_anchor: 0,
+        store: HashMap::new(),
+        prefixes: Vec::new(),
+        root: None,
+        docs: Vec::new(),
+        documents: 0,
+        copied: (0, 0),
+        copy_at: 0,
+        buf: Vec::new(),
+        failed: None,
+    };
+    let (converter, _) = yaml::events(doc, converter);
     Stream {
-        multiple: has_multiple(input),
-        replay: Replay {
-            events: Events::new(input),
-            keep,
-            offset,
-            end: doc.len(),
-            error,
-            done: false,
-        },
-    }
-}
-
-// A second YAML document needs an explicit start or a preceding explicit
-// end. Check the event count only if the byte scan finds a possible marker.
-// This also handles
-// markers that appear inside scalars or comments without treating them
-// as document boundaries.
-fn has_multiple(input: &[u8]) -> bool {
-    if memchr::memmem::find(input, b"---").is_none()
-        && memchr::memmem::find(input, b"...").is_none()
-    {
-        return false;
-    }
-    let mut events = Events::new(input);
-    let mut seen = false;
-    while let Ok((event, _)) = events.read() {
-        match event.data {
-            EventData::DocumentStart { .. } if seen => return true,
-            EventData::DocumentStart { .. } => seen = true,
-            EventData::StreamEnd => break,
-            _ => {}
-        }
-    }
-    false
-}
-
-struct Events<'a> {
-    input: &'a [u8],
-    base: usize,
-    parser: Parser<BufReader<&'a [u8]>>,
-}
-
-impl<'a> Events<'a> {
-    fn new(input: &'a [u8]) -> Self {
-        Self {
-            input,
-            base: 0,
-            parser: Self::parser(input),
-        }
-    }
-
-    fn parser(input: &'a [u8]) -> Parser<BufReader<&'a [u8]>> {
-        let mut parser = Parser::new();
-        // The scanner decodes the entire slice returned by fill_buf into
-        // chars. A bare &[u8] would make that a second copy of the input.
-        parser.set_input(BufReader::new(input));
-        parser
-    }
-
-    fn read(&mut self) -> libyaml_safer::Result<(libyaml_safer::Event, usize)> {
-        let event = self.parser.parse()?;
-        let base = self.base;
-        if matches!(event.data, EventData::DocumentEnd { implicit: false }) {
-            // The input engine permits an implicit next document after
-            // an explicit end. Start a fresh event parser at that boundary.
-            self.base += event.end_mark.index as usize;
-            self.parser = Self::parser(&self.input[self.base..]);
-        }
-        Ok((event, base))
-    }
-}
-
-struct Replay<'a, 's> {
-    events: Events<'a>,
-    keep: Keep<'s>,
-    offset: usize,
-    end: usize,
-    error: bool,
-    done: bool,
-}
-
-enum Collection {
-    Map {
-        entries: Vec<(Id, Id)>,
-        key: Option<Id>,
-    },
-    Seq(Vec<Id>),
-}
-
-struct Open {
-    collection: Collection,
-    start: usize,
-    reserved: Option<Id>,
-    full: bool,
-    retained: bool,
-}
-
-impl Open {
-    fn finish(self) -> Option<Node> {
-        let nonempty = match &self.collection {
-            Collection::Map { entries, .. } => !entries.is_empty(),
-            Collection::Seq(items) => !items.is_empty(),
-        };
-        (self.retained || self.full || nonempty).then_some(match self.collection {
-            Collection::Map { entries, .. } => Node::Map(entries),
-            Collection::Seq(items) => Node::Seq(items),
-        })
-    }
-}
-
-impl Replay<'_, '_> {
-    fn next_doc(&mut self) -> Result<Option<Doc>> {
-        if self.done {
-            return Ok(None);
-        }
-        let mut arena = Arena::default();
-        let mut open: Vec<Open> = Vec::new();
-        let mut names = HashMap::new();
-        let mut root = None;
-
-        loop {
-            let (event, base) = match self.events.read() {
-                Ok(event) => event,
-                Err(err) => {
-                    self.done = true;
-                    if self.error {
-                        return Ok(None);
-                    }
-                    return Err(format!("cannot convert YAML input: {err}"));
-                }
-            };
-            let pos = self.offset + base + event.start_mark.index as usize;
-            let end = self.offset + base + event.end_mark.index as usize;
-            let sequence = matches!(event.data, EventData::SequenceStart { .. });
-            let full = open.last().is_some_and(|frame| frame.full);
-            let retained = match open.last().map(|frame| &frame.collection) {
-                Some(Collection::Map { key: None, .. }) => true,
-                Some(Collection::Map { key: Some(key), .. }) => {
-                    keep_entry(self.keep, arena.get(*key))
-                }
-                _ => self.keep.at(pos),
-            };
-            let child = match event.data {
-                EventData::StreamStart { .. } | EventData::DocumentStart { .. } => continue,
-                EventData::StreamEnd => {
-                    self.done = true;
-                    return Ok(None);
-                }
-                EventData::DocumentEnd { implicit } => {
-                    // EOF on a truncated prefix may synthesize an implicit
-                    // document end. It cannot certify the malformed document.
-                    if self.error && implicit && pos >= self.end {
-                        self.done = true;
-                        return Ok(None);
-                    }
-                    return Ok(Some(Doc { root, arena }));
-                }
-                EventData::Alias { anchor } => {
-                    let Some(&target) = names.get(&anchor) else {
-                        self.done = true;
-                        return Err(format!(
-                            "cannot convert YAML input: unknown alias *{anchor}"
-                        ));
-                    };
-                    (full || retained).then(|| {
-                        arena.insert(Entry {
-                            node: Node::Alias(target),
-                            span: pos..end,
-                            anchored: false,
-                        })
-                    })
-                }
-                EventData::Scalar {
-                    anchor,
-                    tag,
-                    value,
-                    style,
-                    ..
-                } => {
-                    if full || retained || anchor.is_some() {
-                        let node = Node::Scalar(Scalar {
-                            value,
-                            plain: style == ScalarStyle::Plain,
-                            tag,
-                        });
-                        Some(store(&mut arena, &mut names, node, pos..end, anchor))
-                    } else {
-                        None
-                    }
-                }
-                EventData::SequenceStart { anchor, .. }
-                | EventData::MappingStart { anchor, .. } => {
-                    let collection = if sequence {
-                        Collection::Seq(Vec::new())
-                    } else {
-                        Collection::Map {
-                            entries: Vec::new(),
-                            key: None,
-                        }
-                    };
-                    // Bind the name before reading the collection. A
-                    // nested anchor may shadow it and must stay the latest
-                    // binding after this collection closes.
-                    let reserved = anchor.map(|anchor| {
-                        store(
-                            &mut arena,
-                            &mut names,
-                            Node::Seq(Vec::new()),
-                            pos..end,
-                            Some(anchor),
-                        )
-                    });
-                    open.push(Open {
-                        collection,
-                        start: pos,
-                        full: full || reserved.is_some(),
-                        reserved,
-                        retained: if open.is_empty() {
-                            self.keep.invert
-                        } else {
-                            retained
-                        },
-                    });
-                    continue;
-                }
-                EventData::SequenceEnd | EventData::MappingEnd => {
-                    let frame = open.pop().expect("balanced events");
-                    let reserved = frame.reserved;
-                    let span = frame.start..end;
-                    frame.finish().map(|node| {
-                        let entry = Entry {
-                            node,
-                            span,
-                            anchored: reserved.is_some(),
-                        };
-                        if let Some(id) = reserved {
-                            arena.entries[id] = Some(entry);
-                            id
-                        } else {
-                            arena.insert(entry)
-                        }
-                    })
-                }
-            };
-
-            match open.last_mut().map(|frame| &mut frame.collection) {
-                Some(Collection::Map { entries, key }) => {
-                    if let Some(key) = key.take() {
-                        if let Some(value) = child {
-                            entries.push((key, value));
-                        } else {
-                            arena.remove_key(key);
-                        }
-                    } else {
-                        *key =
-                            Some(child.expect("mapping keys are available until their value ends"));
-                    }
-                }
-                Some(Collection::Seq(items)) => items.extend(child),
-                None => root = child,
-            }
-        }
+        docs: converter.docs.into_iter(),
+        error: converter.failed,
+        multiple: converter.documents > 1,
+        keep: std::marker::PhantomData,
     }
 }
 
@@ -427,168 +152,729 @@ pub(super) fn restart(input: &[u8], error: usize) -> Option<usize> {
     None
 }
 
-fn store(
-    arena: &mut Arena,
-    names: &mut HashMap<String, Id>,
-    node: Node,
-    span: Range<usize>,
-    anchor: Option<String>,
-) -> Id {
-    let id = arena.insert(Entry {
-        node,
-        span,
-        anchored: anchor.is_some(),
-    });
-    if let Some(anchor) = anchor {
-        names.insert(anchor, id);
+/// Is the innermost open member kept? The first member of a document is its
+/// root node: a root collection is kept only with `-v`; a root scalar is
+/// tested at its own position.
+fn kept(keep: Keep<'_>, members: &[bool], role: Role, start: usize, collection: bool) -> bool {
+    match role {
+        Role::Root if collection => keep.invert,
+        Role::Root => keep.at(start),
+        _ => members.last().copied().unwrap_or(false),
     }
-    id
 }
 
-fn keep_entry(keep: Keep<'_>, key: &Entry) -> bool {
-    keep.at(key.span.start)
-        || (!keep.invert
-            && matches!(key.node, Node::Map(_) | Node::Seq(_))
-            && keep
-                .next(key.span.start)
-                .is_some_and(|span| span.start < key.span.end))
+// ---------------------------------------------------------------------------
+// Pass 1: the anchored nodes that the output needs.
+
+struct Scan<'a, 'k> {
+    keep: Keep<'k>,
+    members: Vec<bool>,
+    names: HashMap<&'a [u8], usize>,
+    /// For each anchored node (by its number in the stream): its source
+    /// range (the end is `usize::MAX` while it is open).
+    spans: Vec<(usize, usize)>,
+    /// For each open collection: the number of its anchor.
+    open: Vec<Option<usize>>,
+    /// Each alias: its position and the number of its anchored node.
+    aliases: Vec<(usize, Option<usize>)>,
+    needed: Vec<bool>,
 }
 
-struct Converter<'d, 's> {
-    arena: &'d Arena,
-    keep: Keep<'s>,
-    budget: usize,
+impl<'a> Scan<'a, '_> {
+    fn bind(&mut self, props: Props<'a>, start: usize, end: usize) -> Option<usize> {
+        let name = props.anchor?;
+        let id = self.spans.len();
+        self.spans.push((start, end));
+        self.needed.push(false);
+        self.names.insert(name, id);
+        Some(id)
+    }
 }
 
-impl Converter<'_, '_> {
-    fn target(&self, id: Id) -> &Node {
-        match self.arena.get(id).node {
-            Node::Alias(target) => &self.arena.get(target).node,
-            ref node => node,
+impl<'a> Events<'a> for Scan<'a, '_> {
+    fn document_start(&mut self) {
+        self.names.clear();
+        self.members.clear();
+        self.open.clear();
+    }
+    fn member_open(&mut self, start: usize) {
+        let kept = !self.members.is_empty() && self.keep.at(start);
+        self.members.push(kept);
+    }
+    fn member_close(&mut self) {
+        self.members.pop();
+    }
+    fn collection_start(&mut self, _: Role, _: bool, props: Props<'a>, start: usize) {
+        let id = self.bind(props, start, usize::MAX);
+        self.open.push(id);
+    }
+    fn collection_end(&mut self, end: usize) {
+        if let Some(Some(id)) = self.open.pop() {
+            self.spans[id].1 = end;
+        }
+    }
+    fn scalar(&mut self, _: Role, props: Props<'a>, scalar: ScalarRef<'a>) {
+        let span = scalar.span();
+        self.bind(props, span.start, span.end);
+    }
+    fn empty(&mut self, _: Role, props: Props<'a>, at: usize) {
+        self.bind(props, at, at);
+    }
+    fn alias(&mut self, role: Role, name: &'a [u8], span: std::ops::Range<usize>) {
+        let id = self.names.get(name).copied();
+        // A key alias is needed if its entry is in the output: keep it.
+        let out = role == Role::Key || kept(self.keep, &self.members, role, span.start, false);
+        if let (true, Some(id)) = (out, id) {
+            self.needed[id] = true;
+        }
+        self.aliases.push((span.start, id));
+    }
+}
+
+/// For each anchored node of the stream: does the output need it? An alias
+/// in the output needs its anchored node, and so do the aliases inside a
+/// needed anchored node.
+fn needed_anchors(doc: &[u8], keep: Keep<'_>) -> Vec<bool> {
+    let scan = Scan {
+        keep,
+        members: Vec::new(),
+        names: HashMap::new(),
+        spans: Vec::new(),
+        open: Vec::new(),
+        aliases: Vec::new(),
+        needed: Vec::new(),
+    };
+    let (scan, _) = yaml::events(doc, scan);
+    let Scan {
+        spans,
+        aliases,
+        mut needed,
+        ..
+    } = scan;
+    let mut work: Vec<usize> = (0..needed.len()).filter(|&i| needed[i]).collect();
+    // The next alias not yet seen at or after each index (path halving), so
+    // each alias is visited once, also in nested anchored nodes.
+    let mut next: Vec<usize> = (0..=aliases.len()).collect();
+    let find = |next: &mut Vec<usize>, mut i: usize| {
+        while next[i] != i {
+            next[i] = next[next[i]];
+            i = next[i];
+        }
+        i
+    };
+    while let Some(id) = work.pop() {
+        let (start, end) = spans[id];
+        let mut i = find(&mut next, aliases.partition_point(|a| a.0 < start));
+        while i < aliases.len() && aliases[i].0 < end {
+            next[i] = i + 1;
+            if let Some(target) = aliases[i].1
+                && !needed[target]
+            {
+                needed[target] = true;
+                work.push(target);
+            }
+            i = find(&mut next, i + 1);
+        }
+    }
+    needed
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2: the output.
+
+/// The children of a collection under construction.
+enum Acc<'a> {
+    Map(Fields<'a>),
+    Seq(Vec<Value<'a>>),
+}
+
+impl<'a> Acc<'a> {
+    fn new(map: bool) -> Self {
+        if map {
+            Acc::Map(Vec::new())
+        } else {
+            Acc::Seq(Vec::new())
+        }
+    }
+    fn value(self) -> Value<'a> {
+        match self {
+            Acc::Map(fields) => Value::Object(fields),
+            Acc::Seq(items) => Value::Array(items),
+        }
+    }
+}
+
+/// The key of the current entry of a mapping.
+#[derive(Clone, Copy)]
+enum Key<'a> {
+    None,
+    Scalar(ScalarRef<'a>),
+    Empty,
+    /// An alias key: its anchored node, and the alias position.
+    Alias(Option<usize>, usize),
+    /// A collection key, at its position.
+    Collection(usize),
+}
+
+struct Frame<'a> {
+    map: bool,
+    role: Role,
+    /// The position of the collection.
+    start: usize,
+    /// The position of the collection key that the collection is in.
+    key_start: usize,
+    /// The collection is in the output even if no child is.
+    keep: bool,
+    /// The collection is a key or inside one.
+    in_key: bool,
+    /// The number of its anchor, if an alias needs the node.
+    anchor: Option<usize>,
+    /// The output children (made when the first one comes).
+    out: Option<Acc<'a>>,
+    /// All children, while the node or a node around it is recorded for an
+    /// alias.
+    rec: Option<Acc<'a>>,
+    key: Key<'a>,
+}
+
+/// A recorded anchored node, and the text of a scalar (for a key alias).
+struct Stored<'a> {
+    value: Value<'a>,
+    text: Option<Cow<'a, str>>,
+}
+
+struct Converter<'a, 'k> {
+    input: &'a [u8],
+    keep: Keep<'k>,
+    needed: Vec<bool>,
+    /// The input ends at a syntax error.
+    error: bool,
+    members: Vec<bool>,
+    frames: Vec<Frame<'a>>,
+    names: HashMap<&'a [u8], usize>,
+    next_anchor: usize,
+    store: HashMap<usize, Stored<'a>>,
+    /// The `%TAG` directives of the document.
+    prefixes: Vec<(&'a [u8], &'a [u8])>,
+    root: Option<Value<'a>>,
+    docs: Vec<Value<'a>>,
+    /// The documents of the input.
+    documents: usize,
+    /// The nodes and the bytes that aliases copied in this document.
+    copied: (usize, usize),
+    /// The position of the alias that is copied.
+    copy_at: usize,
+    buf: Vec<u8>,
+    failed: Option<Failure>,
+}
+
+impl<'a> Converter<'a, '_> {
+    fn fail(&mut self, offset: Option<usize>, message: &str) {
+        if self.failed.is_none() {
+            self.failed = Some(Failure {
+                offset,
+                message: message.to_string(),
+            });
         }
     }
 
-    fn root<'a>(&mut self, root: Option<Id>) -> Result<Option<Value<'a>>> {
-        let Some(root) = root else { return Ok(None) };
-        let keep = match self.target(root) {
-            Node::Scalar(s) if s.plain && s.tag.is_none() && s.value.is_empty() => return Ok(None),
-            Node::Map(_) | Node::Seq(_) => self.keep.invert,
-            _ => self.keep.at(self.arena.get(root).span.start),
+    /// The offset of a part of the input.
+    fn offset(&self, part: &[u8]) -> usize {
+        part.as_ptr() as usize - self.input.as_ptr() as usize
+    }
+
+    /// Fails on a core tag that does not fit its node.
+    fn misfit(&mut self, tag: Option<&[u8]>) {
+        let tag = tag.unwrap_or_default();
+        let message = format!(
+            "cannot convert YAML input: the node does not fit its tag {}",
+            String::from_utf8_lossy(tag)
+        );
+        let at = self.offset(tag);
+        self.fail(Some(at), &message);
+    }
+
+    /// The typed value of a scalar, or a failure if its core tag does not
+    /// fit.
+    fn typed(
+        &mut self,
+        text: Cow<'a, str>,
+        plain: bool,
+        tag: Option<&'a [u8]>,
+    ) -> Option<Value<'a>> {
+        let value = typed(text, plain, self.tag(tag));
+        if value.is_none() {
+            self.misfit(tag);
+        }
+        value
+    }
+
+    /// Binds an anchor (all of them, so the numbers agree with pass 1).
+    /// Returns its number if the output needs the node.
+    fn bind(&mut self, props: Props<'a>) -> Option<usize> {
+        let name = props.anchor?;
+        let id = self.next_anchor;
+        self.next_anchor += 1;
+        self.names.insert(name, id);
+        self.needed.get(id).copied().unwrap_or(false).then_some(id)
+    }
+
+    fn recording(&self) -> bool {
+        self.frames.last().is_some_and(|f| f.rec.is_some())
+    }
+
+    fn kept(&self, role: Role, start: usize, collection: bool) -> bool {
+        kept(self.keep, &self.members, role, start, collection)
+    }
+
+    fn text(&mut self, scalar: ScalarRef<'a>) -> Cow<'a, str> {
+        match scalar.text(&mut self.buf) {
+            Text::Input(t) => match std::str::from_utf8(t) {
+                Ok(t) => Cow::Borrowed(t),
+                Err(_) => String::from_utf8_lossy(t).into_owned().into(),
+            },
+            Text::Buf(t) => String::from_utf8_lossy(t).into_owned().into(),
+        }
+    }
+
+    /// The resolved tag of a node: `None` without a tag, `Some("")` for
+    /// the non-specific tag `!`.
+    fn tag(&self, tag: Option<&[u8]>) -> Option<String> {
+        let tag = tag?;
+        let text = String::from_utf8_lossy(tag);
+        if text == "!" {
+            return Some(String::new());
+        }
+        if let Some(uri) = text.strip_prefix("!<").and_then(|t| t.strip_suffix('>')) {
+            return Some(uri.to_string());
+        }
+        let split = text[1..].find('!').map_or(1, |i| i + 2);
+        let (handle, suffix) = text.split_at(split);
+        let prefix = self
+            .prefixes
+            .iter()
+            .find(|(h, _)| *h == handle.as_bytes())
+            .map(|(_, p)| String::from_utf8_lossy(p).into_owned())
+            .unwrap_or_else(|| if handle == "!!" { CORE } else { "!" }.to_string());
+        Some(format!("{prefix}{suffix}"))
+    }
+
+    /// Checks the depth of a value that is given to the open collection.
+    fn deep(&mut self) -> bool {
+        if self.frames.len() >= MAX_DEPTH {
+            self.fail(None, TOO_DEEP);
+            return true;
+        }
+        false
+    }
+
+    /// The text of the key of the current entry of the innermost mapping.
+    fn key_text(&mut self, key: Key<'a>) -> Option<String> {
+        let text = match key {
+            Key::Scalar(s) => self.text(s).into_owned(),
+            Key::Empty | Key::None => String::new(),
+            Key::Alias(id, at) => match id.and_then(|id| self.store.get(&id)) {
+                Some(Stored {
+                    text: Some(text), ..
+                }) => text.to_string(),
+                Some(_) => {
+                    self.fail(Some(at), COLLECTION_KEY);
+                    return None;
+                }
+                None => {
+                    self.fail(Some(at), OWN_NODE);
+                    return None;
+                }
+            },
+            Key::Collection(at) => {
+                self.fail(Some(at), COLLECTION_KEY);
+                return None;
+            }
         };
-        self.node(root, keep, 0)
+        Some(text)
     }
 
-    fn node<'a>(&mut self, id: Id, keep: bool, depth: usize) -> Result<Option<Value<'a>>> {
-        let entry = self.arena.get(id);
-        if !keep
-            && (self.keep.invert
-                || self
-                    .keep
-                    .next(entry.span.start)
-                    .is_none_or(|next| next.start >= entry.span.end))
+    /// Gives a finished node to its parent: `out` for the output, `rec` for
+    /// a recorded node around it.
+    fn put(&mut self, role: Role, out: Option<Value<'a>>, rec: Option<Value<'a>>) {
+        if self.frames.is_empty() {
+            if role == Role::Root {
+                self.root = out;
+            }
+            return;
+        }
+        if (out.is_some() || rec.is_some()) && self.deep() {
+            return;
+        }
+        let frame = self.frames.last_mut().expect("not empty");
+        if out.is_some() && frame.in_key {
+            let at = frame.key_start;
+            self.fail(Some(at), COLLECTION_KEY);
+            return;
+        }
+        if !frame.map {
+            if let Some(v) = out
+                && let Acc::Seq(items) = frame.out.get_or_insert_with(|| Acc::new(false))
+            {
+                items.push(v);
+            }
+            if let (Some(v), Some(Acc::Seq(items))) = (rec, frame.rec.as_mut()) {
+                items.push(v);
+            }
+            return;
+        }
+        let key = std::mem::replace(&mut frame.key, Key::None);
+        if out.is_none() && rec.is_none() {
+            return;
+        }
+        let Some(text) = self.key_text(key) else {
+            return;
+        };
+        let frame = self.frames.last_mut().expect("not empty");
+        if let Some(v) = rec
+            && let Some(Acc::Map(fields)) = frame.rec.as_mut()
         {
-            return Ok(None);
+            fields.push((text.clone(), v));
         }
-        if depth > MAX_DEPTH {
-            return Err(TOO_DEEP.into());
-        }
-
-        match &entry.node {
-            Node::Alias(target) => {
-                if keep {
-                    self.whole(*target, depth).map(Some)
-                } else {
-                    Ok(None)
-                }
-            }
-            Node::Map(entries) => {
-                let mut fields: Fields<'a> = Vec::new();
-                for &(key, value) in entries {
-                    let keep_entry = keep_entry(self.keep, self.arena.get(key));
-                    if let Some(value) = self.node(value, keep_entry, depth + 1)? {
-                        fields.push((self.key(key)?, value));
-                    }
-                }
-                Ok((!fields.is_empty() || keep).then_some(Value::Object(fields)))
-            }
-            Node::Seq(items) => {
-                let mut values = Vec::new();
-                for &item in items {
-                    if let Some(value) = self.node(
-                        item,
-                        self.keep.at(self.arena.get(item).span.start),
-                        depth + 1,
-                    )? {
-                        values.push(value);
-                    }
-                }
-                Ok((!values.is_empty() || keep).then_some(Value::Array(values)))
-            }
-            Node::Scalar(s) => Ok(keep.then(|| scalar(s))),
+        if let Some(v) = out
+            && let Acc::Map(fields) = frame.out.get_or_insert_with(|| Acc::new(true))
+        {
+            fields.push((text, v));
         }
     }
 
-    fn whole<'a>(&mut self, id: Id, depth: usize) -> Result<Value<'a>> {
-        if depth > MAX_DEPTH {
-            return Err(TOO_DEEP.into());
+    /// Gives a finished leaf (a scalar, or an empty node) to its parent,
+    /// and stores it if an alias needs it.
+    fn leaf(
+        &mut self,
+        role: Role,
+        kept: bool,
+        anchor: Option<usize>,
+        value: Value<'a>,
+        text: Cow<'a, str>,
+    ) {
+        let recording = self.recording();
+        let uses = usize::from(kept) + usize::from(recording) + usize::from(anchor.is_some());
+        if uses == 0 {
+            return;
         }
-        if self.budget == 0 {
-            return Err(
-                "cannot convert YAML input: the aliases make a document that is too large".into(),
+        let mut copies = Vec::with_capacity(uses);
+        for _ in 1..uses {
+            match self.copy(&value, self.frames.len()) {
+                Some(c) => copies.push(c),
+                None => return,
+            }
+        }
+        copies.push(value);
+        if let Some(id) = anchor {
+            let value = copies.pop().expect("one for each use");
+            self.store.insert(
+                id,
+                Stored {
+                    value,
+                    text: Some(text),
+                },
             );
         }
-        self.budget -= 1;
-        // Hold the arena separately so recursion can update only the budget.
-        let arena = self.arena;
-        let node = match arena.get(id).node {
-            Node::Alias(target) => &arena.get(target).node,
-            ref node => node,
-        };
-        Ok(match node {
-            Node::Map(entries) => {
-                let mut fields = Vec::with_capacity(entries.len());
-                for &(key, value) in entries {
-                    fields.push((self.key(key)?, self.whole(value, depth + 1)?));
-                }
-                Value::Object(fields)
-            }
-            Node::Seq(items) => {
-                let mut values = Vec::with_capacity(items.len());
-                for &item in items {
-                    values.push(self.whole(item, depth + 1)?);
-                }
-                Value::Array(values)
-            }
-            Node::Scalar(s) => scalar(s),
-            Node::Alias(_) => unreachable!("an anchor identifies a value, not an alias"),
-        })
+        let rec = if recording { copies.pop() } else { None };
+        let out = if kept { copies.pop() } else { None };
+        self.put(role, out, rec);
     }
 
-    fn key(&self, id: Id) -> Result<String> {
-        match self.target(id) {
-            Node::Scalar(s) => Ok(s.value.clone()),
-            _ => Err("cannot convert YAML input: a key that is a collection".into()),
+    fn set_key(&mut self, key: Key<'a>) {
+        if let Some(frame) = self.frames.last_mut() {
+            frame.key = key;
+        }
+    }
+
+    /// A copy of a recorded value, within the limits of alias expansion.
+    /// `depth`: the depth of the place of the copy.
+    fn copy(&mut self, value: &Value<'a>, depth: usize) -> Option<Value<'a>> {
+        if depth > MAX_DEPTH {
+            self.fail(None, TOO_DEEP);
+            return None;
+        }
+        self.copied.0 += 1;
+        if self.copied.0 > MAX_COPIED_NODES || self.copied.1 > MAX_COPIED_BYTES {
+            let at = self.copy_at;
+            self.fail(Some(at), TOO_LARGE);
+            return None;
+        }
+        Some(match value {
+            Value::Object(fields) => {
+                let mut out = Vec::with_capacity(fields.len());
+                for (k, v) in fields {
+                    self.copied.1 += k.len();
+                    out.push((k.clone(), self.copy(v, depth + 1)?));
+                }
+                Value::Object(out)
+            }
+            Value::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for v in items {
+                    out.push(self.copy(v, depth + 1)?);
+                }
+                Value::Array(out)
+            }
+            Value::String(s) => {
+                self.copied.1 += s.len();
+                Value::String(s.clone())
+            }
+            Value::Number(n) => Value::Number(match n {
+                Number::Json(t) => Number::Json(t),
+                Number::Yaml(t) => Number::Yaml(t.clone()),
+                Number::TomlFloat(t) => Number::TomlFloat(t),
+                Number::TomlInt(t, r) => Number::TomlInt(t, *r),
+            }),
+            Value::Bool(b) => Value::Bool(*b),
+            Value::Null => Value::Null,
+            Value::Date(d) => Value::Date(d),
+        })
+    }
+}
+
+impl<'a> Events<'a> for Converter<'a, '_> {
+    fn document_start(&mut self) {
+        self.documents += 1;
+        self.names.clear();
+        self.store.clear();
+        self.prefixes.clear();
+        self.members.clear();
+        self.frames.clear();
+        self.root = None;
+        self.copied = (0, 0);
+    }
+
+    fn tag_directive(&mut self, handle: &'a [u8], prefix: &'a [u8]) {
+        self.prefixes.push((handle, prefix));
+    }
+
+    fn document_end(&mut self, marked: bool) {
+        // The document that a syntax error ends is not complete.
+        let root = self.root.take();
+        if self.failed.is_none()
+            && (marked || !self.error)
+            && let Some(root) = root
+        {
+            self.docs.push(root);
+        }
+        // Release the anchored nodes of the document.
+        self.store.clear();
+        self.names.clear();
+    }
+
+    fn member_open(&mut self, start: usize) {
+        let kept = !self.members.is_empty() && self.keep.at(start);
+        self.members.push(kept);
+    }
+
+    fn member_close(&mut self) {
+        self.members.pop();
+    }
+
+    fn collection_start(&mut self, role: Role, map: bool, props: Props<'a>, start: usize) {
+        let anchor = self.bind(props);
+        // A core tag must fit the collection; another tag is dropped.
+        if let Some(tag) = self.tag(props.tag)
+            && let Some(core) = tag.strip_prefix(CORE)
+            && (matches!(core, "str" | "null" | "bool" | "int" | "float")
+                || (core == "map" && !map)
+                || (core == "seq" && map))
+        {
+            self.misfit(props.tag);
+        }
+        let keep = self.kept(role, start, true);
+        let parent = self.frames.last();
+        let in_key = role == Role::Key || parent.is_some_and(|f| f.in_key);
+        let key_start = match parent {
+            Some(f) if f.in_key => f.key_start,
+            _ => start,
+        };
+        let rec = (anchor.is_some() || self.recording()).then(|| Acc::new(map));
+        self.frames.push(Frame {
+            map,
+            role,
+            start,
+            key_start,
+            keep,
+            in_key,
+            anchor,
+            out: None,
+            rec,
+            key: Key::None,
+        });
+    }
+
+    fn collection_end(&mut self, _end: usize) {
+        let Some(frame) = self.frames.pop() else {
+            return;
+        };
+        if self.failed.is_some() {
+            return;
+        }
+        let out = match frame.out {
+            Some(acc) => Some(acc.value()),
+            None => frame.keep.then(|| Acc::new(frame.map).value()),
+        };
+        let mut rec = frame.rec.map(Acc::value);
+        if let (Some(id), Some(value)) = (frame.anchor, rec.take()) {
+            if self.recording() {
+                rec = self.copy(&value, self.frames.len());
+                if rec.is_none() {
+                    return;
+                }
+            }
+            self.store.insert(id, Stored { value, text: None });
+        }
+        if frame.role == Role::Key {
+            if out.is_some() {
+                self.fail(Some(frame.start), COLLECTION_KEY);
+            }
+            self.set_key(Key::Collection(frame.start));
+            return;
+        }
+        self.put(frame.role, out, rec);
+    }
+
+    fn scalar(&mut self, role: Role, props: Props<'a>, scalar: ScalarRef<'a>) {
+        if self.failed.is_some() {
+            return;
+        }
+        let anchor = self.bind(props);
+        if role == Role::Key {
+            if let Some(id) = anchor {
+                let text = self.text(scalar);
+                let Some(value) = self.typed(text.clone(), scalar.plain(), props.tag) else {
+                    return;
+                };
+                self.store.insert(
+                    id,
+                    Stored {
+                        value,
+                        text: Some(text),
+                    },
+                );
+            }
+            self.set_key(Key::Scalar(scalar));
+            return;
+        }
+        let kept = self.kept(role, scalar.span().start, false);
+        if !kept && !self.recording() && anchor.is_none() {
+            return;
+        }
+        let text = self.text(scalar);
+        if let Some(value) = self.typed(text.clone(), scalar.plain(), props.tag) {
+            self.leaf(role, kept, anchor, value, text);
+        }
+    }
+
+    fn empty(&mut self, role: Role, props: Props<'a>, at: usize) {
+        if self.failed.is_some() {
+            return;
+        }
+        let anchor = self.bind(props);
+        match role {
+            // An empty document has no value.
+            Role::Root => {}
+            Role::Key => {
+                if let Some(id) = anchor
+                    && let Some(value) = self.typed(Cow::Borrowed(""), true, props.tag)
+                {
+                    let text = Some(Cow::Borrowed(""));
+                    self.store.insert(id, Stored { value, text });
+                }
+                self.set_key(Key::Empty);
+            }
+            _ => {
+                let kept = self.kept(role, at, false);
+                if (kept || self.recording() || anchor.is_some())
+                    && let Some(value) = self.typed(Cow::Borrowed(""), true, props.tag)
+                {
+                    self.leaf(role, kept, anchor, value, Cow::Borrowed(""));
+                }
+            }
+        }
+    }
+
+    fn alias(&mut self, role: Role, name: &'a [u8], span: std::ops::Range<usize>) {
+        if self.failed.is_some() {
+            return;
+        }
+        let id = self.names.get(name).copied();
+        if role == Role::Key {
+            self.set_key(Key::Alias(id, span.start));
+            return;
+        }
+        let kept = self.kept(role, span.start, false);
+        let recording = self.recording();
+        if !kept && !recording {
+            return;
+        }
+        let Some((id, stored)) = id.and_then(|id| self.store.remove(&id).map(|s| (id, s))) else {
+            self.fail(Some(span.start), OWN_NODE);
+            return;
+        };
+        self.copy_at = span.start;
+        let depth = self.frames.len();
+        let out = if kept {
+            self.copy(&stored.value, depth)
+        } else {
+            None
+        };
+        let rec = if recording {
+            self.copy(&stored.value, depth)
+        } else {
+            None
+        };
+        self.store.insert(id, stored);
+        if self.failed.is_none() {
+            self.put(role, out, rec);
         }
     }
 }
 
-/// The typed value of a scalar (YAML 1.2 core schema).
-fn scalar<'a>(s: &Scalar) -> Value<'a> {
-    let tag = s.tag.as_deref().and_then(|t| t.strip_prefix(CORE));
-    let text = s.value.as_str();
-    let resolved = match tag {
+/// The typed value of a scalar (YAML 1.2 core schema), or `None` if its
+/// core tag does not fit the content. `tag`: the resolved tag (`""` for the
+/// non-specific tag `!`). A tag outside the core schema is dropped: the
+/// value is a string.
+fn typed<'a>(text: Cow<'a, str>, plain: bool, tag: Option<String>) -> Option<Value<'a>> {
+    let core = tag.as_deref().and_then(|t| t.strip_prefix(CORE));
+    let resolved = match core {
         Some("str") => None,
-        Some("null") => Some(Value::Null),
-        Some("bool") => core_bool(text),
-        Some("int") => core_int(text),
-        Some("float") => core_float(text).or_else(|| core_int(text)),
-        _ if s.plain && s.tag.is_none() => core_null(text)
-            .or_else(|| core_bool(text))
-            .or_else(|| core_int(text))
-            .or_else(|| core_float(text)),
+        Some("null") => return core_null(&text),
+        Some("bool") => return core_bool(&text),
+        Some("int") => return core_int(&text),
+        Some("float") => {
+            return core_float(&text).or_else(|| {
+                // The core float pattern allows digits only: `1` is 1.0.
+                let digits = text.strip_prefix(['-', '+']).unwrap_or(&text);
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                match core_int(&text) {
+                    Some(Value::Number(Number::Yaml(t))) => {
+                        Some(Value::Number(Number::Yaml(Cow::Owned(format!("{t}.0")))))
+                    }
+                    _ => None,
+                }
+            });
+        }
+        Some("map" | "seq") => return None,
+        _ if tag.is_none() && plain => core_null(&text)
+            .or_else(|| core_bool(&text))
+            .or_else(|| core_int(&text))
+            .or_else(|| core_float(&text)),
         _ => None,
     };
-    resolved.unwrap_or_else(|| Value::String(Cow::Owned(s.value.clone())))
+    Some(match resolved {
+        // A number that is written as JSON writes it: borrow the source.
+        Some(Value::Number(Number::Yaml(Cow::Owned(n)))) => match text {
+            Cow::Borrowed(t) if t == n => Value::Number(Number::Yaml(Cow::Borrowed(t))),
+            _ => Value::Number(Number::Yaml(Cow::Owned(n))),
+        },
+        Some(v) => v,
+        None => Value::String(text),
+    })
 }
 
 fn core_null<'a>(text: &str) -> Option<Value<'a>> {
@@ -627,7 +913,6 @@ fn core_int<'a>(text: &str) -> Option<Value<'a>> {
     }
     let body = body.trim_start_matches('0');
     let body = if body.is_empty() { "0" } else { body };
-    let sign = if body == "0" { "" } else { sign };
     Some(Value::Number(Number::Yaml(Cow::Owned(format!(
         "{sign}{body}"
     )))))
@@ -746,15 +1031,9 @@ mod tests {
             Value::String(s) => format!("{s:?}"),
             _ => "?".into(),
         };
-        let plain = |t: &str| {
-            text(scalar(&Scalar {
-                value: t.into(),
-                plain: true,
-                tag: None,
-            }))
-        };
+        let plain = |t: &str| text(typed(Cow::Owned(t.into()), true, None).unwrap());
         assert_eq!(plain("012"), "12");
-        assert_eq!(plain("-0"), "0");
+        assert_eq!(plain("-0"), "-0");
         assert_eq!(plain("+5"), "5");
         assert_eq!(plain("0x1F"), "31");
         assert_eq!(plain("0o17"), "15");
@@ -774,20 +1053,286 @@ mod tests {
         assert_eq!(plain("."), "\".\"");
         assert_eq!(plain("1e"), "\"1e\"");
         let tagged = |t: &str, tag: &str| {
-            text(scalar(&Scalar {
-                value: t.into(),
-                plain: false,
-                tag: Some(format!("{CORE}{tag}")),
-            }))
+            typed(Cow::Owned(t.into()), false, Some(format!("{CORE}{tag}")))
+                .map_or("error".to_string(), text)
         };
         assert_eq!(tagged("12", "int"), "12");
         assert_eq!(tagged("12", "str"), "\"12\"");
-        assert_eq!(tagged("x", "int"), "\"x\"");
-        let quoted = scalar(&Scalar {
-            value: "12".into(),
-            plain: false,
-            tag: None,
-        });
+        assert_eq!(tagged("x", "int"), "error");
+        assert_eq!(tagged("yes", "bool"), "error");
+        assert_eq!(tagged("x", "null"), "error");
+        assert_eq!(tagged("1", "float"), "1.0");
+        assert_eq!(tagged("-2", "float"), "-2.0");
+        assert_eq!(tagged("0x1", "float"), "error");
+        assert_eq!(tagged("x", "seq"), "error");
+        assert_eq!(tagged("x", "timestamp"), "\"x\"");
+        let quoted = typed(Cow::Borrowed("12"), false, None).unwrap();
         assert_eq!(text(quoted), "\"12\"");
+    }
+
+    use crate::format::{Query, Scope, Selection};
+
+    type Result<T> = std::result::Result<T, String>;
+
+    /// A compact text of a value, for the tests.
+    fn dump(v: &Value<'_>) -> String {
+        match v {
+            Value::Object(fields) => {
+                let f: Vec<String> = fields
+                    .iter()
+                    .map(|(k, v)| format!("{k:?}:{}", dump(v)))
+                    .collect();
+                format!("{{{}}}", f.join(","))
+            }
+            Value::Array(items) => {
+                format!("[{}]", items.iter().map(dump).collect::<Vec<_>>().join(","))
+            }
+            Value::String(s) => format!("{s:?}"),
+            Value::Number(Number::Yaml(t)) => t.to_string(),
+            Value::Number(Number::TomlFloat(t) | Number::Json(t)) => t.to_string(),
+            Value::Number(Number::TomlInt(t, _)) => t.to_string(),
+            Value::Bool(b) => b.to_string(),
+            Value::Null => "null".into(),
+            Value::Date(d) => d.to_string(),
+        }
+    }
+
+    fn select(input: &[u8], is_match: &dyn Fn(&[u8]) -> bool, keys: bool) -> Selection {
+        let q = Query {
+            is_match,
+            keys,
+            values: true,
+            scope: Scope::Own,
+        };
+        crate::yaml::select(input, &q)
+    }
+
+    /// The conversion as `convert` calls it: the prefix before the error.
+    fn convert(input: &[u8], selection: &Selection, invert: bool) -> Result<Vec<String>> {
+        let keep = Keep {
+            members: &selection.members,
+            invert,
+        };
+        let end = selection.error.as_ref().map_or(input.len(), |e| e.offset);
+        prune(&input[..end], keep, selection.error.is_some())
+            .map(|doc| doc.map(|v| dump(&v)).map_err(|f| f.message))
+            .collect()
+    }
+
+    /// Converts the members whose key or value is `pattern` (exactly).
+    fn run(input: &str, pattern: &str) -> Result<Vec<String>> {
+        let is_match = |b: &[u8]| b == pattern.as_bytes();
+        let selection = select(input.as_bytes(), &is_match, true);
+        convert(input.as_bytes(), &selection, false)
+    }
+
+    fn ok(input: &str, pattern: &str) -> Vec<String> {
+        run(input, pattern).unwrap_or_else(|e| panic!("{input:?}: {e}"))
+    }
+
+    #[test]
+    fn review_reproductions() {
+        // A NEL is content: the converted value is the text the pattern sees.
+        assert_eq!(
+            ok("v: \"a\u{85}b\"\n", "a\u{85}b"),
+            ["{\"v\":\"a\\u{85}b\"}"]
+        );
+        // An anchor is bound at its node: the inner `&x` is the latest one.
+        assert_eq!(
+            ok("a: &x [ &x inner ]\nb: *x\n", "b"),
+            ["{\"b\":\"inner\"}"]
+        );
+        assert_eq!(ok("a: &x [1, 2]\nb: *x\n", "b"), ["{\"b\":[1,2]}"]);
+        // A selection inside a complex key needs that key: a clear error.
+        let e = run("? [a, b]\n: val\n", "a").unwrap_err();
+        assert!(e.contains("key that is a collection"), "{e}");
+        assert!(run("? [a, b]\n: val\nc: d\n", "d").is_ok());
+        // A document with a syntax error gives no document.
+        assert_eq!(ok("ok: yes\nbad: [@", "ok"), Vec::<String>::new());
+        assert_eq!(ok("ok: 1\n---\nok: 2\nbad: [@", "ok"), ["{\"ok\":1}"]);
+        assert_eq!(ok("ok: 1\n...\n\u{1}", "ok"), ["{\"ok\":1}"]);
+        assert_eq!(ok("ok: 1\n\u{1}", "ok"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn aliases_merge_keys_and_tags() {
+        assert_eq!(
+            ok("a: &a {x: 1}\nb:\n  <<: *a\n  y: 2\n", "b"),
+            ["{\"b\":{\"<<\":{\"x\":1},\"y\":2}}"]
+        );
+        // An alias as a key: the text of the anchored scalar.
+        assert_eq!(ok("&k 012: a\n*k : b\n", "b"), ["{\"012\":\"b\"}"]);
+        // Nested aliases inside an omitted anchored node.
+        assert_eq!(
+            ok("x: &p [1, &q {r: 2}]\ny: &s [*p, *q]\nz: *s\n", "z"),
+            ["{\"z\":[[1,{\"r\":2}],{\"r\":2}]}"]
+        );
+        // An alias inside its own anchored node.
+        let e = run("a: &a [b, *a]\n", "a").unwrap_err();
+        assert!(e.contains("own anchored node"), "{e}");
+        // Core schema and tags, %TAG, the non-specific tag.
+        assert_eq!(
+            ok(
+                "t: [!!str 12, !!int \"7\", ! 12, 0x1F, ~, !!str , !!float 1]\n",
+                "t"
+            ),
+            ["{\"t\":[\"12\",7,\"12\",31,null,\"\",1.0]}"]
+        );
+        assert_eq!(
+            ok("%TAG !e! tag:yaml.org,2002:\n---\nt: !e!int \"5\"\n", "t"),
+            ["{\"t\":5}"]
+        );
+        // A root scalar.
+        assert_eq!(ok("--- &a !!int 3\n", "3"), ["3"]);
+    }
+
+    #[test]
+    fn nested_aliases_fail_fast() {
+        let mut laughs = String::from("a: &a [x, x, x, x, x, x, x, x, x, x]\n");
+        for i in 1..12u8 {
+            let (name, prev) = (char::from(b'a' + i), char::from(b'a' + i - 1));
+            let items = vec![format!("*{prev}"); 10].join(", ");
+            laughs.push_str(&format!("{name}: &{name} [{items}]\n"));
+        }
+        laughs.push_str("hit: *l\n");
+        let t = std::time::Instant::now();
+        let e = run(&laughs, "hit").unwrap_err();
+        assert!(e.contains("too large"), "{e}");
+        assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
+        // Not selected: no expansion at all.
+        assert_eq!(ok(&format!("{laughs}zz: v\n"), "zz"), ["{\"zz\":\"v\"}"]);
+    }
+
+    #[test]
+    fn invert_and_omitted_nodes() {
+        let invert = |input: &str, pattern: &str| {
+            let is_match = |b: &[u8]| b == pattern.as_bytes();
+            let selection = select(input.as_bytes(), &is_match, true);
+            convert(input.as_bytes(), &selection, true).unwrap()
+        };
+        assert_eq!(invert("a: 1\nb: [2, 3]\n", "2"), ["{\"a\":1,\"b\":[3]}"]);
+        assert_eq!(invert("a: 1\n", "a"), ["{}"]);
+        // Deep omitted nesting is not built.
+        let deep = format!("a: 1\nb: {}x{}\n", "[".repeat(5000), "]".repeat(5000));
+        assert_eq!(ok(&deep, "a"), ["{\"a\":1}"]);
+        assert!(run(&deep, "x").unwrap_err().contains("deeply"));
+    }
+
+    fn suite() -> Vec<(String, bool, Vec<u8>)> {
+        let data = include_bytes!("../../tests/data/yaml-test-suite.txt");
+        // No input has a CR: undo a CRLF conversion of the checkout.
+        let text = String::from_utf8_lossy(data).replace("\r\n", "\n");
+        let mut rest = text.as_str();
+        let mut cases = Vec::new();
+        while let Some((line, after)) = rest.split_once('\n') {
+            rest = after;
+            let Some(head) = line.strip_prefix("=== ") else {
+                continue;
+            };
+            let words: Vec<&str> = head.split(' ').collect();
+            let len: usize = words[2].parse().unwrap();
+            cases.push((
+                words[0].to_string(),
+                words[1] == "error",
+                rest.as_bytes()[..len].to_vec(),
+            ));
+            rest = &rest[len + 1..];
+        }
+        cases
+    }
+
+    /// The string values (and keys) of a converted value.
+    fn strings<'v>(v: &'v Value<'_>, out: &mut Vec<&'v str>) {
+        match v {
+            Value::Object(fields) => {
+                for (k, v) in fields {
+                    out.push(k);
+                    strings(v, out);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|v| strings(v, out)),
+            Value::String(s) => out.push(s),
+            _ => {}
+        }
+    }
+
+    /// Each valid case of the YAML test suite converts (only a selected
+    /// collection key is an error), with and without -v, and each converted
+    /// string is a text that the pattern sees. Invalid cases do not panic.
+    #[test]
+    fn yaml_test_suite_converts() {
+        let all = |_: &[u8]| true;
+        let mut errors = Vec::new();
+        for (id, invalid, input) in suite() {
+            let selection = select(&input, &all, true);
+            for invert in [false, true] {
+                let keep = Keep {
+                    members: &selection.members,
+                    invert,
+                };
+                let end = selection.error.as_ref().map_or(input.len(), |e| e.offset);
+                let docs: Result<Vec<Value<'_>>> =
+                    prune(&input[..end], keep, selection.error.is_some())
+                        .map(|doc| doc.map_err(|f| f.message))
+                        .collect();
+                match docs {
+                    Err(e) if invalid || e == COLLECTION_KEY => {}
+                    Err(e) => errors.push(format!("{id}: {e}")),
+                    Ok(docs) if invalid => assert!(docs.is_empty() || selection.error.is_some()),
+                    Ok(docs) => {
+                        let mut seen = Vec::new();
+                        docs.iter().for_each(|d| strings(d, &mut seen));
+                        for text in seen {
+                            let exact = |b: &[u8]| b == text.as_bytes();
+                            if select(&input, &exact, true).hits.is_empty() {
+                                errors
+                                    .push(format!("{id}: {text:?} is not a text the pattern sees"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// Damaged suite inputs: no panic, and no document after the error.
+    #[test]
+    fn damaged_inputs_do_not_panic() {
+        let cases = suite();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        const BYTES: &[u8] = b":-?[]{},#&*!|>'\"%@ \n\t\xc2\x85\xffx";
+        let rounds = std::env::var("SECT_YAML_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4000);
+        for _ in 0..rounds {
+            let (_, _, base) = &cases[next() as usize % cases.len()];
+            let mut input = base.clone();
+            for _ in 0..1 + next() % 3 {
+                let at = next() as usize % (input.len() + 1);
+                let byte = BYTES[next() as usize % BYTES.len()];
+                match next() % 4 {
+                    0 => input.truncate(at),
+                    1 if at < input.len() => input[at] = byte,
+                    2 => input.insert(at, byte),
+                    _ if at < input.len() => {
+                        input.remove(at);
+                    }
+                    _ => {}
+                }
+            }
+            let pattern = |b: &[u8]| b.len().is_multiple_of(2);
+            let selection = select(&input, &pattern, true);
+            for invert in [false, true] {
+                let _ = convert(&input, &selection, invert);
+            }
+        }
     }
 }

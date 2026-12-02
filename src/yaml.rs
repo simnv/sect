@@ -77,6 +77,117 @@ use scanner::{Kind, NONE, Scanner, Token};
 
 /// Selects the members of a YAML stream that match the query.
 pub fn select(input: &[u8], query: &Query<'_>) -> Selection {
+    run(input, query, NoEvents).0
+}
+
+/// Parses a YAML stream and gives its events to `events`: the same scanner,
+/// parser and decoded text as [`select`]. The error is the one that
+/// [`select`] reports; the events stop there.
+pub(crate) fn events<'a, E: Events<'a>>(input: &'a [u8], events: E) -> (E, Option<FormatError>) {
+    let never = |_: &[u8]| false;
+    let query = Query {
+        is_match: &never,
+        keys: false,
+        values: false,
+        scope: Scope::Own,
+    };
+    let (selection, events) = run(input, &query, events);
+    (events, selection.error)
+}
+
+/// The place of a node in its parent.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Role {
+    /// The root node of a document.
+    Root,
+    /// A mapping key.
+    Key,
+    /// A mapping value.
+    Value,
+    /// A sequence item.
+    Item,
+}
+
+/// The anchor name (without `&`) and the tag (the source text, with `!`)
+/// of a node.
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct Props<'a> {
+    pub anchor: Option<&'a [u8]>,
+    pub tag: Option<&'a [u8]>,
+}
+
+/// A scalar of an event. Its text is decoded only on request.
+#[derive(Clone, Copy)]
+pub(crate) struct ScalarRef<'a> {
+    input: &'a [u8],
+    token: Token,
+}
+
+/// The decoded text of a scalar: a part of the input, or a buffer.
+pub(crate) enum Text<'a, 'b> {
+    Input(&'a [u8]),
+    Buf(&'b [u8]),
+}
+
+impl<'a> ScalarRef<'a> {
+    /// The source range of the scalar token.
+    pub fn span(&self) -> Range<usize> {
+        self.token.start..self.token.end
+    }
+
+    /// A plain scalar (the core schema resolves its type).
+    pub fn plain(&self) -> bool {
+        self.token.kind == Kind::Plain
+    }
+
+    /// The text that the matcher of [`select`] gets for this scalar.
+    pub fn text<'b>(&self, buf: &'b mut Vec<u8>) -> Text<'a, 'b>
+    where
+        'a: 'b,
+    {
+        let t = self.token;
+        match t.kind {
+            Kind::Plain if t.simple => Text::Input(&self.input[t.start..t.end]),
+            Kind::Single | Kind::Double if t.simple => {
+                Text::Input(&self.input[t.start + 1..t.end - 1])
+            }
+            _ => Text::Buf(decode(self.input, t, buf)),
+        }
+    }
+}
+
+/// The events of a parse, in source order. A document gives
+/// `document_start`, then its `%TAG` directives, then its root node, then
+/// `document_end` (only if the document is complete). A collection gives
+/// `collection_start`, its nodes, `collection_end`. The members of
+/// [`select`] (mapping entries and sequence items, and the root node) give
+/// `member_open` at their first token and `member_close`; the nodes of a
+/// member come between them. An anchor is bound at the event of its node,
+/// before the nodes inside it.
+pub(crate) trait Events<'a> {
+    fn document_start(&mut self) {}
+    fn tag_directive(&mut self, _handle: &'a [u8], _prefix: &'a [u8]) {}
+    /// `marked`: the document ends at `...` or `---` (not at the end of the
+    /// input).
+    fn document_end(&mut self, _marked: bool) {}
+    fn member_open(&mut self, _start: usize) {}
+    fn member_close(&mut self) {}
+    fn collection_start(&mut self, _role: Role, _map: bool, _props: Props<'a>, _start: usize) {}
+    /// `end`: the end of the last token of the collection.
+    fn collection_end(&mut self, _end: usize) {}
+    fn scalar(&mut self, _role: Role, _props: Props<'a>, _scalar: ScalarRef<'a>) {}
+    /// An empty node (`key:`), at the zero-width position of its hit.
+    fn empty(&mut self, _role: Role, _props: Props<'a>, _at: usize) {}
+    /// An alias: the anchor name (without `*`) and the token range.
+    fn alias(&mut self, _role: Role, _name: &'a [u8], _span: Range<usize>) {}
+}
+
+/// No events: [`select`].
+struct NoEvents;
+
+impl Events<'_> for NoEvents {}
+
+fn run<'a, E: Events<'a>>(input: &'a [u8], query: &Query<'_>, ev: E) -> (Selection, E) {
     // YAML is Unicode text. The parser stops at the first byte that is not
     // UTF-8, so the members before it are still found.
     let (mut valid, mut bad) = match std::str::from_utf8(input) {
@@ -104,6 +215,7 @@ pub fn select(input: &[u8], query: &Query<'_>) -> Selection {
             last_end: 0,
             tail: (NONE, NONE, 0),
             buf: Vec::new(),
+            ev,
         },
     };
     // A scanner error with tokens in the queue comes after these tokens: it
@@ -119,6 +231,7 @@ pub fn select(input: &[u8], query: &Query<'_>) -> Selection {
     let Selector {
         mut members,
         mut hits,
+        ev,
         ..
     } = parser.sel;
     if let Some(e) = &error {
@@ -131,27 +244,15 @@ pub fn select(input: &[u8], query: &Query<'_>) -> Selection {
             i < members.len() && members[i].start <= h.start
         });
     }
-    Selection {
+    let selection = Selection {
         members,
         hits,
         error: error.map(|e| FormatError {
             offset: e.offset,
             message: e.msg.to_string(),
         }),
-    }
-}
-
-/// The place of a node.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Role {
-    /// The root node of a document.
-    Root,
-    /// A mapping key.
-    Key,
-    /// A mapping value.
-    Value,
-    /// A sequence item.
-    Item,
+    };
+    (selection, ev)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -189,7 +290,7 @@ struct Open {
 }
 
 /// Collects the result while the parser runs.
-struct Selector<'a, 'q> {
+struct Selector<'a, 'q, E> {
     query: &'q Query<'q>,
     input: &'a [u8],
     /// The open members, outermost first. Index 0 is the root node of the
@@ -205,15 +306,17 @@ struct Selector<'a, 'q> {
     tail: (usize, usize, usize),
     /// The decoded text of the scalar under test.
     buf: Vec<u8>,
+    ev: E,
 }
 
-impl Selector<'_, '_> {
+impl<'a, E: Events<'a>> Selector<'a, '_, E> {
     fn open(&mut self, start: usize) {
         self.open_at(start, NONE);
     }
 
     /// Opens a block member whose key or `-` is at the column `col`.
     fn open_at(&mut self, start: usize, col: usize) {
+        self.ev.member_open(start);
         self.open.push(Open {
             start,
             col,
@@ -224,6 +327,7 @@ impl Selector<'_, '_> {
     #[inline]
     fn close(&mut self) {
         let Some(m) = self.open.pop() else { return };
+        self.ev.member_close();
         if m.selected && self.last_end > m.start {
             self.close_selected(m);
         }
@@ -329,7 +433,7 @@ impl Selector<'_, '_> {
     }
 }
 
-struct Parser<'a, 'q> {
+struct Parser<'a, 'q, E> {
     sc: Scanner<'a>,
     input: &'a [u8],
     /// The length of the valid prefix of the input: UTF-8 with only the
@@ -339,14 +443,14 @@ struct Parser<'a, 'q> {
     bad: &'static str,
     state: State,
     states: Vec<State>,
-    sel: Selector<'a, 'q>,
+    sel: Selector<'a, 'q, E>,
     /// The tag handles of the `%TAG` directives of this document.
     handles: Vec<&'a [u8]>,
     /// The anchor names of this document, for the check of aliases.
     anchors: HashSet<&'a [u8]>,
 }
 
-impl Parser<'_, '_> {
+impl<'a, E: Events<'a>> Parser<'a, '_, E> {
     fn run(&mut self) -> Result<()> {
         loop {
             match self.state {
@@ -370,6 +474,7 @@ impl Parser<'_, '_> {
                 // The pair ends; the next entry closes the item.
                 State::FlowSequenceEntryMappingEnd => {
                     self.sel.close();
+                    self.sel.ev.collection_end(self.sel.last_end);
                     self.state = State::FlowSequenceEntry;
                 }
                 State::FlowMappingFirstKey => self.flow_mapping_key(true)?,
@@ -434,6 +539,7 @@ impl Parser<'_, '_> {
             _ if implicit => {
                 self.handles.clear();
                 self.anchors.clear();
+                self.sel.ev.document_start();
                 self.states.push(State::DocumentEnd);
                 self.state = State::BlockNode;
             }
@@ -446,6 +552,7 @@ impl Parser<'_, '_> {
         let mut version = false;
         self.handles.clear();
         self.anchors.clear();
+        self.sel.ev.document_start();
         let mut t = self.peek()?;
         while t.kind == Kind::Directive {
             let mut words = self.input[t.start..t.end]
@@ -463,6 +570,9 @@ impl Parser<'_, '_> {
                     return err(t.start, "a second %TAG directive for one handle");
                 }
                 self.handles.push(handle);
+                self.sel
+                    .ev
+                    .tag_directive(handle, words.next().unwrap_or_default());
             }
             self.take(t);
             t = self.peek()?;
@@ -503,12 +613,13 @@ impl Parser<'_, '_> {
             }
         }
         if t.kind == Kind::DocEnd {
+            self.sel.ev.document_end(true);
             self.take(t);
             self.state = State::ImplicitDocumentStart;
             return Ok(());
         }
         match t.kind {
-            Kind::DocStart | Kind::StreamEnd => {}
+            Kind::DocStart | Kind::StreamEnd => self.sel.ev.document_end(t.kind == Kind::DocStart),
             Kind::Directive => return err(t.start, "a directive needs '...' before it"),
             _ => return err(t.start, "expected a document start '---'"),
         }
@@ -529,12 +640,15 @@ impl Parser<'_, '_> {
             self.pop_state();
             self.take(t);
             self.scalar(role, t);
+            let input = self.input;
+            self.sel
+                .ev
+                .alias(role, &input[t.start + 1..t.end], t.start..t.end);
             return Ok(());
         }
-        let mut properties = false;
+        let mut props = Props::default();
         if let first @ (Kind::Anchor | Kind::Tag) = t.kind {
-            properties = true;
-            self.property(t)?;
+            self.property(t, &mut props)?;
             t = self.peek()?;
             let second = if first == Kind::Anchor {
                 Kind::Tag
@@ -542,26 +656,38 @@ impl Parser<'_, '_> {
                 Kind::Anchor
             };
             if t.kind == second {
-                self.property(t)?;
+                self.property(t, &mut props)?;
                 t = self.peek()?;
             }
         }
+        let collection = |p: &mut Self, map: bool, state: State| {
+            p.sel.ev.collection_start(role, map, props, t.start);
+            p.state = state;
+        };
         match t.kind {
-            Kind::BlockEntry if indentless => self.state = State::IndentlessSequenceFirstEntry,
+            Kind::BlockEntry if indentless => {
+                collection(self, false, State::IndentlessSequenceFirstEntry);
+            }
             Kind::Plain | Kind::Single | Kind::Double | Kind::Block => {
                 self.root_starts_at(role, t.start);
                 self.pop_state();
                 self.take(t);
                 self.scalar(role, t);
+                let input = self.input;
+                self.sel
+                    .ev
+                    .scalar(role, props, ScalarRef { input, token: t });
             }
-            Kind::FlowSeqStart => self.state = State::FlowSequenceFirstEntry,
-            Kind::FlowMapStart => self.state = State::FlowMappingFirstKey,
-            Kind::BlockSeqStart if block => self.state = State::BlockSequenceFirstEntry,
-            Kind::BlockMapStart if block => self.state = State::BlockMappingFirstKey,
+            Kind::FlowSeqStart => collection(self, false, State::FlowSequenceFirstEntry),
+            Kind::FlowMapStart => collection(self, true, State::FlowMappingFirstKey),
+            Kind::BlockSeqStart if block => {
+                collection(self, false, State::BlockSequenceFirstEntry);
+            }
+            Kind::BlockMapStart if block => collection(self, true, State::BlockMappingFirstKey),
             // An empty node with an anchor or a tag.
-            _ if properties => {
+            _ if props.anchor.is_some() || props.tag.is_some() => {
                 self.pop_state();
-                self.empty(role);
+                self.empty_with(role, props);
             }
             _ => return err(t.start, "expected a node"),
         }
@@ -570,12 +696,14 @@ impl Parser<'_, '_> {
 
     /// Takes an anchor or a tag. A named tag handle (`!name!`) must have a
     /// `%TAG` directive.
-    fn property(&mut self, t: Token) -> Result<()> {
+    fn property(&mut self, t: Token, props: &mut Props<'a>) -> Result<()> {
+        let input = self.input;
         if t.kind == Kind::Anchor {
-            let input = self.input;
             self.anchors.insert(&input[t.start + 1..t.end]);
+            props.anchor = Some(&input[t.start + 1..t.end]);
         } else {
-            let text = &self.input[t.start..t.end];
+            let text = &input[t.start..t.end];
+            props.tag = Some(text);
             if let Some(i) = text[1..].iter().position(|&b| b == b'!')
                 && i > 0
                 && !text.starts_with(b"!<")
@@ -601,13 +729,18 @@ impl Parser<'_, '_> {
     /// is after the last token taken (or at the start of the member, if the
     /// member starts with the empty node). An empty document is not tested.
     fn empty(&mut self, role: Role) {
+        self.empty_with(role, Props::default());
+    }
+
+    fn empty_with(&mut self, role: Role, props: Props<'a>) {
+        let start = self.sel.open.last().map_or(0, |m| m.start);
+        let at = self.sel.last_end.max(start);
+        self.sel.ev.empty(role, props, at);
         let q = self.sel.query;
         if role == Role::Root || !(if role == Role::Key { q.keys } else { q.values }) {
             return;
         }
         if (q.is_match)(b"") {
-            let start = self.sel.open.last().map_or(0, |m| m.start);
-            let at = self.sel.last_end.max(start);
             self.sel.hit(at..at);
         }
     }
@@ -651,6 +784,7 @@ impl Parser<'_, '_> {
             }
             Kind::BlockEnd => {
                 self.take(t);
+                self.sel.ev.collection_end(self.sel.last_end);
                 self.pop_state();
             }
             _ => return err(t.start, "expected a mapping key"),
@@ -684,6 +818,7 @@ impl Parser<'_, '_> {
         match t.kind {
             Kind::BlockEnd => {
                 self.take(t);
+                self.sel.ev.collection_end(self.sel.last_end);
                 self.pop_state();
             }
             Kind::BlockEntry => {
@@ -709,6 +844,7 @@ impl Parser<'_, '_> {
         }
         let t = self.peek()?;
         if t.kind != Kind::BlockEntry {
+            self.sel.ev.collection_end(self.sel.last_end);
             self.pop_state();
             return Ok(());
         }
@@ -746,12 +882,17 @@ impl Parser<'_, '_> {
         match t.kind {
             Kind::FlowSeqEnd => {
                 self.take(t);
+                self.sel.ev.collection_end(self.sel.last_end);
                 self.pop_state();
             }
             // A single-pair mapping as an item: `[a: 1]`. The pair is a
             // member inside the item, with the same range.
             Kind::Key | Kind::Value => {
                 self.sel.open(t.start);
+                let props = Props::default();
+                self.sel
+                    .ev
+                    .collection_start(Role::Item, true, props, t.start);
                 self.sel.open(t.start);
                 if t.kind == Kind::Key {
                     self.take(t);
@@ -839,6 +980,7 @@ impl Parser<'_, '_> {
             }
         }
         self.take(t);
+        self.sel.ev.collection_end(self.sel.last_end);
         self.pop_state();
         Ok(())
     }

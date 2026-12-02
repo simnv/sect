@@ -158,7 +158,7 @@ impl<'a> Iterator for YamlDocuments<'a, '_> {
         self.stream.next().map(|value| {
             value
                 .map(|value| Document(Body::Tree(value)))
-                .map_err(Error::Message)
+                .map_err(Error::from)
         })
     }
 }
