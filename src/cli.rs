@@ -80,7 +80,7 @@ pub struct Config {
     pub color: ColorChoice,
     pub highlight: highlight::Choice,
     pub syntax: Option<Syntax>,
-    // TODO(issue 02): Use the theme name and color depth to select the styles.
+    /// The value of `--theme`. `SECT_THEME` is read only when highlighting is on.
     pub theme: Option<String>,
     pub color_depth: Option<u16>,
     /// Input operands. Empty: stdin (or current directory with `-r`). `-` is stdin.
@@ -197,9 +197,12 @@ Options:
                          --color never wins. -c and -l have no syntax colors
       --syntax NAME      Set the syntax for colors only
       --list-syntaxes    Print syntax names, families and aliases
-      --theme NAME       Accept a theme name (also SECT_THEME; not yet used)
-      --list-themes      Reserved for the theme list
-      --color-depth N    Accept 24, 256 or 16 (not yet used)
+      --theme NAME       Theme of syntax colors (also SECT_THEME). A family
+                         name (sect, solarized, gruvbox) selects its dark or
+                         light variant from the terminal background
+      --list-themes      Print theme names, families and backgrounds
+      --color-depth N    Colors of the terminal: 24 (bit), 256 or 16
+                         (default from COLORTERM and TERM)
   -h, --help             Print this help
       --version          Print the version
       --third-party-notices
@@ -292,7 +295,15 @@ where
                 no_value(&mut parser, "--list-syntaxes")?;
                 return Ok(Action::SyntaxList);
             }
-            Long("theme") => cfg.theme = Some(text(parser.value())?),
+            Long("theme") => {
+                let name = text(parser.value())?;
+                if !highlight::is_theme(&name) {
+                    return Err(format!(
+                        "unknown theme '{name}': use --list-themes to see the names"
+                    ));
+                }
+                cfg.theme = Some(name);
+            }
             Long("list-themes") => {
                 no_value(&mut parser, "--list-themes")?;
                 return Ok(Action::ThemeList);
@@ -426,8 +437,6 @@ where
     if cfg.whole_records && cfg.patterns.is_empty() {
         return Err("--whole (-w) needs a section pattern".into());
     }
-    // TODO(issue 02): Validate and apply the theme name only when it is used.
-    cfg.theme = cfg.theme.or_else(|| std::env::var("SECT_THEME").ok());
     Ok(Action::Run(Box::new(cfg)))
 }
 

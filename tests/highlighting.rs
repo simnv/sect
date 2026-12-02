@@ -204,6 +204,10 @@ fn run(args: &[&str], input: &[u8]) -> Output {
         .args(args)
         .env("NO_COLOR", "1")
         .env("TERM", "dumb")
+        // Theme::DARK: 24-bit sect-dark (spec 9.2 and 9.3).
+        .env("COLORTERM", "truecolor")
+        .env_remove("COLORFGBG")
+        .env_remove("SECT_THEME")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -317,8 +321,9 @@ fn cli_flags_and_format_precedence() {
         ],
         input,
     );
-    assert_eq!(themed, structured);
-    assert!(ok(&["--list-themes"], b"").is_empty());
+    assert_ne!(themed, structured);
+    assert_eq!(strip_sgr(&themed), strip_sgr(&structured));
+    assert!(ok(&["--list-themes"], b"").starts_with(b"sect-dark\tsect\tdark\n"));
 }
 
 #[test]

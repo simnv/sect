@@ -47,6 +47,8 @@ pub struct SinkOptions {
     pub highlight_skip_blank: bool,
     /// None disables syntax colors. Some(None) lets the sink detect the syntax.
     pub syntax_highlight: Option<Option<Syntax>>,
+    /// The styles of syntax colors. None uses [Theme::DARK].
+    pub theme: Option<&'static Theme>,
 }
 
 /// The output sink.
@@ -76,6 +78,7 @@ struct Output<W: Write> {
     files_with_matches: bool,
     color: bool,
     themed: bool,
+    theme: &'static Theme,
     label: Vec<u8>,
     /// No output for the current file yet.
     fresh: bool,
@@ -118,6 +121,7 @@ impl<W: Write> Sink<W> {
                 files_with_matches: opts.files_with_matches,
                 color,
                 themed: syntax.is_some(),
+                theme: opts.theme.unwrap_or(&Theme::DARK),
                 label: Vec::new(),
                 fresh: true,
                 wrote_any: false,
@@ -659,6 +663,11 @@ impl<W: Write> Sink<W> {
     pub(crate) fn writer_mut(&mut self) -> &mut W {
         &mut self.out.w
     }
+
+    /// The styles of syntax colors.
+    pub(crate) fn theme(&self) -> &'static Theme {
+        self.out.theme
+    }
 }
 
 impl<W: Write> Output<W> {
@@ -679,7 +688,7 @@ impl<W: Write> Output<W> {
                 if self.themed {
                     highlight::write_style(
                         &mut self.w,
-                        Theme::DARK.file_header(),
+                        self.theme.file_header(),
                         &[b"==> ", &self.label, b" <=="],
                     )?;
                     self.w.write_all(b"\n")?;
@@ -742,11 +751,11 @@ impl<W: Write> Output<W> {
             buf[20] = if matched { b':' } else { b'-' };
             highlight::write_style(
                 &mut self.w,
-                Theme::DARK.line_number(),
+                self.theme.line_number(),
                 &[&buf[20 - digits..]],
             )?;
         }
-        highlight::write_escapes(&mut self.w, line, spans, hits, &Theme::DARK)?;
+        highlight::write_escapes(&mut self.w, line, spans, hits, self.theme)?;
         self.ends_lf = line.last() == Some(&b'\n');
         self.n += 1;
         if self.line_buffered {

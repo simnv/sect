@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate notices from Cargo.lock. Run `cargo fetch --locked` first."""
+"""Generate notices from Cargo.lock and third-party/*.txt. Run `cargo fetch --locked` first."""
 
 import argparse
 import json
@@ -39,6 +39,12 @@ def generate():
             text = '\n'.join(line.rstrip() for line in text.split('\n')).strip('\n')
             title = f"{package['name']} {package['version']} / {path}"
             notices.setdefault(text, []).append(title)
+    # Sources that are not crates (for example theme palettes): the first
+    # line of each file is the title, the other lines are the text.
+    for path in sorted((ROOT / 'third-party').glob('*.txt')):
+        title, _, text = path.read_text(encoding='utf-8-sig').partition('\n')
+        text = '\n'.join(line.rstrip() for line in text.split('\n')).strip('\n')
+        notices.setdefault(text, []).append(title.strip())
     sections = [
         'Third-party notices for sect',
         'License, copyright, and notice text from the locked dependency sources.\n'
