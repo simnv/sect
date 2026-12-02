@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
 - Detect YAML from pipes without a `---` mark when the input has enough block structure. This includes `kubectl get -o yaml` output.
 - Accept leading comments before a YAML document mark and leading XML comments or processing instructions before an XML root tag.
 - Detect YAML and TOML syntax in text mode. Markdown detection no longer uses list marks alone.
+- Keep plain-text colors for command tables such as `kubectl describe` output. Plain text colors `True` and `False` as states.
 
 ## 0.2.0 (2026-12-02)
 

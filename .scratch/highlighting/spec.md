@@ -67,7 +67,8 @@ For each input, in this order:
 Markdown, YAML, and TOML compete with the network syntaxes in step 4:
 
 - Markdown gives four points each for an ATX heading with text, a code fence, or a line with an inline link or emphasis. List marks alone give no points.
-- YAML gives two points for a mapping line, including a key after a sequence mark. Exclude lines with two spaces or a tab immediately after the colon. Add two points for a sequence mapping line and two for an empty, comment-only, or block-scalar value.
+- YAML gives two points for a mapping line, including a key after a sequence mark. Add two points for a sequence mapping line and two for an empty, comment-only, or block-scalar value. An aligned value gives no points. The format sniff and the syntax score both treat a value after two or more blanks or an initial tab as aligned. Two aligned values or a tab in the indentation cancel the YAML score.
+- A plain row that is the first indented content under an empty or comment-only key also cancels the YAML score. Skip comments and blank lines before that content. Mapping lines, sequence items, and lines that start with YAML node indicators are not plain rows. Do not score the contents of a block scalar.
 - TOML gives one point for a `[table]` or `[[array]]` header with a bare key path. An array header adds one point. A bare key assignment gives three points if the key is dotted or the value starts with a quote or `[`. Plain INI assignments give no points. INI with TOML-like syntax can get TOML colors. Syntax detection does not select TOML mode.
 
 - Detection never waits for more input only to pick a syntax. It uses the bytes that are already read when the first line must be printed (a stdin stream does not stall).
@@ -123,7 +124,7 @@ The scanner never reads ahead, so that output streams line by line. A setext hea
 
 ### 7.3 Plain text
 
-Color tokens: IPv4, IPv6, prefixes, MACs, numbers with units, dates and times, URLs, quoted strings, log levels (`ERROR`, `WARN`, `WARNING`, `INFO`, `DEBUG`, `TRACE`, `FATAL`, `CRIT`, …), Cisco `%FAC-SEV-MNEM`, the key of `key=value`, up/down words.
+Color tokens: IPv4, IPv6, prefixes, MACs, numbers with units, dates and times, URLs, quoted strings, log levels (`ERROR`, `WARN`, `WARNING`, `INFO`, `DEBUG`, `TRACE`, `FATAL`, `CRIT`, …), Cisco `%FAC-SEV-MNEM`, the key of `key=value`, up/down words. The words `true` and `false` get the up and down states, with no case distinction.
 
 ### 7.4 Structured formats
 

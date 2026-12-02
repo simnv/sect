@@ -204,18 +204,25 @@ pub(super) fn select(
 fn score(bytes: &[u8]) -> Syntax {
     let truncated = bytes.len() >= SAMPLE_LEN;
     let bytes = &bytes[..bytes.len().min(SAMPLE_LEN)];
-    let lines = || {
+    let complete_lines = || {
         bytes
             .split_inclusive(|&b| b == b'\n')
             .filter(|line| !truncated || line.ends_with(b"\n"))
+    };
+    let lines = || {
+        complete_lines()
             .map(<[u8]>::trim_ascii)
             .filter(|line| !line.is_empty())
     };
     if lines().nth(1).is_none() {
         return Syntax::TEXT;
     }
-    let mut best = 0;
-    let mut winner = Syntax::TEXT;
+    let yaml = structured::yaml_score(complete_lines());
+    let (mut best, mut winner) = if yaml >= 4 {
+        (yaml, Syntax::for_format(crate::detect::Kind::Yaml))
+    } else {
+        (0, Syntax::TEXT)
+    };
     let mut counts = Vec::new();
     let mut variants = Vec::new();
     for family in FAMILIES.iter().filter(|f| !f.markers.is_empty()) {

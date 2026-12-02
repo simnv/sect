@@ -10,6 +10,8 @@ use std::{
 
 use sect_cli::highlight::{self, Class, Span, Syntax, Theme};
 
+const DESCRIBE_POD: &str = include_str!("../docs/demo/data/kubectl/describe.txt");
+
 fn strip_sgr(bytes: &[u8]) -> Vec<u8> {
     let mut result = Vec::new();
     let mut at = 0;
@@ -532,6 +534,77 @@ fn detection() {
     let mut too_late = b"\n".repeat(64 * 1024);
     too_late.extend_from_slice(samples[0].1);
     assert_eq!(highlight::detect(None, &too_late), Syntax::TEXT);
+}
+
+#[test]
+fn command_tables_do_not_score_as_yaml() {
+    let samples: &[(&str, &[u8])] = &[
+        ("describe pod", DESCRIBE_POD.as_bytes()),
+        (
+            "describe node with aligned values but no table",
+            b"Name:               node-a\nRoles:\tworker\nLabels:\n  role: sample\nAnnotations:\n  zone: example\n",
+        ),
+        (
+            "indented table after an empty key",
+            b"Conditions: # status\n  #table starts below\n\n  Type  Status\n  Ready False\nEvents:\n  Normal Started\n",
+        ),
+        (
+            "get pods",
+            b"NAME      READY   STATUS    RESTARTS   AGE\nexample   1/1     Running   0          2m\n",
+        ),
+        (
+            "show interfaces",
+            b"Interface status:\n  Port   Status  Protocol\n  Gi0/1  up      up\nCounters:\n  Port   Input  Output\n  Gi0/1  100    42\n",
+        ),
+    ];
+    for (name, sample) in samples {
+        assert_eq!(highlight::detect(None, sample), Syntax::TEXT, "{name}");
+    }
+}
+
+#[test]
+fn describe_pod_sections_match_plain_text_tags_and_colors() {
+    let input = DESCRIBE_POD.replace("\r\n", "\n");
+    let (prefix, sections) = input.split_at(input.find("\nConditions:").unwrap() + 1);
+    let mut scanner = highlight::detect(None, input.as_bytes()).highlighter();
+    scanner.skip(prefix.as_bytes());
+    let mut tagged = Vec::new();
+    let mut spans = Vec::new();
+    for line in sections.as_bytes().split_inclusive(|&byte| byte == b'\n') {
+        spans.clear();
+        scanner.line(line, &mut spans);
+        highlight::write_tags(&mut tagged, line, &spans).unwrap();
+    }
+    let golden = include_str!("highlight/text/describe.tags").replace("\r\n", "\n");
+    assert_eq!(String::from_utf8(tagged).unwrap(), golden);
+
+    let args = [
+        "--highlight",
+        "always",
+        "-e",
+        "^Conditions",
+        "-e",
+        "^Events",
+    ];
+    let automatic = ok(&args, input.as_bytes());
+    let mut explicit = args.to_vec();
+    explicit.extend(["--syntax", "text"]);
+    assert_eq!(automatic, ok(&explicit, input.as_bytes()));
+    assert_eq!(strip_sgr(&automatic), sections.as_bytes());
+}
+
+#[test]
+fn yaml_values_do_not_look_like_command_tables() {
+    for sample in [
+        &b"labels:    # comment\n  role:  # comment\n    - worker\n  mode: test\n"[..],
+        b"config:\n  [one, two]\nmode: test\n",
+        b"name:  example\nnotes: |\n  Name:    demo\n  Status:  ready\n",
+        b"name: example\nnotes:  |\n  Name:    demo\n  Status:  ready\nmode: test\n",
+        b"- notes: |\n    Unstructured input here\n  name: example\n  mode: test\n",
+        b"- name: example\n  notes:\n    - Some interleaved prose\n    - Additional prose\n",
+    ] {
+        assert_eq!(highlight::detect(None, sample).name(), "yaml", "{sample:?}");
+    }
 }
 
 #[test]

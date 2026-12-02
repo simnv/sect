@@ -106,7 +106,12 @@ fn classify_word(bytes: &[u8], previous: Option<u8>) -> (usize, Option<Class>) {
             .then_some(Class::Number);
         return (len, class);
     }
-    (head, log_level(word).or_else(|| tokens::status(word)))
+    let state = || match word.len() {
+        4 if word.eq_ignore_ascii_case(b"true") => Some(Class::StateUp),
+        5 if word.eq_ignore_ascii_case(b"false") => Some(Class::StateDown),
+        _ => tokens::status(word),
+    };
+    (head, log_level(word).or_else(state))
 }
 
 /// Get the length of a word. Dots and dashes within it are not boundaries.

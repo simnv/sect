@@ -5,6 +5,7 @@ mod yaml;
 
 use super::{Family, MAX_NESTING, Marker, Syntax, Variant};
 use crate::{
+    detect::{aligned_mapping_value, mapping_key_start, mapping_separator},
     highlight::{Class, Highlighter, Span},
     lines::content,
 };
@@ -23,21 +24,74 @@ pub(super) const FAMILY: Family = Family {
 pub(super) const YAML: Family = Family {
     name: "Structured",
     variants: &[Variant::new("yaml", &[])],
-    markers: &[
-        Marker::new(|line| yaml_mapping(line).is_some(), 2),
-        Marker::new(|line| yaml_mapping(line).is_some_and(|value| {
-            value.is_empty() || matches!(value.first(), Some(b'#' | b'|' | b'>'))
-        }), 2),
-        Marker::new(|line| line.starts_with(b"- ") && yaml_mapping(line).is_some(), 2),
-    ],
+    markers: &[],
     make,
 };
 
-fn yaml_mapping(line: &[u8]) -> Option<&[u8]> {
-    let colon = crate::detect::mapping_separator(line)?;
-    let value = &line[colon + 1..];
-    (!value.starts_with(b"  ") && !value.starts_with(b"\t"))
-        .then(|| value.trim_ascii_start())
+/// Score YAML with the original indentation. Aligned values and plain
+/// rows under an empty key are evidence against YAML.
+pub(super) fn yaml_score<'a>(lines: impl Iterator<Item = &'a [u8]>) -> u16 {
+    let (mut mappings, mut structured, mut sequence) = (0u16, 0u16, 0u16);
+    let mut empty_key = None;
+    let mut block = None;
+    let mut aligned = false;
+    for raw in lines {
+        let body = raw.trim_ascii_start();
+        let line = body.trim_ascii_end();
+        if line.is_empty() || line.starts_with(b"#") {
+            continue;
+        }
+        let column = raw.len() - body.len();
+        if block.is_some_and(|key| column > key) {
+            continue;
+        }
+        block = None;
+        if raw[..column].contains(&b'\t') {
+            return 0;
+        }
+        let item = matches!(line, [b'-'] | [b'-', b' ' | b'\t', ..]);
+        let colon = mapping_separator(line);
+        if empty_key.take().is_some_and(|key| column > key)
+            && colon.is_none()
+            && !item
+            && !matches!(line[0], b'[' | b'{' | b'"' | b'\'' | b'?' | b'&' | b'!' | b'*' | b'|' | b'>')
+        {
+            return 0;
+        }
+        let Some(colon) = colon else {
+            if matches!(line.first(), Some(b'|' | b'>'))
+                || item && matches!(line[1..].trim_ascii_start().first(), Some(b'|' | b'>'))
+            {
+                block = Some(column);
+            }
+            continue;
+        };
+        let value = &line[colon + 1..];
+        let point = if aligned_mapping_value(value) {
+            if aligned {
+                return 0;
+            }
+            aligned = true;
+            0
+        } else {
+            1
+        };
+        mappings = (mappings + point).min(2);
+        sequence = (sequence + point * u16::from(item)).min(2);
+        let key = column + mapping_key_start(line);
+        match value.trim_ascii_start().first() {
+            None | Some(b'#') => {
+                empty_key = Some(key);
+                structured = (structured + point).min(2);
+            }
+            Some(b'|' | b'>') => {
+                block = Some(key);
+                structured = (structured + point).min(2);
+            }
+            _ => {}
+        }
+    }
+    2 * (mappings + structured + sequence)
 }
 
 pub(super) const TOML: Family = Family {

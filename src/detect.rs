@@ -566,7 +566,8 @@ fn mapping_line(line: &[u8]) -> bool {
     mapping_separator(line).is_some()
 }
 
-pub(crate) fn mapping_separator(line: &[u8]) -> Option<usize> {
+/// The start of a block key after indentation and any sequence marks.
+pub(crate) fn mapping_key_start(line: &[u8]) -> usize {
     let mut i = 0;
     loop {
         while line.get(i) == Some(&b' ') {
@@ -574,9 +575,13 @@ pub(crate) fn mapping_separator(line: &[u8]) -> Option<usize> {
         }
         match line.get(i..i + 2) {
             Some(b"- " | b"-\t") => i += 2,
-            _ => break,
+            _ => return i,
         }
     }
+}
+
+pub(crate) fn mapping_separator(line: &[u8]) -> Option<usize> {
+    let i = mapping_key_start(line);
     let key_end = match line.get(i) {
         Some(&q @ (b'"' | b'\'')) => {
             let mut j = i + 1;
@@ -618,6 +623,19 @@ pub(crate) fn mapping_separator(line: &[u8]) -> Option<usize> {
         && line.get(j) == Some(&b':')
         && matches!(line.get(j + 1), None | Some(b' ' | b'\t')))
     .then_some(j)
+}
+
+/// True for a value after two or more blanks, or after an initial tab.
+/// A comment or a line end is not a value.
+pub(crate) fn aligned_mapping_value(after_colon: &[u8]) -> bool {
+    let gap = after_colon
+        .iter()
+        .take_while(|&&b| matches!(b, b' ' | b'\t'))
+        .count();
+    (gap >= 2 || after_colon.first() == Some(&b'\t'))
+        && after_colon
+            .get(gap)
+            .is_some_and(|&b| !matches!(b, b'\r' | b'\n' | b'#'))
 }
 
 fn name_start(b: u8) -> bool {

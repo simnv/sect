@@ -281,7 +281,7 @@ sect -k tls service.json
 
 [punctuation]```[/][tag]text[/]
     [string]"tls"[/]: {
-      [string]"enabled"[/]: true,
+      [string]"enabled"[/]: [state-up]true[/],
       [string]"cert"[/]: [string]"/etc/ssl/app.pem"[/]
     }
 [punctuation]```[/]
