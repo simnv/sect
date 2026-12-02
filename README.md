@@ -33,13 +33,26 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/simnv/sect/release
 
 ### Homebrew (macOS and Linux)
 
+Homebrew 6.0 and later runs the code of a third-party tap only after you trust it:
+
 ```sh
+brew tap simnv/tap
+brew trust --formula simnv/tap/sect
 brew install simnv/tap/sect
+```
+
+### winget (Windows)
+
+```powershell
+winget install simnv.sect
 ```
 
 ### Scoop (Windows)
 
-A Scoop manifest template lives at [`packaging/scoop/sect.json`](packaging/scoop/sect.json). Fill in the release version, archive URL, and SHA-256 hash to install from a local file or a Scoop bucket.
+```powershell
+scoop bucket add simnv https://github.com/simnv/scoop-bucket
+scoop install simnv/sect
+```
 
 ### Pre-built archives
 

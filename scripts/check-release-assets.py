@@ -1,12 +1,12 @@
-#!/usr/bin/env python3
 """Check release artifacts without publishing (requires the pinned dist)."""
 
 import json
-from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import tarfile
+import tempfile
 import zipfile
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
 NOTICE = 'THIRD-PARTY-NOTICES'
@@ -31,12 +31,12 @@ def main():
     ci = (ROOT / '.github/workflows/ci.yml').read_text()
     fmt = ci.split('\n  fmt:\n', 1)[1].split('\n  clippy:', 1)[0]
     check(all(os in fmt for os in ('ubuntu-latest', 'macos-latest', 'windows-latest'))
-          and re.search(r'^    runs-on: .*matrix\.os', fmt, re.M),
+          and re.search(r'^    runs-on: .*matrix\.os', fmt, re.MULTILINE),
           'rustfmt must run on all three platforms')
     release = (ROOT / '.github/workflows/release.yml').read_text()
-    check(not re.search(r'^  pull_request:', release, re.M),
+    check(not re.search(r'^  pull_request:', release, re.MULTILINE),
           'the write-enabled release workflow must not run on pull requests')
-    check(re.search(r'^  contents: read$', ci, re.M) and 'dist plan' in ci,
+    check(re.search(r'^  contents: read$', ci, re.MULTILINE) and 'dist plan' in ci,
           'pull request release planning should run in the read-only workflow')
 
     run('dist', 'generate', '--check')
@@ -50,7 +50,13 @@ def main():
           'the crate archive lacks the notice')
 
     run('dist', 'build', '--artifacts=lies')
-    manifest = json.loads((ROOT / 'packaging/scoop/sect.json').read_text())
+    with tempfile.TemporaryDirectory() as out:
+        run('python3', 'packaging/make-manifests.py', '0.0.0', '0' * 64, '2000-01-01', out)
+        manifest = json.loads((Path(out) / 'scoop/sect.json').read_text())
+        installer = (Path(out) / 'winget/manifests/s/simnv/sect/0.0.0/simnv.sect.installer.yaml').read_text()
+    for exe in ('sect', 'section'):
+        check(f'RelativeFilePath: {exe}.exe\n    PortableCommandAlias: {exe}\n' in installer,
+              f'winget must install {exe}.exe with the command alias {exe}')
     layout = manifest['architecture']['64bit']
     update = manifest['autoupdate']['architecture']['64bit']
     check('extract_dir' not in layout and 'extract_dir' not in update,
@@ -75,7 +81,7 @@ def main():
 
     if failures:
         raise SystemExit('\n'.join(failures))
-    print(f'{len(archives)} binary archives, Scoop, crate asset, CI, and fixture line endings passed')
+    print(f'{len(archives)} binary archives, Scoop, winget, crate asset, CI, and fixture line endings passed')
 
 
 if __name__ == '__main__':
