@@ -101,6 +101,69 @@ fn extension_selects_the_format() {
 }
 
 #[test]
+fn kubectl_pipe_matches_yaml_file_with_and_without_colors() {
+    // Keep the source bytes the same on systems where Git checks out CRLF.
+    let fixture = include_str!("../docs/demo/data/kubectl/deploy.yaml").replace("\r\n", "\n");
+    let input = fixture.as_bytes();
+    let d = Dir::new("kubectl-pipe");
+    let path = d.file("deploy.yaml", input);
+    let expected = b"      - name: metrics\n        image: prom/statsd-exporter:v0.28\n        resources:\n          limits:\n            memory: 64Mi\n";
+    for mode in ["never", "always"] {
+        let args = [
+            "-p",
+            "-V",
+            "statsd",
+            "--highlight",
+            mode,
+            "--theme",
+            "sect-dark",
+            "--color-depth",
+            "24",
+        ];
+        let pipe = sect(&args, input);
+        let mut file_args = args.to_vec();
+        file_args.push(&path);
+        let file = sect(&file_args, b"");
+        assert_eq!(file.status.code(), Some(0), "{}", stderr(&file));
+        check(
+            &pipe,
+            if mode == "always" {
+                &file.stdout
+            } else {
+                expected
+            },
+            0,
+        );
+        if mode == "always" {
+            assert!(file.stdout.windows(2).any(|p| p == b"\x1b["));
+        }
+    }
+}
+
+#[test]
+fn structured_input_after_leading_comments() {
+    let yaml = b"# Example\n\n# Source: sample\n---\nname: example\n";
+    check(
+        &sect(&["--strict", "-V", "^example$"], yaml),
+        b"name: example\n",
+        0,
+    );
+    let xml = b"<!-- Example -->\n<?theme sample?>\n<root><name>example</name></root>\n";
+    check(
+        &sect(&["--strict", "-V", "^example$"], xml),
+        b"<name>example</name>\n",
+        0,
+    );
+    let markdown = b"<!-- Example -->\n# Heading\n\nSome text.\n";
+    let html = b"<!-- Example -->\n<div><br>Some text.</div>\n";
+    for (text, expected) in [
+        (markdown.as_slice(), b"Some text.\n".as_slice()),
+        (html.as_slice(), b"<div><br>Some text.</div>\n".as_slice()),
+    ] {
+        check(&sect(&["--strict", "Some text"], text), expected, 0);
+    }
+}
+#[test]
 fn parse_error_message() {
     let d = Dir::new("err");
     let f = d.file("e.json", b"{\n  \"a\": 1,\n  \"b\" 2\n}\n");

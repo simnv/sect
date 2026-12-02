@@ -4,32 +4,29 @@
 //! The sniff selects a structured format only on complete evidence inside
 //! the window:
 //!
-//! - XML: the input starts with a complete XML declaration (`<?xml`, a
-//!   space, attributes, `?>`) or a complete start tag (`<name`, attributes
-//!   with quoted values, `>` or `/>`).
+//! - XML: a complete XML declaration or start tag. Before the start tag,
+//!   skip white space, XML comments, and processing instructions.
 //! - JSON Lines: the first two non-blank lines are each one complete JSON
 //!   value, and the first one is an object or an array. (A file of scalar
 //!   lines, such as numbers, stays text.)
 //! - JSON: the whole input is one complete JSON value (an object, an array
 //!   or a scalar). An input longer than the window that is not JSON Lines
 //!   is text: a value that the window cuts is not evidence.
-//! - YAML: the input starts with a `---` line (or with a `%YAML` directive,
-//!   other directives and then a `---` line), and the first line after it
-//!   that is not blank and not a comment is a complete mapping line
-//!   (`key:` or `key: value`, also after `- `). A YAML file without `---`
-//!   (most configuration files) is found by its extension only.
+//! - YAML: a document start mark followed by a mapping line, or a block
+//!   collection with enough evidence to distinguish it from text.
 //!
 //! A wrong guess loses nothing: a whole document that the sniff selected
 //! and that does not parse is read again as text (see `structured`).
 //!
 //! Everything else is text: TOML is never sniffed (it overlaps INI files).
-//! The sniff needs more input only while the evidence is open, so
-//! `tail -f log | sect x` starts at once on text.
+//! The sniff reads more input only while a format is still possible.
 
 use std::ffi::OsStr;
 use std::path::Path;
 
 use crate::format::{Query, Scope};
+
+mod implicit_yaml;
 
 /// The size of the sniff window.
 pub const SNIFF_LEN: usize = 16 * 1024;
@@ -90,28 +87,362 @@ pub enum Sniff {
     More,
 }
 
-/// Sniffs the start of an input. `window` is UTF-8 (converted if the input
-/// has another encoding). `eof`: the window holds the whole input. `full`:
-/// the window gets no more bytes (the raw input reached [`SNIFF_LEN`]).
-pub fn sniff(window: &[u8], eof: bool, full: bool) -> Sniff {
-    let done = eof || full || window.len() >= SNIFF_LEN;
-    let window = window.strip_prefix(b"\xef\xbb\xbf").unwrap_or(window);
-    let start = window
-        .iter()
-        .position(|b| !b.is_ascii_whitespace())
-        .unwrap_or(window.len());
-    let rest = &window[start..];
-    match rest.first() {
-        None if done => Sniff::Text,
-        None => Sniff::More,
-        Some(b'<') => xml(rest, done),
-        Some(b'-') if rest.starts_with(b"---") || (b"---".starts_with(rest) && !done) => {
-            yaml(rest, eof, done)
+/// Keep the positions of work that can continue across reads.
+#[derive(Default)]
+pub(crate) struct Sniffer {
+    head: usize,
+    seen: usize,
+    phase: Phase,
+    intro: Intro,
+}
+
+#[derive(Default)]
+enum Phase {
+    #[default]
+    Lead,
+    Hash,
+    XmlComment,
+    XmlInstruction,
+    XmlTag {
+        quote: Option<u8>,
+    },
+    Legacy,
+    JsonCompound {
+        retry_at: usize,
+        lines: u8,
+        has_text: bool,
+    },
+    MarkedYaml(MarkedYaml),
+    FirstYaml,
+    ImplicitYaml,
+    ScalarLine,
+    ScalarTail,
+}
+
+enum MarkedYaml {
+    Directive,
+    Marker { after_directive: bool },
+    Body,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum Intro {
+    #[default]
+    Empty,
+    Hash,
+    Xml,
+}
+
+impl Sniffer {
+    /// Read a UTF-8 window that extends the window from the last call.
+    /// `full` means that the raw input reached the window limit.
+    pub(crate) fn sniff(&mut self, window: &[u8], eof: bool, full: bool) -> Sniff {
+        let eof = eof && window.len() <= SNIFF_LEN;
+        let done = eof || full || window.len() >= SNIFF_LEN;
+        let window = &window[..window.len().min(SNIFF_LEN)];
+        let window = window.strip_prefix(b"\xef\xbb\xbf").unwrap_or(window);
+        let more = if done { Sniff::Text } else { Sniff::More };
+        loop {
+            let rest = &window[self.head..];
+            match self.phase {
+                Phase::Lead => {
+                    if let Some(i) = rest.iter().position(|b| !b.is_ascii_whitespace()) {
+                        self.head += i;
+                    } else {
+                        self.head = window.len();
+                        return more;
+                    }
+                    let rest = &window[self.head..];
+                    match rest[0] {
+                        b'#' if self.intro != Intro::Xml => {
+                            self.phase = Phase::Hash;
+                            self.intro = Intro::Hash;
+                            self.seen = self.head + 1;
+                        }
+                        b'<' if self.intro != Intro::Hash => {
+                            if rest.starts_with(b"<!--") {
+                                self.phase = Phase::XmlComment;
+                                self.seen = self.head + 4;
+                            } else if b"<!--".starts_with(rest) && !done {
+                                return more;
+                            } else if rest.starts_with(b"<?") {
+                                if self.intro == Intro::Empty {
+                                    if b"<?xml".starts_with(rest) && !done {
+                                        return more;
+                                    }
+                                    if rest.get(2..5) == Some(b"xml")
+                                        && rest.get(5).is_some_and(u8::is_ascii_whitespace)
+                                    {
+                                        return self.start_xml(rest, done);
+                                    }
+                                }
+                                self.phase = Phase::XmlInstruction;
+                                self.seen = self.head + 2;
+                            } else {
+                                return self.start_xml(rest, done);
+                            }
+                            self.intro = Intro::Xml;
+                        }
+                        _ if self.intro == Intro::Xml => return Sniff::Text,
+                        _ => self.phase = Phase::Legacy,
+                    }
+                }
+                Phase::Hash => {
+                    let Some(i) = memchr::memchr(b'\n', &window[self.seen..]) else {
+                        self.seen = window.len();
+                        return more;
+                    };
+                    self.head = self.seen + i + 1;
+                    self.phase = Phase::Lead;
+                }
+                Phase::XmlComment | Phase::XmlInstruction => {
+                    let comment = matches!(self.phase, Phase::XmlComment);
+                    let marker = if comment { b"--" } else { b"?>" };
+                    let Some(i) = memchr::memmem::find(&window[self.seen..], marker) else {
+                        self.seen = window.len().saturating_sub(1).max(self.seen);
+                        return more;
+                    };
+                    let end = self.seen + i;
+                    if comment {
+                        match window.get(end + 2) {
+                            Some(b'>') => self.head = end + 3,
+                            None => {
+                                self.seen = end;
+                                return more;
+                            }
+                            _ => return Sniff::Text,
+                        }
+                    } else {
+                        if !xml_instruction(&window[self.head + 2..end]) {
+                            return Sniff::Text;
+                        }
+                        self.head = end + 2;
+                    }
+                    self.phase = Phase::Lead;
+                }
+                Phase::XmlTag { mut quote } => {
+                    if done {
+                        return xml(rest, true);
+                    }
+                    for &b in &window[self.seen..] {
+                        match quote {
+                            Some(q) if b == q => quote = None,
+                            None if matches!(b, b'\'' | b'"') => quote = Some(b),
+                            None if b == b'>' => return xml(rest, false),
+                            _ => {}
+                        }
+                    }
+                    self.seen = window.len();
+                    self.phase = Phase::XmlTag { quote };
+                    return more;
+                }
+                Phase::Legacy => {
+                    if rest[0] == b'%' || rest.starts_with(b"---") {
+                        self.phase = Phase::MarkedYaml(if rest[0] == b'%' {
+                            MarkedYaml::Directive
+                        } else {
+                            MarkedYaml::Marker {
+                                after_directive: false,
+                            }
+                        });
+                        self.seen = self.head;
+                        continue;
+                    }
+                    if !done && b"---".starts_with(rest) {
+                        return more;
+                    }
+                    if self.intro == Intro::Empty
+                        && (matches!(rest[0], b'{' | b'[') || scalar_start(rest[0]))
+                    {
+                        let result = json(rest, eof, done);
+                        if result != Sniff::Text {
+                            if result == Sniff::More {
+                                self.phase = if scalar_start(rest[0]) {
+                                    if rest.contains(&b'\n') {
+                                        Phase::ScalarTail
+                                    } else {
+                                        Phase::ScalarLine
+                                    }
+                                } else {
+                                    let (mut lines, mut has_text) = (0, false);
+                                    json_lines_seen(rest, &mut lines, &mut has_text);
+                                    Phase::JsonCompound {
+                                        retry_at: window.len() * 2,
+                                        lines,
+                                        has_text,
+                                    }
+                                };
+                                self.seen = window.len();
+                            }
+                            return result;
+                        }
+                    }
+                    let column_zero = self.head == 0 || window[self.head - 1] == b'\n';
+                    if !column_zero || !implicit_yaml::can_start(rest[0]) {
+                        return Sniff::Text;
+                    }
+                    self.phase = Phase::FirstYaml;
+                    self.seen = self.head;
+                }
+                Phase::JsonCompound {
+                    mut retry_at,
+                    mut lines,
+                    mut has_text,
+                } => {
+                    let old_lines = lines;
+                    json_lines_seen(&window[self.seen..], &mut lines, &mut has_text);
+                    self.seen = window.len();
+                    // Check each of the first two record boundaries at once.
+                    // Between them, double the size before another parse.
+                    if done || lines > old_lines || window.len() >= retry_at {
+                        let result = json(rest, eof, done);
+                        if result != Sniff::More {
+                            return result;
+                        }
+                        retry_at = window.len() * 2;
+                    }
+                    self.phase = Phase::JsonCompound {
+                        retry_at,
+                        lines,
+                        has_text,
+                    };
+                    return more;
+                }
+                Phase::MarkedYaml(ref state) => {
+                    let Some((line, next)) = complete_line(window, self.head, &mut self.seen, eof)
+                    else {
+                        return more;
+                    };
+                    self.phase = Phase::MarkedYaml(match state {
+                        MarkedYaml::Directive => {
+                            if !line
+                                .strip_prefix(b"%YAML")
+                                .is_some_and(|after| matches!(after.first(), Some(b' ' | b'\t')))
+                            {
+                                return Sniff::Text;
+                            }
+                            MarkedYaml::Marker {
+                                after_directive: true,
+                            }
+                        }
+                        MarkedYaml::Marker { after_directive } => {
+                            if is_marker(line) {
+                                MarkedYaml::Body
+                            } else if *after_directive
+                                && (is_blank_or_comment(line) || line.starts_with(b"%"))
+                            {
+                                MarkedYaml::Marker {
+                                    after_directive: true,
+                                }
+                            } else {
+                                return Sniff::Text;
+                            }
+                        }
+                        MarkedYaml::Body => {
+                            if !is_blank_or_comment(line) {
+                                return if mapping_line(line) {
+                                    Sniff::Format(Kind::Yaml)
+                                } else {
+                                    Sniff::Text
+                                };
+                            }
+                            MarkedYaml::Body
+                        }
+                    });
+                    self.head = next;
+                    self.seen = next;
+                }
+                Phase::FirstYaml => {
+                    let Some((line, _)) = complete_line(window, self.head, &mut self.seen, eof)
+                    else {
+                        return more;
+                    };
+                    if !mapping_line(line) {
+                        return Sniff::Text;
+                    }
+                    self.phase = Phase::ImplicitYaml;
+                }
+                Phase::ImplicitYaml => {
+                    if !done {
+                        return Sniff::More;
+                    }
+                    let end = if eof {
+                        window.len()
+                    } else {
+                        memchr::memrchr(b'\n', window).map_or(0, |i| i + 1)
+                    };
+                    return if implicit_yaml::evidence(&window[..end], !eof) {
+                        Sniff::Format(Kind::Yaml)
+                    } else {
+                        Sniff::Text
+                    };
+                }
+                Phase::ScalarLine => {
+                    if !done && complete_line(window, self.head, &mut self.seen, false).is_none() {
+                        return more;
+                    }
+                    // JSON scalars cannot cross a line break. Check the
+                    // full first line once, then only its trailing space.
+                    self.phase = Phase::Legacy;
+                }
+                Phase::ScalarTail => {
+                    return if window[self.seen..]
+                        .iter()
+                        .any(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                    {
+                        Sniff::Text
+                    } else if eof {
+                        Sniff::Format(Kind::Json)
+                    } else {
+                        self.seen = window.len();
+                        more
+                    };
+                }
+            }
         }
-        Some(b'%') => yaml(rest, eof, done),
-        Some(b'{' | b'[') => json(rest, eof, done),
-        Some(&b) if scalar_start(b) => json(rest, eof, done),
-        Some(_) => Sniff::Text,
+    }
+
+    fn start_xml(&mut self, rest: &[u8], done: bool) -> Sniff {
+        let result = xml(rest, done);
+        if result == Sniff::More {
+            self.seen = self.head;
+            self.phase = Phase::XmlTag { quote: None };
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+fn sniff(window: &[u8], eof: bool, full: bool) -> Sniff {
+    Sniffer::default().sniff(window, eof, full)
+}
+
+/// Check the target of an XML processing instruction other than a declaration.
+fn xml_instruction(body: &[u8]) -> bool {
+    let target = body
+        .split(|b| b.is_ascii_whitespace())
+        .next()
+        .unwrap_or_default();
+    target.first().is_some_and(|&b| name_start(b))
+        && target[1..].iter().all(|&b| name_char(b))
+        && !target.eq_ignore_ascii_case(b"xml")
+}
+
+/// Count at most two lines with content. The count excludes a partial line.
+fn json_lines_seen(bytes: &[u8], lines: &mut u8, has_text: &mut bool) {
+    if *lines == 2 {
+        return;
+    }
+    for &b in bytes {
+        if b == b'\n' {
+            *lines += u8::from(*has_text);
+            *has_text = false;
+            if *lines == 2 {
+                return;
+            }
+        } else if !b.is_ascii_whitespace() {
+            *has_text = true;
+        }
     }
 }
 
@@ -136,44 +467,24 @@ fn xml(rest: &[u8], done: bool) -> Sniff {
     }
 }
 
-/// The YAML evidence: a `---` line (after a `%YAML` directive and other
-/// directives, if any), then a mapping line as the first line with content.
-fn yaml(rest: &[u8], eof: bool, done: bool) -> Sniff {
-    let more = if done { Sniff::Text } else { Sniff::More };
-    let mut lines = YamlLines { rest, eof };
-    let Some(first) = lines.next() else {
-        return more;
+/// Return a complete line and the start of the next line.
+/// `seen` advances when the line needs more input.
+fn complete_line<'a>(
+    bytes: &'a [u8],
+    start: usize,
+    seen: &mut usize,
+    eof: bool,
+) -> Option<(&'a [u8], usize)> {
+    let (end, next) = match memchr::memchr(b'\n', &bytes[*seen..]) {
+        Some(i) => (*seen + i, *seen + i + 1),
+        None if eof && start < bytes.len() => (bytes.len(), bytes.len()),
+        None => {
+            *seen = bytes.len();
+            return None;
+        }
     };
-    let mut marker = first;
-    if let Some(after) = first.strip_prefix(b"%YAML") {
-        if !after.first().is_some_and(|&b| b == b' ' || b == b'\t') {
-            return Sniff::Text;
-        }
-        loop {
-            let Some(line) = lines.next() else {
-                return more;
-            };
-            if !(is_blank_or_comment(line) || line.starts_with(b"%")) {
-                marker = line;
-                break;
-            }
-        }
-    }
-    if !is_marker(marker) {
-        return Sniff::Text;
-    }
-    loop {
-        let Some(line) = lines.next() else {
-            return more;
-        };
-        if !is_blank_or_comment(line) {
-            return if mapping_line(line) {
-                Sniff::Format(Kind::Yaml)
-            } else {
-                Sniff::Text
-            };
-        }
-    }
+    let line = &bytes[start..end];
+    Some((line.strip_suffix(b"\r").unwrap_or(line), next))
 }
 
 /// A document start line: `---`, then only blanks and a comment.
@@ -252,6 +563,10 @@ fn is_blank_or_comment(line: &[u8]) -> bool {
 /// `key:` or `key: value` with a plain or quoted key, after indentation
 /// and `- ` marks.
 fn mapping_line(line: &[u8]) -> bool {
+    mapping_separator(line).is_some()
+}
+
+pub(crate) fn mapping_separator(line: &[u8]) -> Option<usize> {
     let mut i = 0;
     loop {
         while line.get(i) == Some(&b' ') {
@@ -267,7 +582,7 @@ fn mapping_line(line: &[u8]) -> bool {
             let mut j = i + 1;
             loop {
                 match line.get(j) {
-                    None => return false,
+                    None => return None,
                     Some(b'\\') if q == b'"' => j += 2,
                     // `''` in a single-quoted key is a quote.
                     Some(b'\'') if q == b'\'' && line.get(j + 1) == Some(&b'\'') => j += 2,
@@ -286,22 +601,23 @@ fn mapping_line(line: &[u8]) -> bool {
             let mut j = i;
             loop {
                 match line.get(j) {
-                    None => return false,
+                    None => return None,
                     Some(b':') if matches!(line.get(j + 1), None | Some(b' ' | b'\t')) => break j,
-                    Some(b'#') if matches!(line[j - 1], b' ' | b'\t') => return false,
+                    Some(b'#') if matches!(line[j - 1], b' ' | b'\t') => return None,
                     Some(_) => j += 1,
                 }
             }
         }
-        _ => return false,
+        _ => return None,
     };
     let mut j = key_end;
     while matches!(line.get(j), Some(b' ' | b'\t')) {
         j += 1;
     }
-    j - i <= 1024
+    (j - i <= 1024
         && line.get(j) == Some(&b':')
-        && matches!(line.get(j + 1), None | Some(b' ' | b'\t'))
+        && matches!(line.get(j + 1), None | Some(b' ' | b'\t')))
+    .then_some(j)
 }
 
 fn name_start(b: u8) -> bool {
@@ -558,7 +874,7 @@ mod tests {
     }
 
     #[test]
-    fn yaml_needs_a_document_mark_and_a_mapping_line() {
+    fn marked_yaml_needs_a_mapping_line() {
         let yaml = Sniff::Format(Kind::Yaml);
         assert_eq!(at_eof("---\napiVersion: v1\nkind: Pod\n"), yaml);
         assert_eq!(at_eof("---\r\n# c\r\n\r\n- hosts: all\r\n"), yaml);
@@ -724,6 +1040,211 @@ mod tests {
             "Hello, world.\n",
         ] {
             assert_eq!(at_eof(text), Sniff::Text, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn implicit_yaml_corpus() {
+        let cases = [
+            (
+                "kubectl object",
+                "apiVersion: v1\nkind: Pod\nmetadata:\n  name: example\n",
+            ),
+            (
+                "kubectl list",
+                "apiVersion: v1\nkind: List\nitems:\n- kind: ConfigMap\n  metadata:\n    name: example\n",
+            ),
+            (
+                "helm values",
+                "USER-SUPPLIED VALUES:\nreplicaCount: 2\nimage:\n  repository: example\n",
+            ),
+            (
+                "compose config",
+                "name: example\nservices:\n  web:\n    image: example\nnetworks:\n  default: {}\n",
+            ),
+            (
+                "workflow",
+                "name: Verify\non: [push]\njobs:\n  check:\n    runs-on: ubuntu-latest\n",
+            ),
+            (
+                "playbook",
+                "- name: Example\n  hosts: all\n  tasks:\n    - name: Check\n      ansible.builtin.debug:\n        msg: example\n",
+            ),
+            (
+                "commented manifest",
+                "# Example\n\n# Source: example\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: sample\n",
+            ),
+        ];
+        for (name, input) in cases {
+            assert_eq!(at_eof(input), Sniff::Format(Kind::Yaml), "{name}");
+        }
+    }
+
+    #[test]
+    fn colon_text_corpus() {
+        let cases = [
+            (
+                "describe pod",
+                "Name:             example\nNamespace:        sample\nPriority:         0\nLabels:\n  app: example\n",
+            ),
+            (
+                "describe node",
+                "Name:               node-a\nRoles:              worker\nLabels:\n  role: example\nAnnotations:\n  zone: sample\n",
+            ),
+            (
+                "IOS",
+                "!\nversion 15.2\ninterface GigabitEthernet0/1\n description Link: sample\n",
+            ),
+            (
+                "Junos",
+                "system {\n    host-name sample;\n}\ninterfaces {\n}\n",
+            ),
+            (
+                "VRP",
+                "#\nsysname Example\n#\ninterface GigabitEthernet0/0/1\n",
+            ),
+            (
+                "show",
+                "Interface              Status      Protocol\nGigabitEthernet0/1     up          up\n",
+            ),
+            (
+                "syslog",
+                "Dec  2 00:01:02 example worker: state: ready\nDec  2 00:01:03 example worker: state: done\n",
+            ),
+            (
+                "app log",
+                "level: info\nmessage: starting\nlevel: warn\nmessage: retry\n",
+            ),
+            ("INI", "[general]\nname: example\nmode: test\nsize: 3\n"),
+            (
+                "HTTP headers",
+                "Host: example.invalid\nAccept: */*\nX-Trace: sample\nX-Mode: test\n",
+            ),
+            ("dotenv", "APP_NAME=example\nAPP_MODE=test\nAPP_SIZE=3\n"),
+            (
+                "Java properties",
+                "app.name: example\napp.mode: test\napp.size: 3\n",
+            ),
+            (
+                "email headers",
+                "From: sender@example.invalid\nTo: recipient@example.invalid\nSubject: Example\nX-Details: An example\n  continued here\n",
+            ),
+            (
+                "shell script",
+                "#!/bin/sh\n# Example\nprintf '%s\\n' example\n",
+            ),
+            (
+                "Markdown with hash lines",
+                "# Example\n# Another heading\n\n- One\n- Two\n",
+            ),
+            (
+                "tab indentation",
+                "name: example\nkind: sample\ndata:\n\titem: value\n",
+            ),
+            (
+                "syntax error",
+                "name: example\nkind: sample\ndata:\n  item: [@\n",
+            ),
+            ("sequence of scalars", "- one\n- two\n- three\n"),
+            (
+                "flow root",
+                "{name: example, kind: sample, data: {item: value}}\n",
+            ),
+        ];
+        for (name, input) in cases {
+            assert_eq!(at_eof(input), Sniff::Text, "{name}");
+        }
+    }
+
+    #[test]
+    fn implicit_yaml_uses_complete_lines_and_tolerates_a_cut_value() {
+        let yaml = Sniff::Format(Kind::Yaml);
+        let header = "name: example\nkind: sample\ndata:\n  item: value\n";
+        for tail in ["  more: [\n", "  more: \"start\n"] {
+            let input = format!("{header}{tail}");
+            assert_eq!(at_eof(&input), Sniff::Text);
+            assert_eq!(sniff(input.as_bytes(), false, true), yaml);
+        }
+        let mut input = header.as_bytes().to_vec();
+        input.resize(SNIFF_LEN, b'@');
+        assert_eq!(sniff(&input, false, true), yaml);
+        let too_late = format!("{}{}", "#".repeat(SNIFF_LEN), format_args!("\n{header}"));
+        assert_eq!(at_eof(&too_late), Sniff::Text);
+        assert_eq!(
+            sniff(
+                b"name: example\nkind: sample\ndata:\n  item: v",
+                false,
+                true
+            ),
+            Sniff::Text
+        );
+    }
+
+    #[test]
+    fn leading_yaml_and_xml_comments() {
+        for input in [
+            "\n# Licence\n# Source: example\n\n---\nname: example\n",
+            "# Licence\n%YAML 1.2\n---\nname: example\n",
+        ] {
+            assert_eq!(at_eof(input), Sniff::Format(Kind::Yaml));
+        }
+        for input in [
+            "<!-- generated -->\n<root><name>example</name></root>\n",
+            "\n<!-- one --><?test mode=\"example\"?>\n<!-- two -->\n<root/>\n",
+            "<?test?>\n<root/>\n",
+        ] {
+            assert_eq!(at_eof(input), Sniff::Format(Kind::Xml));
+        }
+        for input in [
+            "<!-- generated -->\n# Heading\n\nSome text.\n",
+            "<!-- a cut comment\n<root/>\n",
+            "<?test a cut instruction\n<root/>\n",
+            "<!-- generated -->\n<div hidden>Example<br></div>\n",
+            "<!-- bad -- comment -->\n<root/>\n",
+            "<!-- generated -->\n<?xml version=\"1.0\"?>\n<root/>\n",
+        ] {
+            assert_eq!(at_eof(input), Sniff::Text, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn sniff_is_independent_of_read_boundaries() {
+        let cases = [
+            ("\n# Source: example\n---\nname: example\n", Kind::Yaml),
+            (
+                "\n# Example\nname: example\ntype: test\ndata:\n  value: test\n",
+                Kind::Yaml,
+            ),
+            (
+                "<!-- generated -->\n<?theme dark?>\n<!-- sample -->\n<root/>",
+                Kind::Xml,
+            ),
+        ];
+        for (input, kind) in cases {
+            let mut probe = Sniffer::default();
+            let bytes = input.as_bytes();
+            for end in 0..bytes.len() {
+                assert_eq!(
+                    probe.sniff(&bytes[..end], false, false),
+                    Sniff::More,
+                    "{input:?} at {end}"
+                );
+            }
+            assert_eq!(
+                probe.sniff(bytes, true, false),
+                Sniff::Format(kind),
+                "{input:?}"
+            );
+        }
+        for (input, kind) in [
+            (b"{\"a\": 1}\n\n{\"b\": 2}\n".as_slice(), Kind::Jsonl),
+            (b"<!-- comment --><root attr='x>y'/>".as_slice(), Kind::Xml),
+        ] {
+            let mut probe = Sniffer::default();
+            for end in 0..input.len() {
+                assert_eq!(probe.sniff(&input[..end], false, false), Sniff::More);
+            }
+            assert_eq!(probe.sniff(input, false, false), Sniff::Format(kind));
         }
     }
 }

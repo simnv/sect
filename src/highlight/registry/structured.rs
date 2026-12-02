@@ -3,7 +3,7 @@ mod toml;
 mod xml;
 mod yaml;
 
-use super::{Family, MAX_NESTING, Syntax, Variant};
+use super::{Family, MAX_NESTING, Marker, Syntax, Variant};
 use crate::{
     highlight::{Class, Highlighter, Span},
     lines::content,
@@ -14,13 +14,72 @@ pub(super) const FAMILY: Family = Family {
     variants: &[
         Variant::new("json", &[]),
         Variant::new("jsonl", &[]),
-        Variant::new("yaml", &[]),
-        Variant::new("toml", &[]),
         Variant::new("xml", &[]),
     ],
     markers: &[],
     make,
 };
+
+pub(super) const YAML: Family = Family {
+    name: "Structured",
+    variants: &[Variant::new("yaml", &[])],
+    markers: &[
+        Marker::new(|line| yaml_mapping(line).is_some(), 2),
+        Marker::new(|line| yaml_mapping(line).is_some_and(|value| {
+            value.is_empty() || matches!(value.first(), Some(b'#' | b'|' | b'>'))
+        }), 2),
+        Marker::new(|line| line.starts_with(b"- ") && yaml_mapping(line).is_some(), 2),
+    ],
+    make,
+};
+
+fn yaml_mapping(line: &[u8]) -> Option<&[u8]> {
+    let colon = crate::detect::mapping_separator(line)?;
+    let value = &line[colon + 1..];
+    (!value.starts_with(b"  ") && !value.starts_with(b"\t"))
+        .then(|| value.trim_ascii_start())
+}
+
+pub(super) const TOML: Family = Family {
+    name: "Structured",
+    variants: &[Variant::new("toml", &[])],
+    markers: &[
+        Marker::new(|line| table_header(line).is_some(), 1),
+        Marker::new(|line| table_header(line) == Some(true), 1),
+        Marker::new(toml_assignment, 3),
+    ],
+    make,
+};
+
+fn bare_key_path(path: &[u8]) -> bool {
+    path.split(|&b| b == b'.').all(|segment| {
+        let segment = segment.trim_ascii();
+        !segment.is_empty()
+            && segment.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    })
+}
+
+/// Return true for a table array and false for a table.
+fn table_header(line: &[u8]) -> Option<bool> {
+    let body = line.strip_prefix(b"[")?;
+    let array = body.starts_with(b"[");
+    let body = &body[usize::from(array)..];
+    let close = memchr::memchr(b']', body)?;
+    let tail = body.get(close + 1 + usize::from(array)..)?.trim_ascii_start();
+    (bare_key_path(&body[..close])
+        && (!array || body.get(close + 1) == Some(&b']'))
+        && (tail.is_empty() || tail.starts_with(b"#"))).then_some(array)
+}
+
+fn toml_assignment(line: &[u8]) -> bool {
+    let Some(eq) = memchr::memchr(b'=', line) else {
+        return false;
+    };
+    let (key, value) = (&line[..eq], line[eq + 1..].trim_ascii_start());
+    bare_key_path(key)
+        && !value.is_empty()
+        && (key.contains(&b'.') || matches!(value.first(), Some(b'\"' | b'\'' | b'[')))
+}
 
 fn make(syntax: Syntax) -> Box<dyn Highlighter> {
     match syntax.name() {

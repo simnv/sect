@@ -102,7 +102,7 @@ sect -p postgres compose.yml
       POSTGRES_DB: app
 ```
 
-`sect` also reads a pipe. Show the complete container that runs the `statsd` image of a live deployment:
+`sect` detects the YAML that `kubectl get` writes to a pipe even without a `---` line. Show the complete container that runs the `statsd` image:
 
 ```sh
 kubectl get deploy web -o yaml | sect -p -V statsd
@@ -470,7 +470,7 @@ For each input, `sect` selects the syntax in this order:
 1. `--syntax NAME`.
 2. Structured mode: the syntax of the detected or given format (`-f`).
 3. The extension `.md` or `.markdown`: Markdown.
-4. A score over the first 64 KiB. `sect` counts the markers of each family, for example `hostname` and `interface GigabitEthernet` lines (IOS-like), `sysname` and `undo` (VRP-like), `{` blocks and `set` lines (Junos), `/ip` (RouterOS), `config` and `edit` (FortiOS), `exit all` (SR OS), and headings and fences (Markdown). The family with the highest score above a minimum wins. Variant markers then select the variant (for example `feature` lines for NX-OS, `RP/0/` for IOS-XR), else the family default (`ios`, `vrp`).
+4. A score over the first 64 KiB. Each syntax gives points for its markers. Markdown uses headings, code fences, links, and emphasis. List marks alone give no points. YAML uses mapping lines, including keys after a list mark. TOML uses table headers and assignments with dotted keys, quoted values, or arrays. TOML colors do not change how `sect` matches a pipe. Network markers such as `hostname`, `sysname`, and `/ip` still compete and can select a variant.
 5. Else plain text. Short input, and input with an equal score for two families, also gets plain text.
 
 Detection does not wait for more input: on a stdin stream, it uses the bytes that `sect` has already read when the first line must be printed. If the detected syntax is not correct, set it with `--syntax`.
@@ -582,7 +582,7 @@ With `-f auto` (the default), `sect` determines the input format in three steps:
 
 1. **Range options**: `--begin` or `--until` forces `text` (combining them with an explicit structured `-f` is a usage error).
 2. **File extension**: `.json` (or JSON Lines if multiple complete values appear on separate lines), `.jsonl`/`.ndjson`, `.yaml`/`.yml`, `.toml`, and `.xml`. Files ending in `.md`, `.markdown`, `.mdx`, `.txt`, or `.log` are treated as text without sniffing.
-3. **Content sniff**: stdin and files with no extension or an unrecognized extension are sniffed for up to 16 KiB. Only strong evidence selects a structured format, such as a complete JSON value or a recognizable XML declaration or start tag. YAML detection needs an opening `---` followed by a mapping line, which may be on a sequence item. After each `---`, the next line that is not blank or a comment must be a mapping line or a block sequence item. If the evidence is missing, `sect` treats the input as text from the first byte.
+3. **Content sniff**. For stdin and files with no recognized extension, `sect` examines up to 16 KiB. Complete JSON values and XML declarations or root tags can select their formats. XML comments and processing instructions can come before the root tag. YAML can start with blank lines or comments before `---`. Without `---`, a YAML block mapping can qualify if it has at least three root keys and a nested block. A sequence of mappings, such as an Ansible playbook, can also qualify. Flat key/value listings and aligned output such as `kubectl describe` stay text. The sniff never selects TOML. Use `-f text` to skip this step for a stream of YAML-like text.
 
 If a sniff picks JSON, YAML, or XML and parsing fails, byte-exact mode falls back to text from the first byte. JSON Lines does not fall back, nor does an explicitly named or extension-selected format. Conversion does not use this parse-error fallback. Without `--strict`, `sect` may skip parsing a document or record that cannot match, and a non-strict `-l` can leave errors after a qualifying match unreported. Reported syntax errors show `FILE:LINE:COL` and set exit code 2. Use `--strict` to validate all structured documents and records.
 

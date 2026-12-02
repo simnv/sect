@@ -210,9 +210,10 @@ automation:
 sensor: !include sensors.yaml
 --- expected
 2
-=== without the extension or -f the input is text
+=== sniff selects YAML without an extension or a document mark
 --- args
-^light:
+-k
+^light$
 --- input
 homeassistant:
   name: Home
@@ -240,6 +241,7 @@ automation:
 
 sensor: !include sensors.yaml
 --- expected
+# Lights of the ground floor.
 light:
   - platform: group
     name: Kitchen Lights

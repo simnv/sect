@@ -505,6 +505,15 @@ fn detection() {
         ),
         ("sros", b"configure\n    port 1/1/c1/1\nexit all\n"),
         ("markdown", b"# Heading\n\n- One\n- Two\n"),
+        ("markdown", b"Intro\n\n```sh\ncommand\n```\n"),
+        (
+            "markdown",
+            b"Intro\nSee [example](https://example.invalid).\n",
+        ),
+        ("markdown", b"Intro\nAn **important** point.\n"),
+        ("text", b"- One\n- Two\n"),
+        ("yaml", b"containers:\n- name: web\n  image: example\n"),
+        ("yaml", b"- name: One\n- name: Two\n"),
         ("text", b"INFO wait\nERROR retry\n"),
         ("text", b"# Short\n"),
         ("text", b"feature ospf\n/ip address\n"),
@@ -523,6 +532,67 @@ fn detection() {
     let mut too_late = b"\n".repeat(64 * 1024);
     too_late.extend_from_slice(samples[0].1);
     assert_eq!(highlight::detect(None, &too_late), Syntax::TEXT);
+}
+
+#[test]
+fn yaml_syntax_scores_in_text_mode() {
+    let input = b"containers:\n- name: example\n  image: example\n";
+    let args = [
+        "--begin",
+        "^containers:",
+        "--highlight",
+        "always",
+        "-v",
+        "-e",
+        "absent",
+    ];
+    let automatic = ok(&args, input);
+    let mut explicit = args.to_vec();
+    explicit.extend(["--syntax", "yaml"]);
+    assert_eq!(automatic, ok(&explicit, input));
+    assert_ne!(automatic, input);
+}
+
+#[test]
+fn toml_syntax_scores_without_selecting_toml_format() {
+    let cases: &[(&str, &[u8], &str, &[u8])] = &[
+        ("Pipfile", b"[packages]\nexample = \"*\"\n[requires]\npython_version = \"3.12\"\n", "^example", b"example = \"*\"\n"),
+        ("Cargo.toml", b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[[bin]]\npath = \"main.rs\"\n", "^name", b"name = \"demo\"\n"),
+        ("pyproject.toml", b"[project]\nname = \"demo\"\ndependencies = [\"example\"]\n[tool.example]\nfiles.include = [\"src\"]\n", "^name", b"name = \"demo\"\n"),
+    ];
+    for (name, input, pattern, expected) in cases {
+        assert_eq!(highlight::detect(None, input).name(), "toml", "{name}");
+        let args = ["--highlight", "always", pattern];
+        let automatic = ok(&args, input);
+        assert_eq!(
+            automatic,
+            ok(
+                &["--highlight", "always", "--syntax", "toml", pattern],
+                input
+            ),
+            "{name}"
+        );
+        assert_ne!(
+            automatic,
+            ok(
+                &["--highlight", "always", "--syntax", "text", pattern],
+                input
+            ),
+            "{name}"
+        );
+        assert_eq!(&strip_sgr(&automatic), expected, "{name}");
+    }
+}
+
+#[test]
+fn plain_ini_dialects_do_not_score_as_toml() {
+    for input in [
+        &b"[general]\nname=demo\nmode=test\n"[..],
+        b"[Unit]\nDescription=Example\n[Service]\nExecStart=/bin/true\n",
+        b"[core]\n\trepositoryformatversion = 0\n[remote \"sample\"]\n\turl = https://example.invalid/repo\n",
+    ] {
+        assert_eq!(highlight::detect(None, input), Syntax::TEXT);
+    }
 }
 
 fn run(args: &[&str], input: &[u8]) -> Output {

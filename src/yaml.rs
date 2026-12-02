@@ -96,6 +96,30 @@ fn never(_: &[u8]) -> bool {
     false
 }
 
+fn no_match_query() -> Query<'static> {
+    Query {
+        is_match: &never,
+        keys: false,
+        values: false,
+        scope: Scope::Own,
+    }
+}
+
+/// Check a sniff window. If the window ends before the input, a missing
+/// token at EOF or an open quoted scalar does not disprove the prefix.
+pub(crate) fn prefix_events<'a, E: Events<'a>>(input: &'a [u8], events: E, cut: bool) -> (E, bool) {
+    let mut parser = parser(input, no_match_query(), events, None);
+    let valid = match parser.run() {
+        Ok(()) => true,
+        Err(e) if cut => {
+            let e = parser.cause(e);
+            e.offset == input.len() || e.quoted_eof && parser.valid == usize::MAX
+        }
+        Err(_) => false,
+    };
+    (parser.sel.ev, valid)
+}
+
 /// A parse that gives its events in steps: [`EventParser::resume`] runs
 /// until the sink asks for a pause ([`Events::pause`]) or the input ends.
 pub(crate) struct EventParser<'a, E> {
@@ -106,14 +130,8 @@ pub(crate) struct EventParser<'a, E> {
 
 impl<'a, E: Events<'a>> EventParser<'a, E> {
     pub fn new(input: &'a [u8], events: E) -> Self {
-        let query = Query {
-            is_match: &never,
-            keys: false,
-            values: false,
-            scope: Scope::Own,
-        };
         EventParser {
-            parser: parser(input, query, events, None),
+            parser: parser(input, no_match_query(), events, None),
             done: false,
             error: None,
         }
@@ -558,6 +576,7 @@ impl<'a, E: Events<'a>> Parser<'a, '_, E> {
             Some(_) => Error {
                 offset: self.valid,
                 msg: self.bad,
+                quoted_eof: false,
             },
             None => return e,
         };
